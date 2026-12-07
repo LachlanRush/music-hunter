@@ -14,8 +14,7 @@
   <div class="t">
     <b>{t.title}</b><span>{t.artist}</span>
     <span class="sub">
-      {#if t.audio}{fmt(t.duration_s)}{#if t.bpm_shown} • {t.bpm_shown}{/if}{#if t.bpm_override} → {t.bpm_override}{/if}
-      <span class="q" class:low={(t.quality ?? 0) < 2} title={(t.quality ?? 0) >= 2 ? "~256 kbps" : "~128 kbps"}>{(t.quality ?? 0) >= 2 ? "256" : "128"}</span>
+      {#if t.audio}{fmt(t.duration_s)}{#if t.bpm_shown}{" • "}{t.bpm_shown}{/if}{#if t.bpm_override} → {t.bpm_override}{/if} • {(t.quality ?? 0) >= 2 ? "256" : "128"} kbps
       {:else if status === "now"}<span class="row-step">Downloading now</span>
       {:else}{status || "No audio"}{/if}
     </span>
@@ -44,9 +43,6 @@
   .art { width: 44px; height: 44px; border-radius: 4px; background: var(--raised); object-fit: cover; display: grid;
     place-items: center; color: var(--faint); }
   .t .sub { color: var(--faint); font-size: 12px; }
-  .t .q { display: inline-block; vertical-align: 1px; line-height: 1.35; margin-left: 6px; padding: 0 4px; border-radius: 3px; font-size: 10px; letter-spacing: 0.02em;
-    border: 1px solid currentColor; opacity: 0.55; font-variant-numeric: tabular-nums; }
-  .t .q.low { color: var(--bad); opacity: 0.7; }
   .row-step { color: var(--accent); }
   .stars { display: flex; gap: 2px; margin-left: 8px; }
   .stars button { border: 0; background: none; padding: 4px 2px; font-size: 19px; line-height: 1; color: rgba(255, 255, 255, 0.16); }
