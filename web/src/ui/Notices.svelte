@@ -24,12 +24,10 @@
 </script>
 
 {#each notices as n (n.id)}
-  <div class="notice" role="status"><b>{n.title}</b><span>{n.text}</span></div>
+  <div class="notice" role="status" title={n.text}><i></i>{n.title}</div>
 {/each}
 
 <style>
-  .notice { margin: 0 0 16px; padding: 12px 14px; border-radius: 8px; border-left: 3px solid var(--bad);
-    background: color-mix(in srgb, var(--bad) 12%, var(--surface)); font-size: 14px; line-height: 1.4; }
-  .notice b { display: block; color: var(--bad); font-weight: 600; margin-bottom: 2px; }
-  .notice span { color: var(--fg); }
+  .notice { display: flex; align-items: center; gap: 7px; margin: 0 0 10px; font-size: 12px; color: var(--muted); }
+  .notice i { width: 6px; height: 6px; border-radius: 50%; background: var(--bad); flex: none; }
 </style>

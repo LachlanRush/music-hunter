@@ -937,15 +937,10 @@ def notices(lib) -> list[dict]:
     if CONFIG["quality"]["enabled"] and s.get("state") in SIGNIN_STATES[1:]:
         n = lib.execute("SELECT count(*) FROM tracks WHERE file_path IS NOT NULL AND coalesce(quality, 0) < 2"
                         " AND id IN (SELECT track_id FROM playlist_tracks)").fetchone()[0]
-        since = time.strftime("%-d %b", time.localtime(s["since"])) if s.get("since") else ""
-        what = {"signed_out": "The YouTube Music sign-in has expired",
-                "no_cookies": "The PC has no YouTube Music sign-in file",
-                "no_token": "The PC's token tool isn't running"}[s["state"]]
-        fix = ("Export the cookies again (private window) to secrets/youtube-cookies.txt on the PC."
-               if s["state"] != "no_token" else "Start the bgutil-provider container on the PC.")
-        out.append({"id": "youtube_signin", "title": f"{what}" + (f" (since {since})" if since else ""),
-                    "text": f"Playlist songs are downloading at ~130 kbps, not 256 ({n} so far). {fix}"
-                            " They'll be fetched again once it's fixed."})
+        what = {"signed_out": "YouTube cookies expired", "no_cookies": "YouTube cookies missing",
+                "no_token": "YouTube token tool not running"}[s["state"]]
+        out.append({"id": "youtube_signin", "title": what,
+                    "text": f"{n} playlist songs at ~130 kbps instead of 256"})
     return out
 
 
