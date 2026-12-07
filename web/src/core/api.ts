@@ -18,6 +18,7 @@ export interface Track {
   added_at: string | null;
   position: number | null;
   bpm_override: number | null;
+  quality?: number | null;  // 2: ~256 kbps M4A (signed in); 1 or none: ~128
 }
 
 export interface Tempo {
