@@ -34,16 +34,7 @@ export function playlistItems(p: Playlist, after: () => void = () => {}, removed
     }});
   }
   const synced = !!p.sync?.on;
-  items.push({label: syncLabel(p.sync), off: !synced, act: async () => { await m.setSync(!synced); after(); },
-    live: synced ? (set) => {                        // the Pi's and the laptop's progress, while the menu is open
-      let stop = false;
-      const tick = async () => {
-        try { set(syncLabel(await api<Playlist["sync"]>(`/api/playlists/${p.id}/sync`))); } catch { /* keep it */ }
-        if (!stop) timer = setTimeout(tick, 3000);
-      };
-      let timer = setTimeout(tick, 0);
-      return () => { stop = true; clearTimeout(timer); };
-    } : undefined});
+  items.push({label: !synced ? "Sync" : syncLabel(p.sync) ? "Syncing" : "Synced", off: !synced, act: async () => { await m.setSync(!synced); after(); }});
   items.push({label: "Results", act: () => go(`/playlist/${p.id}/results`)});
   if (p.others?.length) items.push({label: "Merge into…", keep: true, act: () => sub(mergeItems(p, m))});
   items.push("hr", {label: "Delete playlist", danger: true, act: async () => {
@@ -86,11 +77,12 @@ function mergeItems(p: Playlist, m: PlaylistModel): MenuItem[] {
   ];
 }
 
-/** Sync's state in words (2026-12-07): the Pi's folder and the laptop's copy, each x/y until done, then "Synced". */
-export function syncLabel(s: Playlist["sync"]): string {
-  if (!s?.on) return "Sync";
-  const pi = s.ready >= s.tracks, l = s.laptop;
-  const laptop = l ? (l.done >= s.tracks ? "Laptop synced" : `Laptop ${l.connected ? "" : "offline "}${l.done}/${s.tracks}`) : "";
-  if (pi && (!l || l.done >= s.tracks)) return "Synced";
-  return [pi ? "Pi synced" : `Pi ${s.ready}/${s.tracks}`, laptop].filter(Boolean).join(" · ");
+/** What's still syncing, for the playlist page (2026-12-07): "Pi 12/57 · Laptop 3/57", each part only while it isn't
+ * done ("Laptop 40/57" once the Pi's folder is complete), and nothing once both are. */
+export function syncLabel(s: Playlist["sync"] | null | undefined): string {
+  if (!s?.on) return "";
+  const l = s.laptop;
+  return [s.ready < s.tracks ? `Pi ${s.ready}/${s.tracks}` : "",
+          l && l.done < s.tracks ? `Laptop ${l.connected ? "" : "offline "}${l.done}/${s.tracks}` : ""]
+    .filter(Boolean).join(" · ");
 }

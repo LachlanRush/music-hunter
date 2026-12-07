@@ -2,7 +2,7 @@
   // A playlist: its songs (To rate, Tracks, songs still downloading), stars, menus, dragging within stars, Sort by
   // sound, the star filter, Set to BPM, imports and Add a song, Recently deleted. Find music comes in milestone 3.
   import { onDestroy, onMount, tick } from "svelte";
-  import { api, busy, cached, keep, type Track } from "../core/api";
+  import { api, busy, cached, keep, type Playlist, type Track } from "../core/api";
   import { tint } from "../core/colour";
   import { findSimilar, playlistModel } from "../core/library";
   import { go, route } from "../core/router";
@@ -13,7 +13,7 @@
   import { pressable } from "./gestures";
   import { PAUSE, PLAY, SHUFFLE } from "./icons";
   import { editing, menuAt, menuPoint, sheet, toast, type MenuItem } from "./overlay";
-  import { playlistItems } from "./playlistMenu";
+  import { playlistItems, syncLabel } from "./playlistMenu";
   import TrackRow from "./TrackRow.svelte";
 
   let { id }: { id: number } = $props();
@@ -93,6 +93,21 @@
     return () => { stop(); clearInterval(clock); };
   });
   onDestroy(() => { stopWatch(); clearTimeout(findTimer); document.body.classList.remove("glow"); });
+
+  // Sync's progress (2026-12-07): the Pi's folder and the laptop's copy, checked every few seconds; gone once both are done.
+  let syncNow = $state<Playlist["sync"] | null>(null);
+  const syncState = $derived(syncNow ?? p?.sync);
+  $effect(() => {
+    if (!p?.sync?.on) { syncNow = null; return; }
+    let stop = false, timer: ReturnType<typeof setTimeout> | undefined;
+    const tick = async () => {
+      try { if (!document.hidden) syncNow = await api(`/api/playlists/${id}/sync`); } catch { /* keep what's shown */ }
+      const s = syncNow ?? p?.sync, done = !!s && s.ready >= s.tracks && (!s.laptop || s.laptop.done >= s.tracks);
+      if (!stop) timer = setTimeout(tick, done ? 30000 : 3000);
+    };
+    timer = setTimeout(tick, 0);
+    return () => { stop = true; clearTimeout(timer); };
+  });
 
   const byId = (tid: number) => p?.tracks.find((t) => t.id === tid);
   $effect(() => { if ($route) void findSong(); });      // "Playing from …" while already here
@@ -275,6 +290,7 @@
           <p class="desc" onclick={() => editing.set({pid: id, name: p.name, description: p.description ?? ""})}>{p.description}</p>
         {/if}
         <div class="meta">{[plural(p.tracks.length, "track"), length(total), p.tempo?.target ? `${Math.round(p.tempo.target)} BPM` : ""].filter(Boolean).join(" · ")}</div>
+        {#if syncLabel(syncState)}<div class="meta sync">{syncLabel(syncState)}</div>{/if}
       </div>
     </section>
 

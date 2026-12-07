@@ -2,8 +2,7 @@
 import { Store } from "../core/store";
 
 export type MenuItem =
-  | {label: string; act: () => void | Promise<void>; danger?: boolean; off?: boolean; keep?: boolean;
-     live?: (set: (text: string) => void) => () => void}   // new words while open; returns its stop
+  | {label: string; act: () => void | Promise<void>; danger?: boolean; off?: boolean; keep?: boolean}
   | {heading: string}
   | "hr";
 

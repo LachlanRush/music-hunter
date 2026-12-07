@@ -3,7 +3,6 @@
   // enough to show it all, with room added below when there isn't enough; kept inside the screen sideways (#52).
   import { tick } from "svelte";
   import { player } from "../app";
-  import LiveLabel from "./LiveLabel.svelte";
   import { menu, type MenuItem } from "./overlay";
 
   let el: HTMLDivElement | undefined = $state();
@@ -68,7 +67,7 @@
       {:else if "heading" in item}<div class="label">{item.heading}</div>
       {:else}
         <button role="menuitem" class:off={item.off} style:color={item.danger ? "var(--bad)" : undefined}
-                onclick={() => choose(item)}>{#if item.live}<LiveLabel label={item.label} live={item.live} />{:else}{item.label}{/if}</button>
+                onclick={() => choose(item)}>{item.label}</button>
       {/if}
     {/each}
   </div>
