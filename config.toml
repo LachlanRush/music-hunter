@@ -288,6 +288,11 @@ enabled = true
 format = "141"
 free_format = "140"
 cookies_file = "secrets/youtube-cookies.txt"   # in the project, git-ignored
+# Exporting it (yt-dlp's guidance; a Firefox export lasted 2026-11-11 → 11-24): in a new private window sign in at
+# music.youtube.com, then in the same tab go to https://www.youtube.com/robots.txt, export youtube.com's cookies,
+# and close the window without signing out. Save over the file; the worker notices it straight away.
+# If 256 kbps fails with "Requested format is not available" while signed in, update yt-dlp
+# (uv lock --upgrade-package yt-dlp --upgrade-package yt-dlp-ejs && uv sync; restart the worker).
 token_provider = "http://127.0.0.1:4416"
 retry_hours = 24
 
