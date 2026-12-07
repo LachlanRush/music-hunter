@@ -94,6 +94,7 @@ async def lifespan(app):
     db.log_event(conn, "server_start", host=UI["host"], port=UI["port"],
                  hide_names_until_rated=UI["hide_names_until_rated"])
     analysis.drop_unfinished(conn)                  # v5: nobody waits for tracks queued for the PC before a restart
+    library.fix_quality_marks(conn)                 # an M4A mark on a file that isn't one: fetch it again
     library.clean_descriptions(conn)                # Spotify's "Playlist · <owner> · N items" isn't a description
     worker.start_if_needed()
 
@@ -1594,6 +1595,14 @@ async def admin_restore(request: Request, force: int = 0):
     part.rename(incoming)
     _restart_soon()
     return {"ok": True, "bytes": incoming.stat().st_size}
+
+
+@app.post("/api/admin/syncthing", dependencies=[Depends(worker_auth)])
+def admin_syncthing(body: dict = Body(...)):
+    """The Pi's Syncthing API key (sent by `music-hunter pi syncthing`), so Sync can show the laptop's progress."""
+    db.set_setting(db.connect_library(), "syncthing_api_key", str(body.get("key", "")).strip() or None, log=False)
+    sync.Laptop.cache = None
+    return {"ok": True}
 
 
 @app.get("/api/admin/feedback", dependencies=[Depends(worker_auth)])

@@ -317,6 +317,12 @@ laptop_folder = "C:/Users/lachl/Music/Songs/Playlists"
 # Rekordbox's collection exported here (File > Export Collection in xml format) is read for its grids and my cues,
 # then deleted (rekordbox.py); checked every rekordbox_check_s seconds.
 rekordbox_inbox = "/share/syncthing/Songs/Rekordbox export"
+# 2026-12-07: how far the laptop has got, from the Pi's Syncthing (its API key is sent with `music-hunter pi syncthing`,
+# read from the Syncthing add-on's config over SSH; kept in the library's settings, never in a file here).
+syncthing_url = "http://68413af6-syncthing:8384"
+syncthing_folder = "s4hzo-gsbzn"                                              # Songs
+syncthing_device = "LM55SJL-K4ESI66-AXXQUZV-5XAWSW2-AVQ5ZXZ-SV3DREO-U22VMDE-3WVORQD"   # LachlanLaptop
+syncthing_check_s = 10
 rekordbox_check_s = 30
 
 [vocals]

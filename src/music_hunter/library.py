@@ -439,6 +439,17 @@ def clean_descriptions(conn: sqlite3.Connection) -> None:
                 conn.execute("UPDATE playlists SET description = NULL WHERE id = ?", (pid,))
 
 
+def fix_quality_marks(conn: sqlite3.Connection) -> int:
+    """A song marked as having its M4A whose file isn't one (a Find music Add swapped it for the pool's copy, fixed
+    2026-12-07) is fetched again: it never reached the laptop, and the 256k shown was wrong."""
+    with conn:
+        n = conn.execute("UPDATE tracks SET quality = NULL, quality_tried_at = NULL WHERE coalesce(quality, 0) >= 1"
+                         " AND file_path IS NOT NULL AND lower(file_path) NOT LIKE '%.m4a'").rowcount
+    if n:
+        db.log_event(conn, "quality_marks_fixed", tracks=n)
+    return n
+
+
 def spotify_playlist_info(link: str) -> dict:
     """{'kind', 'id', 'name', 'description', 'image'} for a Spotify playlist or track link."""
     from . import spotify

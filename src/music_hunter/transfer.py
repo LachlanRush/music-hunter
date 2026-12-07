@@ -250,6 +250,18 @@ def pi(action: str, server: str | None, lines: int = 200) -> None:
         r = requests.get(f"{base}/api/admin/code", headers=headers, timeout=60)
         r.raise_for_status()
         print(_describe_code(r.json()))
+    elif action == "syncthing":
+        import subprocess
+        from urllib.parse import urlparse
+
+        host = urlparse(base).hostname
+        key = subprocess.run(["ssh", "-o", "BatchMode=yes", f"root@{host}",
+                              "sed -n 's#.*<apikey>\\(.*\\)</apikey>.*#\\1#p' /app_configs/*_syncthing/config.xml"],
+                             capture_output=True, text=True, timeout=60).stdout.strip().splitlines()
+        if not key:
+            raise SystemExit("Couldn't read the Syncthing API key over SSH")
+        requests.post(f"{base}/api/admin/syncthing", json={"key": key[0]}, headers=headers, timeout=60).raise_for_status()
+        print("Sent; Sync now shows the laptop's progress.")
     elif action == "feedback":
         r = requests.get(f"{base}/api/admin/feedback", headers=headers, timeout=60)
         r.raise_for_status()

@@ -64,7 +64,7 @@ export interface Playlist {
   others?: {id: number; name: string}[];
   job?: Job | null;
   can_refresh?: boolean;
-  sync?: {on: boolean; tracks: number; ready: number};
+  sync?: {on: boolean; tracks: number; ready: number; laptop?: {done: number; connected: boolean} | null};
 }
 
 export const busy = (j: Job | null | undefined): boolean => !!j && (j.state === "queued" || j.state === "running");

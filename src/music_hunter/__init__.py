@@ -467,9 +467,10 @@ def main() -> None:
     p.add_argument("--send", action="store_true")
     p.add_argument("--server", default=None)
     p = sub.add_parser("pi", help="The app on the Pi: show its log, restart it, or install an update")
-    p.add_argument("action", choices=["log", "restart", "update", "feedback", "app", "push", "revert", "code"],
+    p.add_argument("action", choices=["log", "restart", "update", "feedback", "app", "push", "revert", "code", "syncthing"],
                    help="app: send the latest signed Android build to the Pi; push: run this working tree's code on"
-                   " the Pi without a release; revert: back to the released code; code: which code runs")
+                   " the Pi without a release; revert: back to the released code; code: which code runs; syncthing: send the Pi's"
+                   " Syncthing API key to the app (read over SSH), so Sync shows the laptop's progress")
     p.add_argument("--server", help="The app on the Pi (default: [worker] server)")
     p.add_argument("--lines", type=int, default=200)
 

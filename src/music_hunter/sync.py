@@ -65,9 +65,103 @@ def _tracks(lib, pid: int) -> list:
 
 
 def state(lib, pid: int) -> dict:
-    """For the Sync button: how many of the playlist's tracks are in the folder."""
-    tracks, kept = _tracks(lib, pid), _load(pid)["tracks"]
-    return {"on": is_on(lib, pid), "tracks": len(tracks), "ready": sum(str(t["id"]) in kept for t in tracks)}
+    """For the Sync button: how many of the playlist's tracks are in the folder on the Pi, and (2026-12-07) how many
+    of those the laptop has (None while unknown: Syncthing not reachable or no API key)."""
+    tracks, st = _tracks(lib, pid), _load(pid)
+    kept = st["tracks"]
+    on = is_on(lib, pid)
+    out = {"on": on, "tracks": len(tracks), "ready": sum(str(t["id"]) in kept for t in tracks), "laptop": None}
+    if on and st["folder"]:
+        ids = {str(t["id"]) for t in tracks}
+        out["laptop"] = Laptop.progress(lib, st["folder"], [d for k, d in kept.items() if k in ids])
+    return out
+
+
+class Laptop:
+    """What the laptop has, from the Pi's Syncthing: a file counts once Syncthing has scanned it at the size we wrote
+    and the laptop no longer needs it. Two requests for every playlist together (the folder's index under Playlists and
+    the laptop's still-needed list), refreshed in the background at most every syncthing_check_s, so the playlist's
+    own request never waits on Syncthing."""
+
+    cache: dict | None = None          # {"at", "index": {path: size}, "need": set, "connected", "prefix"}
+    busy = False
+    lock = threading.Lock()
+
+    @classmethod
+    def progress(cls, lib, rel: str, files: list[dict]) -> dict | None:
+        cls._refresh(lib)
+        c = cls.cache
+        if not c:
+            return None
+        base = f"{c['prefix']}/{rel}" if c["prefix"] else rel
+        done = 0
+        for d in files:
+            name = f"{base}/{d['file']}"
+            if c["index"].get(name) == d.get("size") and name not in c["need"]:
+                done += 1
+        return {"done": done, "connected": c["connected"]}
+
+    @classmethod
+    def _refresh(cls, lib) -> None:
+        import time
+
+        if cls.cache and time.time() - cls.cache["at"] < CFG.get("syncthing_check_s", 10):
+            return
+        key = db.get_setting(lib, "syncthing_api_key") or __import__("os").environ.get("SYNCTHING_API_KEY")
+        if not key or not CFG.get("syncthing_url"):
+            return
+        with cls.lock:
+            if cls.busy:
+                return
+            cls.busy = True
+        threading.Thread(target=cls._fetch, args=(key,), daemon=True).start()
+
+    @classmethod
+    def _fetch(cls, key: str) -> None:
+        import time
+
+        import requests
+
+        try:
+            url, folder, dev = CFG["syncthing_url"].rstrip("/"), CFG["syncthing_folder"], CFG["syncthing_device"]
+            h = {"X-API-Key": key}
+
+            def get(p, **params):
+                r = requests.get(f"{url}{p}", headers=h, params=params, timeout=15)
+                r.raise_for_status()
+                return r.json()
+            root = Path(get(f"/rest/config/folders/{folder}")["path"])
+            try:
+                prefix = Path(CFG["folder"]).relative_to(root).as_posix()
+            except ValueError:
+                return
+            prefix = "" if prefix == "." else prefix
+            index: dict = {}
+
+            def walk(items, at):
+                for it in items or []:
+                    name = f"{at}/{it['name']}" if at else it["name"]
+                    if "DIRECTORY" in it.get("type", ""):
+                        walk(it.get("children"), name)
+                    else:
+                        index[name] = it.get("size")
+            walk(get("/rest/db/browse", folder=folder, prefix=prefix, levels=6), prefix)
+            need, page = set(), 1
+            while True:
+                r = get("/rest/db/remoteneed", folder=folder, device=dev, page=page, perpage=2000)
+                files = r.get("files") or []
+                need |= {f["name"] for f in files}
+                if len(files) < 2000:
+                    break
+                page += 1
+            conn = (get("/rest/system/connections").get("connections") or {}).get(dev) or {}
+            cls.cache = {"at": time.time(), "index": index, "need": need, "connected": bool(conn.get("connected")),
+                         "prefix": prefix}
+        except Exception as e:  # noqa: BLE001 — unknown stays unknown
+            print(f"sync: Syncthing not reachable: {str(e)[:150]}", flush=True)
+            cls.cache = None
+        finally:
+            cls.busy = False
 
 
 def _temp(dest: Path) -> Path:

@@ -230,8 +230,9 @@ def sync_add(lib: sqlite3.Connection, sess: sqlite3.Connection, playlist_id: int
         from .library import add_to_playlist
         add_to_playlist(lib, playlist_id, lid, "added")          # (also takes it out of Recently deleted)
         with lib:
-            if p["file_path"]:
-                lib.execute("UPDATE tracks SET file_path = ? WHERE id = ?", (p["file_path"], lid))
+            if p["file_path"]:                       # only if the library has none: a song already there keeps its
+                lib.execute("UPDATE tracks SET file_path = coalesce(file_path, ?) WHERE id = ?",   # M4A (2026-12-07:
+                            (p["file_path"], lid))   # 9 songs had theirs swapped for the pool's .webm, still marked 256k)
     elif p["library_id"]:
         # Changed away from Add: leave the playlist if it's still only waiting there (never starred by me).
         with lib:

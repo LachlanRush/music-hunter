@@ -351,7 +351,7 @@ def test_sync_keeps_a_tagged_m4a_folder_and_a_rekordbox_file(tmp_path, monkeypat
     tags = js.loads(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format_tags", "-of", "json",
                                     str(folder / "Art & Co - One.m4a")], capture_output=True, text=True).stdout)
     assert tags["format"]["tags"]["title"] == "One" and "album" not in tags["format"]["tags"]   # no album (2026-11-12)
-    assert sync.state(conn, pid) == {"on": True, "tracks": 3, "ready": 2}
+    assert sync.state(conn, pid) == {"on": True, "tracks": 3, "ready": 2, "laptop": None}
     xml = (tmp_path / "share" / "rekordbox.xml").read_text()
     assert 'Rating="255"' in xml and 'Name="pump: 140"' in xml and "Art &amp; Co" in xml
     assert 'file://localhost/C:/Users/lachl/Music/Songs/Playlists/pump_%20140/Art%20%26%20Co%20-%20One.m4a' in xml
@@ -468,10 +468,10 @@ def test_sync_switch_through_the_api(tmp_path, monkeypatch):
     m4a("a.m4a")
     track("A", "T", file="library/a.m4a")
     with TestClient(web.app) as client:
-        assert client.get(f"/api/playlists/{pid}").json()["sync"] == {"on": False, "tracks": 1, "ready": 0}
+        assert client.get(f"/api/playlists/{pid}").json()["sync"] == {"on": False, "tracks": 1, "ready": 0, "laptop": None}
         assert client.put(f"/api/playlists/{pid}/sync", json={"on": True}).json()["on"] is True
         sync.wait()
-        assert client.get(f"/api/playlists/{pid}").json()["sync"] == {"on": True, "tracks": 1, "ready": 1}
+        assert client.get(f"/api/playlists/{pid}").json()["sync"] == {"on": True, "tracks": 1, "ready": 1, "laptop": None}
 
 
 def test_results_lines_stop_where_the_plays_run_out():
