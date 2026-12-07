@@ -14,7 +14,7 @@
   <div class="t">
     <b>{t.title}</b><span>{t.artist}</span>
     <span class="sub">
-      {#if t.audio}{fmt(t.duration_s)}{#if t.bpm_shown}{" • "}{t.bpm_shown}{/if}{#if t.bpm_override} → {t.bpm_override}{/if} • {(t.quality ?? 0) >= 2 ? "256" : "128"} kbps
+      {#if t.audio}{fmt(t.duration_s)}{#if t.bpm_shown}{" • "}{t.bpm_shown}{/if}{#if t.bpm_override} → {t.bpm_override}{/if} • {(t.quality ?? 0) >= 2 ? "256" : "128"}k
       {:else if status === "now"}<span class="row-step">Downloading now</span>
       {:else}{status || "No audio"}{/if}
     </span>
