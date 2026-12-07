@@ -290,7 +290,6 @@
           <p class="desc" onclick={() => editing.set({pid: id, name: p.name, description: p.description ?? ""})}>{p.description}</p>
         {/if}
         <div class="meta">{[plural(p.tracks.length, "track"), length(total), p.tempo?.target ? `${Math.round(p.tempo.target)} BPM` : ""].filter(Boolean).join(" · ")}</div>
-        {#if syncLabel(syncState)}<div class="meta sync">{syncLabel(syncState)}</div>{/if}
       </div>
     </section>
 
@@ -309,6 +308,7 @@
       </select>
       <button class="icon-btn" aria-label="More for this playlist" onclick={(e) => menuAt(e.currentTarget, playlistItems(p), false)}>
         <svg viewBox="0 0 24 24"><circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/></svg></button>
+      {#if syncLabel(syncState)}<span class="sync-line">{syncLabel(syncState)}</span>{/if}
     </section>
 
     <section class="tempo" aria-label="Tempo">
@@ -455,6 +455,7 @@
   .actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
   .actions .play-big { width: 44px; height: 44px; }
   .actions .play-big svg { width: 20px; height: 20px; }
+  .actions .sync-line { color: var(--muted); font-size: 13px; white-space: nowrap; font-variant-numeric: tabular-nums; }
   .filter { appearance: none; -webkit-appearance: none; border-radius: 999px; padding: 7px 14px; font: 600 13px var(--body);
     border: 0; cursor: pointer; background: var(--accent-soft); color: var(--accent); }
   .find { border: 0; border-radius: 999px; background: rgba(255, 255, 255, 0.07); padding: 7px 14px; font: 600 13px var(--body); color: var(--fg); }
