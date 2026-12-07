@@ -9,6 +9,7 @@
   import { player } from "../app";
   import { ask, askText } from "./dialogs";
   import Feedback from "./Feedback.svelte";
+  import Notices from "./Notices.svelte";
   import { pressable } from "./gestures";
   import { PAUSE, PLAY, SHUFFLE } from "./icons";
   import { editing, menuAt, menuPoint, sheet, toast, type MenuItem } from "./overlay";
@@ -261,6 +262,7 @@
 </script>
 
 <main bind:this={main}>
+  <Notices />
   {#if p}
     <section class="head">
       <button class="backlink" aria-label="Back to the playlists" onclick={() => go("/")}>‹</button>

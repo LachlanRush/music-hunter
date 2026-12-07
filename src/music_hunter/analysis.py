@@ -202,6 +202,16 @@ class Quality:
 
     signed_in_at: tuple[float, bool] | None = None   # (when checked, signed in?)
     announced = False                                # the app knows the sign-in works (it retries the ~130 kbps ones)
+    reported: str | None = None                      # the last state the app was told (state())
+
+    @staticmethod
+    def state() -> str:
+        """ok, signed_out, no_cookies or no_token: whether 256 kbps fetches can work, for the app's notice."""
+        if not Quality.cookies().exists():
+            return "no_cookies"
+        if not Quality.premium_ready():
+            return "no_token"
+        return "ok" if Quality.signed_in() else "signed_out"
 
     @staticmethod
     def premium_ready() -> bool:
@@ -767,7 +777,14 @@ def _quality_one(http, base: str, local) -> float:
 
     if not CONFIG["quality"]["enabled"]:
         return 3600
-    if Quality.premium_ready() and Quality.signed_in() and not Quality.announced:
+    state = Quality.state()
+    if state != Quality.reported:                        # the app shows it until it's fixed
+        try:
+            if http.post(f"{base}/quality/signin", params={"state": state}, timeout=60).status_code == 200:
+                Quality.reported = state
+        except requests.RequestException:
+            pass
+    if state == "ok" and not Quality.announced:
         # A new sign-in (a freshly exported cookies file): the ~130 kbps songs go first, not in 24 h. Only once per
         # sign-in: after a mere worker restart, songs YouTube has no 256 kbps file for were tried again for nothing.
         mark = local.folder / ".quality_signin" if local.folder else None
@@ -884,7 +901,52 @@ def quality_retry(lib) -> int:
         n = lib.execute("UPDATE tracks SET quality_tried_at = NULL WHERE coalesce(quality, 0) < 2"
                         " AND quality_tried_at IS NOT NULL").rowcount
     db.log_event(lib, "quality_retry", tracks=n)
+    signin_report(lib, "ok")
     return n
+
+
+SIGNIN_STATES = ("ok", "signed_out", "no_cookies", "no_token")
+
+
+def signin_report(lib, state: str) -> None:
+    """Whether the PC can fetch 256 kbps (2026-12-07: the sign-in lapsed on 2026-11-25 and only the Pi's log said so,
+    for two weeks). Reported by the worker at each check, and read from each fetch's result; shown in the app while
+    it isn't "ok" (notices())."""
+    if state not in SIGNIN_STATES:
+        return
+    old = db.get_setting(lib, "youtube_signin") or {}
+    if old.get("state") == state:
+        return
+    since = time.time()
+    if state == "signed_out":                        # from the first fetch it spoilt, if the log shows one
+        row = lib.execute(
+            "SELECT min(at) FROM events WHERE kind = 'track_quality' AND json_extract(data, '$.why') LIKE 'signed out%'"
+            " AND at > coalesce((SELECT max(at) FROM events WHERE kind = 'track_quality'"
+            "  AND json_extract(data, '$.quality') >= 2), '')").fetchone()
+        if row and row[0]:
+            import calendar
+            since = calendar.timegm(time.strptime(row[0][:19], "%Y-%m-%d %H:%M:%S"))
+    db.set_setting(lib, "youtube_signin", {"state": state, "since": since}, log=False)
+    db.log_event(lib, "youtube_signin", state=state, was=old.get("state"))
+
+
+def notices(lib) -> list[dict]:
+    """Problems I should know about, shown at the top of Home and every playlist until they're fixed."""
+    out = []
+    s = db.get_setting(lib, "youtube_signin") or {}
+    if CONFIG["quality"]["enabled"] and s.get("state") in SIGNIN_STATES[1:]:
+        n = lib.execute("SELECT count(*) FROM tracks WHERE file_path IS NOT NULL AND coalesce(quality, 0) < 2"
+                        " AND id IN (SELECT track_id FROM playlist_tracks)").fetchone()[0]
+        since = time.strftime("%-d %b", time.localtime(s["since"])) if s.get("since") else ""
+        what = {"signed_out": "The YouTube Music sign-in has expired",
+                "no_cookies": "The PC has no YouTube Music sign-in file",
+                "no_token": "The PC's token tool isn't running"}[s["state"]]
+        fix = ("Export the cookies again (private window) to secrets/youtube-cookies.txt on the PC."
+               if s["state"] != "no_token" else "Start the bgutil-provider container on the PC.")
+        out.append({"id": "youtube_signin", "title": f"{what}" + (f" (since {since})" if since else ""),
+                    "text": f"Playlist songs are downloading at ~130 kbps, not 256 ({n} so far). {fix}"
+                            " They'll be fetched again once it's fixed."})
+    return out
 
 
 def quality_receive(lib, track_id: int, body: bytes, ext: str, quality: int, lufs: float, peak: float, gain: float,
@@ -909,6 +971,10 @@ def quality_receive(lib, track_id: int, body: bytes, ext: str, quality: int, luf
     if relative(dest) != old:
         db.release_audio(lib, old)
     db.log_event(lib, "track_quality", track_id=track_id, quality=quality, bytes=len(body), why=why[:200] or None)
+    if quality >= 2:
+        signin_report(lib, "ok")
+    elif why.startswith("signed out"):
+        signin_report(lib, "signed_out")
     return True
 
 

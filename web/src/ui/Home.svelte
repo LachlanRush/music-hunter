@@ -9,6 +9,7 @@
   import { go, href } from "../core/router";
   import { askText, ask } from "./dialogs";
   import Feedback from "./Feedback.svelte";
+  import Notices from "./Notices.svelte";
   import { pressable } from "./gestures";
   import { menuAt, menuPoint, toast } from "./overlay";
   import { deleting, playlistItems } from "./playlistMenu";
@@ -280,6 +281,7 @@
 </script>
 
 <main bind:this={main} class:dragging-card={!!cardDrag || !!secDrag}>
+  <Notices />
   <section class="home" aria-label="Your playlists and folders">
     {#each sections as f (f.id)}
       <div class="folder" class:closed={closed.has(String(f.id))} class:dragging={secDrag?.id === f.id}

@@ -1478,6 +1478,18 @@ def quality_retry():
     return {"retry": analysis.quality_retry(db.connect_library())}
 
 
+@app.post("/api/worker/quality/signin", dependencies=[Depends(worker_auth)])
+def quality_signin(state: str):
+    """The worker's check of its YouTube sign-in (ok, signed_out, no_cookies, no_token): shown in the app if not ok."""
+    analysis.signin_report(db.connect_library(), state)
+    return {"ok": True}
+
+
+@app.get("/api/notices")
+def get_notices() -> list[dict]:
+    return analysis.notices(db.connect_library())
+
+
 @app.post("/api/worker/quality/{track_id}", dependencies=[Depends(worker_auth)])
 async def quality_file(track_id: int, request: Request, ext: str, quality: int, lufs: float, peak: float, gain: float,
                        why: str = ""):
