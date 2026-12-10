@@ -156,6 +156,61 @@ def test_same_bpm_render(lib):
         time.sleep(0.05)
 
 
+def test_song_eq_is_rendered_into_its_copies(lib):
+    """2026-12-10: a song's EQ, saved once, is rendered into the copies of the playlist it's in: a copy at its own
+    tempo while Set to BPM is off, and the stretched one; the Pi says which EQ a copy has. Flat again: the original."""
+    import subprocess
+    import time
+
+    from fastapi.testclient import TestClient
+    from music_hunter import tempo, web
+
+    conn, track, root = lib
+    t = track("Tone")
+    f = root / "library" / "Someone - Tone.webm"
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=80:duration=4",
+                    "-c:a", "libopus", str(f)], check=True)
+    pid = library.create_playlist(conn, "p")
+    library.add_to_playlist(conn, pid, t)
+    client = TestClient(web.app)
+    assert client.get(f"/tempo/{t}", params={"rate": 1, "pl": pid}).json() == {"state": "ready", "url": None,
+                                                                               "rate": 1.0, "eq": ""}
+    r = client.put(f"/api/tracks/{t}/eq", json={"low": 6.2, "mid": 0, "high": -30}).json()
+    assert r == {"eq": {"low": 6.0, "mid": 0.0, "high": -12.0}, "tag": "6_0_-12"}        # stepped and clamped
+    assert client.get(f"/api/playlists/{pid}").json()["tracks"][0]["eq"] == r["eq"]
+
+    def wait():
+        for _ in range(100):
+            st = client.get(f"/tempo/{t}", params={"rate": 1, "pl": pid}).json()
+            if st["state"] != "rendering":
+                return st
+            time.sleep(0.1)
+    st = wait()
+    assert st["state"] == "ready" and st["eq"] == "6_0_-12" and "eq=6_0_-12" in st["url"]
+    copy = client.get(st["url"]).content
+    level = lambda b: float(subprocess.run(["ffmpeg", "-hide_banner", "-i", "pipe:", "-af", "volumedetect", "-f", "null", "-"],
+                                           input=b, capture_output=True).stderr.decode().split("mean_volume: ")[1].split(" dB")[0])
+    # 80 Hz under a +6 dB shelf at 100 Hz, rendered 6 dB down (its headroom): about where it was.
+    assert abs(level(copy) - level(f.read_bytes())) < 2.5
+    for _ in range(50):                                                             # the background sync settles
+        if [p.name for p in (root / "cache" / "tempo").glob("*.webm")] == [f"pl{pid}-{t}-1.000-e6_0_-12.webm"]:
+            break
+        time.sleep(0.1)
+    assert [p.name for p in (root / "cache" / "tempo").glob("*.webm")] == [f"pl{pid}-{t}-1.000-e6_0_-12.webm"]
+    client.put(f"/api/tracks/{t}/eq", json={})                                      # flat: the original again
+    assert client.get(f"/tempo/{t}", params={"rate": 1, "pl": pid}).json()["url"] is None
+    for _ in range(50):
+        if not list((root / "cache" / "tempo").glob("*.webm")):
+            break
+        time.sleep(0.1)
+    assert not list((root / "cache" / "tempo").glob("*.webm"))
+    assert client.get(f"/tempo/{t}/audio", params={"rate": 1, "pl": pid, "eq": "../x"}).status_code == 400
+    for _ in range(100):
+        if not tempo.RENDERER.queue and tempo.RENDERER.current is None:
+            break
+        time.sleep(0.05)
+
+
 def test_feedback(lib, monkeypatch):
     from fastapi.testclient import TestClient
     from music_hunter import web
@@ -717,45 +772,65 @@ def test_one_recording_twice_is_merged(lib):
     assert library.merge_duplicates(conn) == 0
 
 
-def test_sync_keeps_a_set_to_bpm_folder_while_ticked(tmp_path, monkeypatch):
-    """2026-11-27 (#148): with Set to BPM ticked, a synced playlist's folder gets "<target> BPM/" with every song at
-    the tempo the player plays it at (a song's own "Play at … BPM" included), and rekordbox.xml a playlist for it;
-    another target replaces it, unticking removes it."""
+def test_sync_playlist_folder_plays_as_in_the_playlist_and_originals_at_the_top(tmp_path, monkeypatch):
+    """2026-12-10: a synced playlist's folder holds each song as it plays there (stretched to Set to BPM while ticked,
+    a song's own "Play at … BPM" included, and EQ'd), and Originals/<the same path>/ the originals; rekordbox.xml
+    lists the playlist versions only. The old "<target> BPM" subfolder goes."""
+    import json as js
     import subprocess
 
-    from music_hunter import tempo
+    from music_hunter import eq, tempo
     sync, conn, pid, track, m4a = _sync_setup(tmp_path, monkeypatch)
     m4a("a.m4a"); m4a("b.m4a")
     a = track("Art", "One", stars=5, file="library/a.m4a")
     b = track("Art", "Two", stars=4, file="library/b.m4a")
     with conn:
         conn.execute("UPDATE tracks SET duration_s = 1.0, bpm = 133.0 WHERE id = ?", (b,))
+    # A list kept before 2026-12-10, with a Set to BPM subfolder: the subfolder goes, the plain copies stay.
+    share = tmp_path / "share"
+    folder, orig = share / "pump_ 140", share / "Originals" / "pump_ 140"
+    (folder / "140 BPM").mkdir(parents=True)
+    (folder / "140 BPM" / "Art - One.m4a").write_bytes(b"x")
+    (sync._list_file(pid)).parent.mkdir(parents=True, exist_ok=True)
+    sync._list_file(pid).write_text(js.dumps({"folder": "pump_ 140", "tracks": {},
+        "bpm": {"name": "140 BPM", "tracks": {str(a): {"file": "Art - One.m4a"}}}}))
     db.set_setting(conn, sync.setting(pid), True)
     sync.run_once(conn)
-    folder = tmp_path / "share" / "pump_ 140"
-    assert not (folder / "140 BPM").exists()                       # not ticked: no folder
+    assert not (folder / "140 BPM").exists()
+    assert sorted(f.name for f in folder.iterdir()) == sorted(f.name for f in orig.iterdir()) == ["Art - One.m4a", "Art - Two.m4a"]
+    length = lambda f: float(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of",
+                                             "csv=p=0", str(f)], capture_output=True, text=True).stdout)
+    assert abs(length(folder / "Art - Two.m4a") - length(orig / "Art - Two.m4a")) < 0.05    # not ticked: as it is
 
     tempo.save(conn, tempo.playlist_key(pid), True, 140.0, typed=True)
     sync.run_once(conn)
-    sub = folder / "140 BPM"
-    assert sorted(f.name for f in sub.iterdir()) == ["Art - One.m4a", "Art - Two.m4a"]
-    length = lambda f: float(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of",
-                                             "csv=p=0", str(f)], capture_output=True, text=True).stdout)
-    assert abs(length(sub / "Art - One.m4a") - length(folder / "Art - One.m4a")) < 0.05   # already at 140
-    assert length(sub / "Art - Two.m4a") < length(folder / "Art - Two.m4a") * 0.97         # 133 → 140: shorter
-    xml = (tmp_path / "share" / "rekordbox.xml").read_text()
-    assert 'Name="pump: 140 (140 BPM)"' in xml and "/140%20BPM/Art%20-%20Two.m4a" in xml
-    assert xml.count('AverageBpm="140.00"') == 3 and xml.count('AverageBpm="133.00"') == 1   # Two: 133 → 140
-    with conn:
-        conn.execute("UPDATE playlist_tracks SET bpm_override = 145 WHERE track_id = ?", (a,))
-    sync.run_once(conn)
-    assert 'AverageBpm="145.00"' in (tmp_path / "share" / "rekordbox.xml").read_text()
+    assert abs(length(folder / "Art - One.m4a") - length(orig / "Art - One.m4a")) < 0.05    # already at 140
+    assert length(folder / "Art - Two.m4a") < length(orig / "Art - Two.m4a") * 0.97         # 133 → 140: shorter
+    xml = (share / "rekordbox.xml").read_text()
+    assert "Originals" not in xml and "BPM)" not in xml
+    assert xml.count('AverageBpm="140.00"') == 2                                           # both play at 140
+    assert sync.state(conn, pid)["ready"] == 2
 
-    tempo.save(conn, tempo.playlist_key(pid), True, 138.0, typed=True)
+    # A song's EQ: its playlist version is rendered again, the original stays as it was.
+    before = (orig / "Art - One.m4a").stat().st_mtime_ns
+    with conn:
+        conn.execute("UPDATE tracks SET eq = ? WHERE id = ?", (eq.dump({"low": 6, "mid": 0, "high": -3}), a))
+    assert sync.state(conn, pid)["ready"] == 1
     sync.run_once(conn)
-    assert not (folder / "140 BPM").exists() and (folder / "138 BPM").exists()
+    assert sync.state(conn, pid)["ready"] == 2
+    kept = sync._load(pid)["tracks"][str(a)]
+    assert kept["eq"] == "6_0_-3" and (orig / "Art - One.m4a").stat().st_mtime_ns == before
+
+    # Unticked: back to plain copies; renamed / moved into a folder: both folders follow.
     tempo.save(conn, tempo.playlist_key(pid), False, None, typed=False)
+    with conn:
+        conn.execute("UPDATE tracks SET eq = NULL")
     sync.run_once(conn)
-    assert not (folder / "138 BPM").exists()
-    assert sorted(f.name for f in folder.iterdir()) == ["Art - One.m4a", "Art - Two.m4a"]
-    assert "BPM)" not in (tmp_path / "share" / "rekordbox.xml").read_text()
+    assert abs(length(folder / "Art - Two.m4a") - length(orig / "Art - Two.m4a")) < 0.05
+    library.rename_playlist(conn, pid, "pumped")
+    sync.run_once(conn)
+    assert (share / "pumped" / "Art - One.m4a").exists() and (share / "Originals" / "pumped" / "Art - One.m4a").exists()
+    assert not folder.exists() and not orig.exists()
+    library.remove_from_playlist(conn, pid, b)
+    sync.run_once(conn)
+    assert not (share / "Originals" / "pumped" / "Art - Two.m4a").exists()

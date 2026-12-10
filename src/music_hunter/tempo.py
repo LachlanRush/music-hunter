@@ -218,11 +218,16 @@ def scope_for(session: int | None, playlist: int | None) -> str:
     return f"find{session}" if session is not None else f"pl{playlist}"
 
 
-def target(scope: str, track_id: int, rate: float) -> Path:
-    return path("cache") / "tempo" / f"{scope}-{track_id}-{round(rate, 3):.3f}.webm"
+def target(scope: str, track_id: int, rate: float, eqt: str = "") -> Path:
+    """A copy's file: the stretch, and the song's EQ if it has one (eq.tag; 2026-12-10)."""
+    return path("cache") / "tempo" / f"{scope}-{track_id}-{round(rate, 3):.3f}{f'-e{eqt}' if eqt else ''}.webm"
 
 
-NAME = re.compile(r"^(?P<scope>[a-z]+\d+)-(?P<track>\d+)-(?P<rate>[\d.]+)\.webm$")
+NAME = re.compile(r"^(?P<scope>[a-z]+\d+)-(?P<track>\d+)-(?P<rate>[\d.]+)(?:-e(?P<eq>[-\d._]+))?\.webm$")
+
+
+def _key(m: re.Match) -> tuple[int, float, str]:
+    return int(m["track"]), float(m["rate"]), m["eq"] or ""
 
 
 def _copies(scope: str):
@@ -230,7 +235,15 @@ def _copies(scope: str):
     for f in folder.glob(f"{scope}-*.webm") if folder.exists() else []:
         m = NAME.match(f.name)
         if m and m["scope"] == scope:
-            yield f, int(m["track"]), float(m["rate"])
+            yield (f, *_key(m))
+
+
+def song_eq(lib, track_id: int) -> str:
+    """The song's EQ as a tag ("" for flat), for its copies."""
+    from . import eq
+
+    r = lib.execute("SELECT eq FROM tracks WHERE id = ?", (track_id,)).fetchone()
+    return eq.tag(eq.load(r[0])) if r else ""
 
 
 NOW, NEXT, LATER = 0, 1, 2                           # the track playing, the one after it, everything else
@@ -264,7 +277,7 @@ class Renderer:
     def pending(self) -> set[Path]:
         return set(self.level) | set(self.running.values())
 
-    def submit(self, src: Path, dest: Path, rate: float, urgent: bool | int) -> str:
+    def submit(self, src: Path, dest: Path, rate: float, urgent: bool | int, eqt: str = "") -> str:
         level = urgent if isinstance(urgent, int) and not isinstance(urgent, bool) else (NOW if urgent else LATER)
         if dest.exists():
             return "ready"
@@ -284,7 +297,7 @@ class Renderer:
                         self.level[dest] = level
                         self.cv.notify_all()
                 return "rendering"
-            job = (src, dest, rate, time.monotonic())
+            job = (src, dest, rate, time.monotonic(), eqt)
             (self.queues[level].appendleft if level == NOW else self.queues[level].append)(job)
             self.level[dest] = level
             for lane in ("player", "any"):
@@ -326,11 +339,11 @@ class Renderer:
                     if job is None:
                         self.threads.pop(lane, None)
                         return
-                src, dest, rate, queued_at = job
+                src, dest, rate, queued_at, eqt = job
                 self.running[lane] = dest
             t0 = time.monotonic()
             try:
-                _render(src, dest, rate, background=lv == LATER)
+                _render(src, dest, rate, background=lv == LATER, eqt=eqt)
                 db.log_event(db.connect_library(), "tempo_rendered", file=dest.name, level=lv, lane=lane,
                              waited_s=round(t0 - queued_at, 1), seconds=round(time.monotonic() - t0, 1))
             except subprocess.CalledProcessError as e:
@@ -352,12 +365,15 @@ class Renderer:
 RENDERER = Renderer()
 
 
-def _render(src: Path, dest: Path, rate: float, background: bool = False) -> None:
+def _render(src: Path, dest: Path, rate: float, background: bool = False, eqt: str = "") -> None:
+    from . import eq
+
     dest.parent.mkdir(parents=True, exist_ok=True)
     part = dest.with_name(f"{dest.stem}.{threading.get_ident()}.part.webm")   # two lanes: never the same part file
+    af = ([f"rubberband=tempo={rate}:pitchq=quality"] if rate != 1.0 else []) + eq.filters(eq.from_tag(eqt))
     try:
         subprocess.run(["nice", "-n", "15"] * background + ["ffmpeg", "-v", "error", "-y", "-i", str(src), "-vn",
-                        "-af", f"rubberband=tempo={rate}:pitchq=quality",
+                        "-af", ",".join(af or ["anull"]),
                         "-c:a", "libopus", "-b:a", f"{CFG['bitrate_kbps']}k", str(part)],
                        check=True, capture_output=True, text=True)
         part.rename(dest)
@@ -377,19 +393,20 @@ def _trim() -> None:
         f.unlink(missing_ok=True)
 
 
-def status(scope: str, track_id: int, source: str, rate: float, urgent: bool | int = True) -> str:
+def status(scope: str, track_id: int, source: str, rate: float, urgent: bool | int = True, eqt: str = "") -> str:
     """'ready', 'rendering' (queued now if needed) or 'failed'. `urgent`: True (the track playing), False (kept
-    ready in the background), or a level (NOW, NEXT, LATER)."""
-    return RENDERER.submit(resolve(source), target(scope, track_id, rate), round(rate, 3), urgent)
+    ready in the background), or a level (NOW, NEXT, LATER). `eqt`: the song's EQ (eq.tag), rendered in too."""
+    return RENDERER.submit(resolve(source), target(scope, track_id, rate, eqt), round(rate, 3), urgent, eqt)
 
 
-def _prune(scope: str, wanted: set[tuple[int, float]]) -> None:
-    """Delete this scope's copies that aren't wanted (other targets, tracks gone), and stop queued renders of them."""
-    unwanted = {f for f, tid, rate in _copies(scope) if (tid, rate) not in wanted}
+def _prune(scope: str, wanted: set[tuple[int, float, str]]) -> None:
+    """Delete this scope's copies that aren't wanted (other targets or EQs, tracks gone), and stop queued renders of
+    them."""
+    unwanted = {f for f, *key in _copies(scope) if tuple(key) not in wanted}
     stale = set()
     for dest in [j[1] for j in RENDERER.queue] + list(RENDERER.running.values()):
         m = NAME.match(dest.name)
-        if m and m["scope"] == scope and (int(m["track"]), float(m["rate"])) not in wanted:
+        if m and m["scope"] == scope and _key(m) not in wanted:
             stale.add(dest)
     RENDERER.drop(stale)
     for f in unwanted:
@@ -398,12 +415,15 @@ def _prune(scope: str, wanted: set[tuple[int, float]]) -> None:
 
 def sync_playlist(lib, pid: int) -> dict:
     """A playlist's copies: every track with audio at the current target (queued in the background); anything else
-    in its scope deleted. Called when the setting changes, tracks are added or removed, and at start-up."""
+    in its scope deleted. Called when the setting changes, tracks are added or removed, a song's EQ changes, and at
+    start-up. A song with an EQ also gets a copy at its own tempo (what plays while Set to BPM is off)."""
+    from . import eq
+
     s = playlist_settings(lib, pid)
     core = playlist_tempo(lib, pid)
     scope = scope_for(None, pid)
-    wanted: set[tuple[int, float]] = set()
-    for t in lib.execute("SELECT t.id, t.bpm, t.file_path, pt.bpm_override FROM playlist_tracks pt JOIN tracks t"
+    wanted: set[tuple[int, float, str]] = set()
+    for t in lib.execute("SELECT t.id, t.bpm, t.file_path, t.eq, pt.bpm_override FROM playlist_tracks pt JOIN tracks t"
                          " ON t.id = pt.track_id WHERE pt.playlist_id = ? AND t.file_path IS NOT NULL", (pid,)):
         if not resolve(t["file_path"]).exists():
             continue
@@ -411,9 +431,12 @@ def sync_playlist(lib, pid: int) -> dict:
         rates = {rate_for(t["bpm"], s, ignore_off=True)[0]} if s.get("engaged") or s["on"] else set()
         if t["bpm_override"]:
             rates.add(override_rate(t["bpm"], t["bpm_override"], core and core["center"]) or 1.0)
-        for rate in rates - {1.0}:
-            wanted.add((t["id"], rate))
-            status(scope, t["id"], t["file_path"], rate, urgent=False)
+        eqt = eq.tag(eq.load(t["eq"]))
+        if eqt:
+            rates.add(1.0)
+        for rate in rates if eqt else rates - {1.0}:
+            wanted.add((t["id"], rate, eqt))
+            status(scope, t["id"], t["file_path"], rate, urgent=False, eqt=eqt)
     _prune(scope, wanted)
     return s
 
@@ -430,15 +453,14 @@ def sync_session(sess, session: int) -> None:
     # Pi rendered it again, up to three times; 2026-11-25).
     with RENDERER.cv:
         pending = list(RENDERER.pending)
-    in_flight = [(int(m["track"]), float(m["rate"])) for m in (NAME.match(d.name) for d in pending)
-                 if m and m["scope"] == scope]
+    in_flight = [_key(m) for m in (NAME.match(d.name) for d in pending) if m and m["scope"] == scope]
     wanted = set()
-    for tid, rate in [(tid, rate) for _, tid, rate in _copies(scope)] + in_flight:
-        if tid in played and tid not in recent:
+    for tid, rate, eqt in [tuple(k) for _, *k in _copies(scope)] + in_flight:
+        if tid in played and tid not in recent or eqt:
             continue
         bpm = sess.execute("SELECT bpm FROM tracks WHERE id = ?", (tid,)).fetchone()
         if bpm and rate_for(bpm[0], s, ignore_off=True)[0] == rate:
-            wanted.add((tid, rate))
+            wanted.add((tid, rate, eqt))
     _prune(scope, wanted)
 
 

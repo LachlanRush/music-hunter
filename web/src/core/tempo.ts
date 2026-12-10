@@ -1,7 +1,9 @@
 // Set to BPM: songs play at the playlist's tempo, pitch kept, from stretched copies the Pi renders (Rubber Band).
 // Until a song's copy is ready the original plays, and the copy swaps in at the same point in the music.
 
-export type CopyState = {state: "ready" | "rendering" | "failed"; url?: string | null; rate?: number};
+// A playlist's copies also carry the song's EQ (2026-12-10): the Pi renders it in, and says which EQ (`eq`, a tag like
+// "3_0_-1.5"; "" for none) the copy has, so the player only applies the difference live.
+export type CopyState = {state: "ready" | "rendering" | "failed"; url?: string | null; rate?: number; eq?: string};
 
 export interface TempoSource {
   /** Is the copy of `id` at `rate` ready? Asks the Pi to make it if not (`ahead`: after the playing song's). */
@@ -32,6 +34,8 @@ const START_WAIT_MS = 350;      // how long a song's start waits to hear whether
 export class TempoFollower {
   /** The rate of what's loaded now (1 = the original). */
   loaded = 1;
+  /** The EQ rendered into what's loaded ("" = none). */
+  loadedEq = "";
   private song = 0;            // which song this is about (a new song or a stop cancels everything before it)
   private op = 0;              // the latest change for this song (a newer setting overrides an older one)
   private starting = false;    // a song's start is still asking for its copy
@@ -47,10 +51,11 @@ export class TempoFollower {
    *  (2026-11-20, "Switching to 140 BPM…" while Bang's copy was ready: a playlist refresh during the start counted as
    *  a newer change, so the start gave up on the copy it had been told was ready; and a failed check was never
    *  repeated. Now only a new song cancels a start, and a failed check is tried again.) */
-  async start(id: number, original: string, rate: number): Promise<string> {
+  async start(id: number, original: string, rate: number, eq = ""): Promise<string> {
     const song = ++this.song, op = ++this.op;
     this.loaded = 1;
-    if ((rate && rate !== 1) || this.source.corrects) {
+    this.loadedEq = "";
+    if ((rate && rate !== 1) || eq || this.source.corrects) {
       this.starting = true;
       // The Pi normally answers in ~10 ms, but a busy Pi took 1.5 s (Surrender, 2026-11-20): after a moment the song
       // starts on the original and the copy takes over at the same place once the Pi has answered. A playlist's Pi
@@ -59,43 +64,44 @@ export class TempoFollower {
       const asked = this.source.status(id, rate || 1);
       const s = await Promise.race([asked, sleep(START_WAIT_MS).then(() => null)]);
       if (song === this.song) this.starting = false;
-      const want = s?.rate || rate || 1;
+      const want = s?.rate || rate || 1, wantEq = s ? s.eq ?? eq : eq;
       if (song === this.song && s && s.state === "ready" && s.url) {
         this.loaded = want;
+        this.loadedEq = s.eq ?? "";
         this.changed(want);
         return s.url;
       }
       if (song === this.song && !s) {
         void asked.then((late) => {                 // (after the caller has loaded the original)
-          const w = late.rate || rate || 1;
-          if (song !== this.song || op !== this.op || w === 1) return;
-          if (late.state === "ready" && late.url) this.doSwap(late.url, w);
+          const w = late.rate || rate || 1, we = late.eq ?? eq;
+          if (song !== this.song || op !== this.op || (w === 1 && !we)) return;
+          if (late.state === "ready" && late.url) this.doSwap(late.url, w, late.eq ?? "");
           else void this.follow(song, op, id, w);
         });
-      } else if (song === this.song && want !== 1) void this.follow(song, op, id, want);
+      } else if (song === this.song && (want !== 1 || wantEq)) void this.follow(song, op, id, want);
     }
     this.changed(1);
     return original;
   }
 
   /** What the next song would start with now (asks for its copy ahead if it isn't made yet). */
-  async peek(id: number, original: string, rate: number): Promise<{url: string; rate: number}> {
-    if (rate && rate !== 1) {
-      const s = await this.source.status(id, rate, true);
-      if (s.state === "ready" && s.url) return {url: s.url, rate};
+  async peek(id: number, original: string, rate: number, eq = ""): Promise<{url: string; rate: number; eq: string}> {
+    if ((rate && rate !== 1) || eq) {
+      const s = await this.source.status(id, rate || 1, true);
+      if (s.state === "ready" && s.url) return {url: s.url, rate: s.rate || rate || 1, eq: s.eq ?? ""};
     }
-    return {url: original, rate: 1};
+    return {url: original, rate: 1, eq: ""};
   }
 
   /** The setting changed while a song plays: change copies, keeping the place in the music. */
-  async retune(id: number, original: string, rate: number): Promise<void> {
+  async retune(id: number, original: string, rate: number, eq = ""): Promise<void> {
     rate = rate || 1;
-    if (this.starting || rate === this.loaded) return;       // (its start is still sorting out its copy)
+    if (this.starting || (rate === this.loaded && eq === this.loadedEq)) return;   // (its start is still sorting out its copy)
     const song = this.song, op = ++this.op;
-    if (rate === 1) return this.doSwap(original, 1);
+    if (rate === 1 && !eq) return this.doSwap(original, 1, "");
     const s = await this.source.status(id, rate);
     if (song !== this.song || op !== this.op) return;
-    if (s.state === "ready" && s.url) this.doSwap(s.url, rate);
+    if (s.state === "ready" && s.url) this.doSwap(s.url, s.rate || rate, s.eq ?? "");
     else void this.follow(song, op, id, rate);
   }
 
@@ -105,9 +111,10 @@ export class TempoFollower {
     this.starting = false;
   }
 
-  private doSwap(url: string, rate: number): void {
+  private doSwap(url: string, rate: number, eq = ""): void {
     const was = this.loaded;
     this.loaded = rate;
+    this.loadedEq = eq;
     this.swap(url, rate, was);
     this.changed(rate);
   }
@@ -119,7 +126,7 @@ export class TempoFollower {
       if (song !== this.song || op !== this.op) return;
       const s = await this.source.status(id, rate);
       if (song !== this.song || op !== this.op) return;
-      if (s.state === "ready" && s.url) return this.doSwap(s.url, rate);
+      if (s.state === "ready" && s.url) return this.doSwap(s.url, s.rate || rate, s.eq ?? "");
       if (s.state !== "rendering" && ++failures > 5) return;   // (a check that failed, e.g. the network: again)
     }
   }

@@ -1,3 +1,5 @@
+import type { Eq, EqConfig } from "./api";
+
 // What actually makes the sound. The player talks to one of these; in a browser it's the BrowserEngine below, in the
 // phone app (milestone 4) the native player behind a bridge.
 
@@ -35,6 +37,9 @@ export interface Engine {
   /** What's most likely next: fetched ahead so it starts at once (the app's player also goes on to it by itself when
    *  a song ends, with the screen off). */
   preload(url: string | null, meta?: Meta): void;
+  /** EQ applied live on top of what's loaded (2026-12-10): the difference between the song's EQ and the one rendered
+   *  into its copy. `live`: it's being set right now (a phone's browser then switches to Web Audio to be heard). */
+  setEq?(eq: Eq, cfg: EqConfig, live: boolean): void;
   /** Find music's − / + in the phone's notification: null = not Find music, 0 = neither chosen, 1 = −, 3 = +. */
   setVotes?(v: number | null): void;
   on(listener: (e: EngineEvent) => void): () => void;
@@ -48,6 +53,9 @@ export class BrowserEngine implements Engine {
   private listeners = new Set<(e: EngineEvent) => void>();
   private ctx: AudioContext | null = null;
   private gains: GainNode[] = [];
+  private eqNodes: BiquadFilterNode[][] = [];
+  private eq: Eq = {low: 0, mid: 0, high: 0};
+  private eqCfg: EqConfig | null = null;
   private volume: GainNode | null = null;
   private gainDb = 0;
   private headroom = 6;
@@ -149,25 +157,56 @@ export class BrowserEngine implements Engine {
     if (this.spare.src !== want && this.el.src !== want) this.spare.src = want;
   }
 
+  setEq(eq: Eq, cfg: EqConfig, live: boolean): void {
+    this.eq = eq;
+    this.eqCfg = cfg;
+    const on = !!(eq.low || eq.mid || eq.high);
+    if (!this.ctx && live && on && !this.desktop) {    // (a phone: only while it's being set; stays for the visit)
+      this.wire();
+      if (this.ctx!.state === "suspended") void this.ctx!.resume().catch(() => {});
+    }
+    this.applyEq();
+  }
+
+  private applyEq(): void {
+    const c = this.eqCfg;
+    if (!c) return;
+    for (const [low, mid, high] of this.eqNodes) {
+      low.frequency.value = c.low_hz; low.gain.value = this.eq.low;
+      mid.frequency.value = c.mid_hz; mid.Q.value = c.mid_q; mid.gain.value = this.eq.mid;
+      high.frequency.value = c.high_hz; high.gain.value = this.eq.high;
+    }
+  }
+
   // Computers level through Web Audio (one gain per element, then the volume); phones use the element's own volume,
-  // so the browser treats it as ordinary playback and shows its lock-screen controls.
+  // so the browser treats it as ordinary playback and shows its lock-screen controls (a phone switches to Web Audio
+  // only while a song's EQ is being set). Each element: its EQ (low shelf, bell, high shelf), its gain, the volume.
   private wire(): void {
     if (this.ctx) return;
     this.ctx = new AudioContext();
     this.volume = this.ctx.createGain();
     this.volume.gain.value = this.vol;
     this.volume.connect(this.ctx.destination);
+    this.eqNodes = [];
     this.gains = this.els.map((el) => {
-      const g = this.ctx!.createGain();
-      this.ctx!.createMediaElementSource(el).connect(g).connect(this.volume!);
+      const ctx = this.ctx!;
+      const g = ctx.createGain();
+      const low = ctx.createBiquadFilter(), mid = ctx.createBiquadFilter(), high = ctx.createBiquadFilter();
+      low.type = "lowshelf"; mid.type = "peaking"; high.type = "highshelf";
+      [low, mid, high].forEach((f) => { f.gain.value = 0; });
+      this.eqNodes.push([low, mid, high]);
+      el.volume = 1;
+      ctx.createMediaElementSource(el).connect(low).connect(mid).connect(high).connect(g).connect(this.volume!);
       return g;
     });
+    this.applyEq();
     this.applyLevel();
   }
 
   private applyLevel(): void {
-    if (this.desktop) {
-      this.gains.forEach((g, i) => { if (i === this.active) g.gain.value = Math.pow(10, this.gainDb / 20); });
+    if (this.ctx) {
+      const db = this.gainDb - (this.desktop ? 0 : this.headroom);   // (a phone keeps its headroom: no jump)
+      this.gains.forEach((g, i) => { if (i === this.active) g.gain.value = Math.pow(10, db / 20); });
     } else {
       this.el.volume = Math.min(1, Math.pow(10, (this.gainDb - this.headroom) / 20));
     }

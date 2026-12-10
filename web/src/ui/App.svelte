@@ -4,6 +4,7 @@
   import { route } from "../core/router";
   import AddToPlaylist from "./AddToPlaylist.svelte";
   import EditDetails from "./EditDetails.svelte";
+  import EqPanel from "./EqPanel.svelte";
   import FullView from "./FullView.svelte";
   import Home from "./Home.svelte";
   import Menu from "./Menu.svelte";
@@ -28,5 +29,6 @@
 <Toast />
 <EditDetails />
 <AddToPlaylist />
+<EqPanel />
 <PlayerBar onopen={() => fullView.set(true)} />
 {#if $fullView}<FullView onclose={() => fullView.set(false)} />{/if}

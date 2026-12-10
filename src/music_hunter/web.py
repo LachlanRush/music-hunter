@@ -620,6 +620,12 @@ class TempoBody(BaseModel):
     bpm: float | None = None          # left out: as it was; null: the playlist's own tempo
 
 
+def _eq_view() -> dict:
+    from . import eq
+
+    return eq.view()
+
+
 def _tempo_view(s: dict) -> dict:
     return {"on": s["on"], "bpm": s["bpm"], "target": s["target"], "auto": s.get("auto"),
             "max_stretch": CONFIG["tempo"].get("play_max_stretch", CONFIG["bpm"]["max_stretch"])}
@@ -882,7 +888,7 @@ def retry_import(playlist_id: int) -> dict:
 def get_playlist(playlist_id: int) -> dict:
     conn = db.connect()
     p = _playlist_or_404(conn, playlist_id)
-    from . import tempo
+    from . import eq, tempo
 
     tracks = library.playlist_tracks(conn, playlist_id)
     s = tempo.playlist_settings(conn, playlist_id)
@@ -894,19 +900,19 @@ def get_playlist(playlist_id: int) -> dict:
         if s["on"] and t["bpm_override"]:                       # this track's own tempo in this playlist wins
             rate = tempo.override_rate(t["bpm"], t["bpm_override"], around) or 1.0
             note = f"Set to {t['bpm_override']:g} BPM"
-        return {**t, "audio": f"/audio/{t['id']}" if t["has_audio"] else None,
+        return {**t, "eq": eq.load(t["eq"]), "audio": f"/audio/{t['id']}" if t["has_audio"] else None,
                 "art": f"/art/{t['id']}" if t["has_art"] else None,
                 "bpm_shown": tempo.shown_bpm(t["bpm"], around), "rate": rate, "tempo_note": note}
     return {"id": p["id"], "name": p["name"], "description": p["description"],
             "image": library.cover_url(p["id"], p["image_path"]),
             "job": _job_view(jobs.latest_for(conn, playlist_id)),
-            "deleted": [{**d, "art": f"/art/{d['id']}" if d["has_art"] else None,
+            "deleted": [{**d, "eq": eq.load(d["eq"]), "art": f"/art/{d['id']}" if d["has_art"] else None,
                          "audio": f"/audio/{d['id']}" if d["has_audio"] else None, "rate": 1.0}
                         for d in library.deleted_tracks(conn, playlist_id)],
             "can_refresh": bool((jobs.latest_for(conn, playlist_id, "import") or {}).get("payload", {}).get("link")),
             "tracks": [view(t) for t in tracks], "tempo": _tempo_view(s),
             "others": [{"id": o["id"], "name": o["name"]} for o in library.list_playlists(conn) if o["id"] != playlist_id],
-            "max_stretch": CONFIG["tempo"].get("play_max_stretch", CONFIG["bpm"]["max_stretch"]), "phone_headroom_db": CONFIG["loudness"]["phone_headroom_db"],
+            "eq": _eq_view(), "max_stretch": CONFIG["tempo"].get("play_max_stretch", CONFIG["bpm"]["max_stretch"]), "phone_headroom_db": CONFIG["loudness"]["phone_headroom_db"],
             "back_restart_s": CONFIG["ui"]["back_restart_s"], "sync": sync.state(conn, playlist_id),
             "folder_id": p["folder_id"], "folders": library.list_folders(conn),
             "min_stars": db.get_setting(conn, f"min_stars:{playlist_id}", 0)}
@@ -972,6 +978,36 @@ def playlist_rate(playlist_id: int, track_id: int) -> dict:
         raise HTTPException(404, "No such track")
     rate, note = tempo.rate_for(t["bpm"], tempo.playlist_settings(conn, playlist_id))
     return {"rate": rate, "tempo_note": note}
+
+
+class EqBody(BaseModel):
+    low: float = 0
+    mid: float = 0
+    high: float = 0
+
+
+@app.put("/api/tracks/{track_id}/eq")
+def set_track_eq(track_id: int, body: EqBody) -> dict:
+    """A song's EQ (2026-12-10), the same in every playlist: saved, then rendered into the copies of every playlist
+    it's in (the player asks for the playing song's copy first) and the laptop's files. All zero clears it."""
+    from . import eq, tempo
+
+    conn = db.connect()
+    if conn.execute("SELECT 1 FROM tracks WHERE id = ?", (track_id,)).fetchone() is None:
+        raise HTTPException(404, "No such track")
+    value = eq.clean(body.model_dump())
+    with conn:
+        conn.execute("UPDATE tracks SET eq = ? WHERE id = ?", (eq.dump(value), track_id))
+    db.log_event(conn, "eq_changed", track_id=track_id, eq=value)
+    pids = [r[0] for r in conn.execute("SELECT playlist_id FROM playlist_tracks WHERE track_id = ?", (track_id,))]
+
+    def follow():
+        lib = db.connect_library()
+        for pid in pids:
+            tempo.sync_playlist(lib, pid)             # the new copies queued, the old EQ's deleted
+        sync.request()
+    threading.Thread(target=follow, daemon=True).start()
+    return {"eq": value, "tag": eq.tag(value)}
 
 
 class OverrideBody(BaseModel):
@@ -1986,6 +2022,8 @@ def tempo_status(track_id: int, rate: float, pl: int | None = None, ahead: int =
     rel = _audio_path(track_id)
     if rel is None:
         raise HTTPException(404, "Audio not available")
+    # A playlist's copies carry the song's EQ (2026-12-10); Find music's picks have none.
+    eqt = tempo.song_eq(db.connect(), track_id) if pl is not None and db.SESSION.get() is None else ""
     if pl is not None and db.SESSION.get() is None:  # the rate this song plays at now, if the page's is out of date
         lib = db.connect()                            # (feedback #107: a song started on the original, then switched)
         t = lib.execute("SELECT t.bpm, pt.bpm_override FROM playlist_tracks pt JOIN tracks t ON t.id = pt.track_id"
@@ -1998,22 +2036,25 @@ def tempo_status(track_id: int, rate: float, pl: int | None = None, ahead: int =
                 around = core["center"] if core else tempo.median_bpm(r[0] for r in lib.execute(
                     "SELECT t.bpm FROM playlist_tracks pt JOIN tracks t ON t.id = pt.track_id WHERE pt.playlist_id = ?", (pl,)))
                 now = tempo.override_rate(t["bpm"], t["bpm_override"], around) or 1.0
-            if now == 1.0:
-                return {"state": "ready", "url": None, "rate": 1.0}
+            if now == 1.0 and not eqt:
+                return {"state": "ready", "url": None, "rate": 1.0, "eq": ""}
             rate = now
-    if rate == 1.0:                                   # (the original: nothing to make)
-        return {"state": "ready", "url": None, "rate": 1.0}
+    if rate == 1.0 and not eqt:                       # (the original: nothing to make)
+        return {"state": "ready", "url": None, "rate": 1.0, "eq": ""}
     scope = tempo.scope_for(db.SESSION.get(), pl)
-    st = tempo.status(scope, track_id, rel, rate, urgent=tempo.NEXT if ahead else tempo.NOW)
-    q = f"rate={rate}" + (f"&pl={pl}" if pl is not None else "")
-    return {"state": st, "url": f"{_base()}/tempo/{track_id}/audio?{q}" if st == "ready" else None, "rate": rate}
+    st = tempo.status(scope, track_id, rel, rate, urgent=tempo.NEXT if ahead else tempo.NOW, eqt=eqt)
+    q = f"rate={rate}" + (f"&pl={pl}" if pl is not None else "") + (f"&eq={eqt}" if eqt else "")
+    return {"state": st, "url": f"{_base()}/tempo/{track_id}/audio?{q}" if st == "ready" else None, "rate": rate,
+            "eq": eqt}
 
 
 @router.get("/tempo/{track_id}/audio")
-def tempo_audio(track_id: int, rate: float, pl: int | None = None) -> FileResponse:
+def tempo_audio(track_id: int, rate: float, pl: int | None = None, eq: str = "") -> FileResponse:
     from . import tempo
 
-    f = tempo.target(tempo.scope_for(db.SESSION.get(), pl), track_id, rate)
+    if eq and tempo.NAME.match(f"x1-1-1.000-e{eq}.webm") is None:
+        raise HTTPException(400, "Bad EQ")
+    f = tempo.target(tempo.scope_for(db.SESSION.get(), pl), track_id, rate, eq)
     if not f.exists():
         raise HTTPException(404, "Not rendered yet")
     return FileResponse(f, media_type="audio/webm")

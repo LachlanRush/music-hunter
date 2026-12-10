@@ -2,6 +2,7 @@
 // says what plays now and what's next; the player goes on to the next song by itself when one ends (with the screen
 // off the page can be slow to hear about it, #72), and the page then confirms it. Events come back through
 // window.__mhNative(type, data).
+import type { Eq, EqConfig } from "./api";
 import type { Engine, EngineEvent, Meta } from "./engine";
 
 export interface AppBridge {
@@ -14,6 +15,8 @@ export interface AppBridge {
   setVotes(v: number): void;
   offlineState(pid: number): string;
   offlineSet(pid: number, on: boolean): void;
+  /** The live EQ (app 0.5.2+): JSON {low, mid, high, pre (dB, ≤ 0), low_hz, mid_hz, mid_q, high_hz}. */
+  setEq?(json: string): void;
 }
 
 declare global {
@@ -37,6 +40,7 @@ export class NativeEngine implements Engine {
   private gainDb = 0;
   private headroom = 6;
   private vol = 1;
+  private eqLift = 0;             // dB the EQ's boost is taken down by in the app's player, given back in the volume
 
   constructor(private bridge: AppBridge) {
     window.__mhNative = (type, data) => this.event(type, data ?? {});
@@ -139,7 +143,18 @@ export class NativeEngine implements Engine {
   }
 
   private applyVolume(): void {
-    this.bridge.setVolume(Math.min(1, Math.pow(10, (this.gainDb - this.headroom) / 20)) * this.vol);
+    this.bridge.setVolume(Math.min(1, Math.pow(10, (this.gainDb + this.eqLift - this.headroom) / 20)) * this.vol);
+  }
+
+  // The app's player applies it (16-bit samples: a boost is taken down first so it can't clip, and the volume, which
+  // has headroom to spare, gives it back). An older app without it: no live EQ, the rendered copy only.
+  setEq(eq: Eq, cfg: EqConfig, _live: boolean): void {
+    if (typeof this.bridge.setEq !== "function") return;
+    this.eqLift = Math.max(0, eq.low, eq.mid, eq.high);
+    if (eq.low || eq.mid || eq.high || this.eqLift) this.trace("eq", eq.low, eq.mid, eq.high);
+    this.bridge.setEq(JSON.stringify({...eq, pre: -this.eqLift, low_hz: cfg.low_hz, mid_hz: cfg.mid_hz, mid_q: cfg.mid_q,
+                                      high_hz: cfg.high_hz}));
+    this.applyVolume();
   }
 
   preload(url: string | null, meta?: Meta): void {

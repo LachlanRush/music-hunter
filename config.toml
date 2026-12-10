@@ -503,3 +503,15 @@ max_memory_cues = 20
 # a rating), until the player has been quiet this long, and never more than max_wait_s at a time.
 quiet_s = 1.5
 max_wait_s = 10.0
+
+[eq]
+# 2026-12-10: a song's EQ (lows / mids / highs), set in its ⋯ menu or the full view, used everywhere the song plays
+# and in the laptop copies. Heard live while it's being set (Web Audio on computers, the app's own player on the
+# phone), then rendered into the song's copies (with Set to BPM's stretch, if any). Shelves at low_hz / high_hz, a
+# wide bell at mid_hz; the same filters (RBJ biquads) in ffmpeg, the browser and the app, so live and rendered match.
+low_hz = 100
+mid_hz = 1000
+mid_q = 0.7
+high_hz = 8000
+max_db = 12              # each band from -max_db to +max_db
+step_db = 0.5

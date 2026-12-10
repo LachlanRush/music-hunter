@@ -19,6 +19,37 @@ export interface Track {
   position: number | null;
   bpm_override: number | null;
   quality?: number | null;  // 2: ~256 kbps M4A (signed in); 1 or none: ~128
+  eq?: Eq | null;           // the song's EQ (every playlist), dB; null = flat
+}
+
+export interface Eq {
+  low: number;
+  mid: number;
+  high: number;
+}
+
+/** The EQ's bands (config [eq]). */
+export interface EqConfig {
+  low_hz: number;
+  mid_hz: number;
+  mid_q: number;
+  high_hz: number;
+  max_db: number;
+  step_db: number;
+}
+
+export const FLAT: Eq = {low: 0, mid: 0, high: 0};
+
+/** As the Pi names a copy's EQ ("3_0_-1.5"; "" for flat). */
+export function eqTag(e: Eq | null | undefined): string {
+  if (!e || (!e.low && !e.mid && !e.high)) return "";
+  return [e.low, e.mid, e.high].map((v) => String(v + 0)).join("_");
+}
+
+export function eqFromTag(t: string | null | undefined): Eq {
+  if (!t) return FLAT;
+  const [low, mid, high] = t.split("_").map(Number);
+  return {low: low || 0, mid: mid || 0, high: high || 0};
 }
 
 export interface Tempo {
@@ -59,6 +90,7 @@ export interface Playlist {
   min_stars: number;
   back_restart_s: number;
   phone_headroom_db: number;
+  eq?: EqConfig;
   folder_id: number | null;
   folders?: Folder[];
   others?: {id: number; name: string}[];

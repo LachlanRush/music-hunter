@@ -79,6 +79,8 @@ def merge_tracks(conn: sqlite3.Connection, keep: int, drop: int) -> None:
                 else:
                     conn.execute(f"UPDATE {table} SET track_id = ? WHERE playlist_id = ? AND track_id = ?", (keep, pid, drop))
         old = conn.execute("SELECT file_path FROM tracks WHERE id = ?", (drop,)).fetchone()["file_path"]
+        conn.execute("UPDATE tracks SET eq = coalesce(eq, (SELECT eq FROM tracks WHERE id = ?)) WHERE id = ?",
+                     (drop, keep))                       # (a song's EQ goes with it)
         conn.execute("UPDATE tracks SET merged_into = ?, file_path = NULL WHERE id = ?", (keep, drop))
     if old:
         db.release_audio(conn, old)
@@ -189,7 +191,7 @@ def playlist_tracks(conn: sqlite3.Connection, playlist_id: int) -> list[dict]:
         "SELECT t.id, t.artist, t.title, t.duration_s, t.gain_db, t.bpm, t.release_date,"
         " t.art_path IS NOT NULL AS has_art, t.file_path IS NOT NULL AS has_audio, pt.stars, pt.status, pt.added_at,"
         " pt.starred_at, pt.position,"
-        " pt.bpm_override, t.quality"
+        " pt.bpm_override, t.quality, t.eq"
         " FROM playlist_tracks pt JOIN tracks t ON t.id = pt.track_id WHERE pt.playlist_id = ?"
         " ORDER BY pt.status = 'added' DESC, CASE WHEN pt.status = 'added' THEN pt.added_at END DESC,"
         " pt.stars IS NULL, pt.stars DESC, pt.position IS NOT NULL, pt.position,"
@@ -393,7 +395,7 @@ def deleted_tracks(conn: sqlite3.Connection, playlist_id: int) -> list[dict]:
     purge_deleted(conn)
     return [dict(r) for r in conn.execute(
         "SELECT t.id, t.artist, t.title, t.duration_s, t.gain_db, t.art_path IS NOT NULL AS has_art,"
-        " t.file_path IS NOT NULL AS has_audio, d.stars, d.deleted_at"
+        " t.file_path IS NOT NULL AS has_audio, d.stars, d.deleted_at, t.eq"
         " FROM deleted_tracks d JOIN tracks t ON t.id = d.track_id WHERE d.playlist_id = ? ORDER BY d.deleted_at DESC",
         (playlist_id,))]
 

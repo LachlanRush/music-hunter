@@ -16,7 +16,7 @@ class FakeEngine implements Engine {
   async play() { this.paused = false; this.emit({type: "playing"}); }
   pause() { this.paused = true; }
   seek(s: number) { this.time = s; }
-  setGain() {}
+  setGain(_db?: number) {}
   setVolume() {}
   preload(url: string | null) { this.preloaded.push(url); }
   on(l: (e: EngineEvent) => void) { this.ls.add(l); return () => this.ls.delete(l); }
@@ -262,6 +262,46 @@ describe("tempo note", () => {
     p.next();
     for (let i = 0; i < 4; i++) await flush();
     expect(notes.filter((n) => n.startsWith("Switching"))).toEqual([]);
+    vi.unstubAllGlobals();
+  });
+});
+
+describe("EQ", () => {
+  class EqEngine extends FakeEngine {
+    eqs: {eq: {low: number; mid: number; high: number}; live: boolean}[] = [];
+    gains: number[] = [];
+    setEq(eq: {low: number; mid: number; high: number}, _c: unknown, live: boolean) { this.eqs.push({eq, live}); }
+    setGain(db?: number) { this.gains.push(db ?? 0); }
+  }
+  const last = (e: EqEngine) => e.eqs[e.eqs.length - 1];
+
+  it("plays the Pi's EQ'd copy as it is (its boost given back), and only the difference while it's being set", async () => {
+    const e = new EqEngine();
+    vi.stubGlobal("fetch", vi.fn(async () => ({ok: true, json: async () =>
+      ({state: "ready", url: "/tempo/1/audio?rate=1&pl=7&eq=6_0_-3", rate: 1, eq: "6_0_-3"})})));
+    const p = new Player(e, () => {});
+    p.play(playlist([track(1, {eq: {low: 6, mid: 0, high: -3}, gain_db: -4})]), {shuffle: false});
+    for (let i = 0; i < 3; i++) await flush();
+    expect(e.loaded[0]).toBe("/tempo/1/audio?rate=1&pl=7&eq=6_0_-3");
+    expect(last(e).eq).toEqual({low: 0, mid: 0, high: 0});
+    expect(e.gains[e.gains.length - 1]).toBe(2);                   // -4 + the copy's 6 dB headroom
+    p.previewEq(1, {low: 9, mid: 0, high: -3});
+    expect(last(e)).toEqual({eq: {low: 3, mid: 0, high: 0}, live: true});
+    p.previewEq(null);
+    expect(last(e)).toEqual({eq: {low: 0, mid: 0, high: 0}, live: false});
+    vi.unstubAllGlobals();
+  });
+
+  it("applies the whole EQ live while the copy is still being made", async () => {
+    const e = new EqEngine();
+    const calls: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => { calls.push(url); return {ok: true, json: async () =>
+      ({state: "rendering", url: null, rate: 1, eq: "6_0_-3"})}; }));
+    const p = new Player(e, () => {});
+    p.play(playlist([track(1, {eq: {low: 6, mid: 0, high: -3}})]), {shuffle: false});
+    for (let i = 0; i < 3; i++) await flush();
+    expect(e.loaded[0]).toBe("/audio/1");
+    expect(last(e)).toEqual({eq: {low: 6, mid: 0, high: -3}, live: false});
     vi.unstubAllGlobals();
   });
 });

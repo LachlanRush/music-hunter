@@ -1,6 +1,6 @@
 // The one player (SPEC.md §20.3): alive for as long as the app is open, whatever screen is showing. Screens read its
 // state and call its methods; nothing else plays sound: a playlist's songs, or its Find music's picks (find.ts).
-import type { Playlist, Track } from "./api";
+import { eqFromTag, eqTag, FLAT, type Eq, type EqConfig, type Playlist, type Track } from "./api";
 import type { Engine, EngineEvent, Meta } from "./engine";
 import { asTrack, DOWN, FindDriver, findCopies, UP } from "./find";
 import { buildQueue, playable, ShuffleRound } from "./queue";
@@ -73,6 +73,11 @@ export class Player {
   private held: {t: number; d: number} | null = null;
   private findTempo: {on: boolean; bpm: number | null; target: number} = {on: false, bpm: null, target: 0};
   private hooks: Hooks;
+  // A song's EQ (2026-12-10): rendered into its copies by the Pi; the engine applies only the difference between the
+  // song's EQ (or the one being set right now: `live`) and the copy's, so it's heard at once and nothing changes when
+  // the copy arrives.
+  private live: {id: number; eq: Eq} | null = null;
+  private eqCfg: EqConfig = {low_hz: 100, mid_hz: 1000, mid_q: 0.7, high_hz: 8000, max_db: 12, step_db: 0.5};
 
   constructor(private engine: Engine, hooks: Partial<Hooks> | ((pid: number) => void) = {}) {
     this.hooks = {...defaultHooks, ...(typeof hooks === "function" ? {played: hooks} : hooks)};
@@ -81,7 +86,7 @@ export class Player {
       const t = this.fm?.onAir() ? asTrack(this.fm.onAir()!) : this.queue[this.pos];
       this.engine.load(url, at, t ? meta(t) : undefined);
       if (playing) void this.engine.play().catch(() => {});
-    }, () => this.publish());
+    }, () => { this.applyEq(); this.publish(); });
     engine.on((e) => this.onEngine(e));
     this.mediaHandlers();
   }
@@ -104,7 +109,8 @@ export class Player {
     const filter = this.minStars;
     this.take(p);
     const t = this.queue[this.pos];
-    if (t && t.audio) void this.tempo.retune(t.id, t.audio, this.rateOf(t));
+    if (t && t.audio) void this.tempo.retune(t.id, t.audio, this.rateOf(t), this.eqOf(t));
+    this.applyEq();
     if (filter !== this.minStars && !this.source.deleted) this.rebuildRest();   // the star filter changed
     this.publish();
   }
@@ -266,6 +272,17 @@ export class Player {
     this.engine.setVolume(v);
   }
 
+  /** The EQ being set for a song (heard live if it's the one playing), or null when that's done. */
+  previewEq(id: number | null, eq?: Eq): void {
+    this.live = id != null && eq ? {id, eq} : null;
+    this.applyEq();
+  }
+
+  /** The song playing in a playlist (not Find music), for the EQ. */
+  playingId(): number | null {
+    return this.fm || this.pos < 0 ? null : this.queue[this.pos]?.id ?? null;
+  }
+
   // --- inside -------------------------------------------------------------------------------------------------------
 
   private queued = new WeakSet<Track>();
@@ -295,6 +312,7 @@ export class Player {
 
   private take(p: Playlist): void {
     this.all = p.tracks;
+    if (p.eq) this.eqCfg = p.eq;
     this.backRestart = p.back_restart_s ?? 5;
     this.headroom = p.phone_headroom_db ?? 6;
     this.minStars = p.min_stars || 0;
@@ -310,6 +328,20 @@ export class Player {
     return this.fresh(t).rate || 1;
   }
 
+  private eqOf(t: Track): string {
+    return eqTag(this.fresh(t).eq);
+  }
+
+  private applyEq(): void {
+    const t = this.fm || this.pos < 0 ? null : this.queue[this.pos];
+    const want = t ? (this.live?.id === t.id ? this.live.eq : this.fresh(t).eq ?? FLAT) : FLAT;
+    const baked = t ? eqFromTag(this.tempo.loadedEq) : FLAT;
+    const lift = Math.max(0, baked.low, baked.mid, baked.high);   // a copy with a boost is rendered that much quieter
+    if (t) this.engine.setGain((t.gain_db || 0) + lift, this.headroom);
+    this.engine.setEq?.({low: want.low - baked.low, mid: want.mid - baked.mid, high: want.high - baked.high}, this.eqCfg,
+                        !!this.live && this.live.id === t?.id);
+  }
+
   private async playAt(i: number, autoplay = true): Promise<void> {
     this.pos = i;
     const t = this.queue[i];
@@ -322,12 +354,14 @@ export class Player {
     this.engine.setGain(t.gain_db || 0, this.headroom);
     this.media(t);
     if (this.source) this.hooks.played(this.source.pid);
-    const src = await this.tempo.start(t.id, t.audio, this.rateOf(t));
+    this.engine.setEq?.(FLAT, this.eqCfg, false);        // (the song being left's EQ isn't this one's)
+    const src = await this.tempo.start(t.id, t.audio, this.rateOf(t), this.eqOf(t));
     if (this.queue[this.pos] !== t) return;              // another song was chosen meanwhile
     // How long it takes to start (logged on the Pi once it plays): the wait for the copy's status, then the engine's.
     this.starting = {pid: this.source?.pid ?? null, track_id: t.id, t0, status_ms: Math.round(performance.now() - t0),
                      copy: src !== t.audio, ahead: !!this.ahead && this.aheadUrl === src};
     this.engine.load(src, 0, meta(t));
+    this.applyEq();
     this.held = null;
     if (!autoplay) this.publish({loading: false, playing: false});
     else {
@@ -343,13 +377,14 @@ export class Player {
   private async preloadNext(): Promise<void> {
     const n = this.queue[this.pos + 1];
     if (!n || !n.audio) return;
-    await this.preloadFor(n.id, n.audio, this.rateOf(n), meta(n), () => this.queue[this.pos + 1] === n);
+    await this.preloadFor(n.id, n.audio, this.rateOf(n), meta(n), () => this.queue[this.pos + 1] === n, this.eqOf(n));
   }
 
   // What was fetched ahead. If that was the original because the song's stretched copy wasn't made yet, it's checked
   // again near the end of the song playing, so the app's player goes on to the copy (else the page would swap to the
   // copy a moment after the song started, starting it again).
-  private ahead: {id: number; audio: string; rate: number; got: number; at: number; meta: Meta; still: () => boolean} | null = null;
+  private ahead: {id: number; audio: string; rate: number; got: number; eq: string; gotEq: string; at: number; meta: Meta;
+                  still: () => boolean} | null = null;
 
   private starting: {pid: number | null; track_id: number; t0: number; status_ms: number; copy: boolean; ahead: boolean} | null = null;
   private aheadUrl: string | null = null;
@@ -363,20 +398,20 @@ export class Player {
       body: JSON.stringify({kind: "start", data: {...rest, latency_ms: Math.round(performance.now() - t0)}})}).catch(() => {});
   }
 
-  private async preloadFor(id: number, audio: string, rate: number, m: Meta, still: () => boolean): Promise<void> {
+  private async preloadFor(id: number, audio: string, rate: number, m: Meta, still: () => boolean, eq = ""): Promise<void> {
     const at = Date.now();
-    const p = await this.tempo.peek(id, audio, rate);
+    const p = await this.tempo.peek(id, audio, rate, eq);
     if (!still()) return;
     this.engine.preload(p.url, m);
     this.aheadUrl = p.url;
-    this.ahead = {id, audio, rate, got: p.rate, at, meta: m, still};
+    this.ahead = {id, audio, rate, got: p.rate, eq, gotEq: p.eq, at, meta: m, still};
   }
 
   private checkAhead(): void {
     const a = this.ahead, left = this.engine.duration - this.engine.time;
-    if (!a || a.got === a.rate || !a.still() || !(left < 45) || Date.now() - a.at < 10_000) return;
+    if (!a || (a.got === a.rate && a.gotEq === a.eq) || !a.still() || !(left < 45) || Date.now() - a.at < 10_000) return;
     a.at = Date.now();
-    void this.preloadFor(a.id, a.audio, a.rate, a.meta, a.still);
+    void this.preloadFor(a.id, a.audio, a.rate, a.meta, a.still, a.eq);
   }
 
   private onEngine(e: EngineEvent): void {

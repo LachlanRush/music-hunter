@@ -1,7 +1,7 @@
 // A playlist's data and everything done to it. Shown at once from what was seen last; every change is shown straight
 // away and the Pi confirms it behind (on failure the Pi's view comes back with a message). Plain TypeScript, so any
 // screen can use it.
-import { api, busy, cached, keep, type DeletedTrack, type Playlist, type Track } from "./api";
+import { api, busy, cached, keep, type DeletedTrack, type Eq, type Playlist, type Track } from "./api";
 import { Store } from "./store";
 
 const nowStamp = () => new Date().toISOString().replace("T", " ").slice(0, 23);
@@ -206,6 +206,20 @@ export class PlaylistModel {
       await this.load();
     } catch (e) {
       this.error.set((e as Error).message);
+    }
+  }
+
+  /** A song's EQ (the same in every playlist it's in): saved, then shown here; the Pi renders it into the copies. */
+  async setEq(trackId: number, eq: Eq | null): Promise<boolean> {
+    try {
+      const r = await api<{eq: Eq | null}>(`/api/tracks/${trackId}/eq`, eq ?? {low: 0, mid: 0, high: 0}, "PUT");
+      const put = <T extends Track>(x: T): T => (x.id === trackId ? {...x, eq: r.eq} : x);
+      this.change((p) => ({...p, tracks: p.tracks.map(put), deleted: p.deleted?.map(put)}));
+      this.settleLater(300);
+      return true;
+    } catch (e) {
+      this.error.set(`Couldn't save the EQ: ${(e as Error).message}`);
+      return false;
     }
   }
 

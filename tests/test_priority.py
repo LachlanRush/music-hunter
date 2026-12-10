@@ -40,7 +40,7 @@ def test_never_waits_forever(monkeypatch):
 def test_player_renders_jump_the_queue(monkeypatch, tmp_path):
     order, gate = [], threading.Event()
 
-    def fake_render(src, dest, rate, background=False):
+    def fake_render(src, dest, rate, background=False, eqt=""):
         gate.wait(5)
         order.append(dest.name)
         dest.write_bytes(b"x")

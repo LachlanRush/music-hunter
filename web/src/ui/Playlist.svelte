@@ -12,7 +12,7 @@
   import Notices from "./Notices.svelte";
   import { pressable } from "./gestures";
   import { PAUSE, PLAY, SHUFFLE } from "./icons";
-  import { editing, menuAt, menuPoint, sheet, toast, type MenuItem } from "./overlay";
+  import { editing, eqEdit, menuAt, menuPoint, sheet, toast, type MenuItem } from "./overlay";
   import { playlistItems, syncLabel } from "./playlistMenu";
   import TrackRow from "./TrackRow.svelte";
 
@@ -187,6 +187,7 @@
       }},
     ];
     if (t.art) items.push({label: "Use as playlist cover", act: () => model.coverFrom(t.id)});
+    items.push({label: "EQ…", act: () => eqEdit.set({pid: id, trackId: t.id})});
     items.push({label: "Play at … BPM", act: async () => {
       const v = await askText(`Play "${t.title}" at`, {value: String(t.bpm_override || t.bpm_shown || ""),
                                                       placeholder: "BPM", ok: "Set", inputmode: "decimal"});

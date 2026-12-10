@@ -46,3 +46,6 @@ export const sheet = new Store<{trackId: number; title: string; artist: string; 
 
 /** The playing song's full view. */
 export const fullView = new Store<boolean>(false);
+
+/** A song's EQ being set (`pid`: the playlist it was opened from). */
+export const eqEdit = new Store<{pid: number; trackId: number} | null>(null);

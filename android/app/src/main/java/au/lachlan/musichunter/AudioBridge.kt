@@ -22,7 +22,10 @@ import androidx.media3.datasource.cache.CacheDataSource
 import androidx.media3.datasource.cache.CacheWriter
 import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
 import androidx.media3.datasource.cache.SimpleCache
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
@@ -54,7 +57,16 @@ class AudioBridge(private val app: App) {
     private val preloader = java.util.concurrent.Executors.newSingleThreadExecutor()
     private val preloading = HashMap<String, CacheWriter>()
 
-    val exo: ExoPlayer = ExoPlayer.Builder(app)
+    /** A song's EQ, live (the page sets it: 0.5.2). */
+    private val eq = EqProcessor()
+    private val renderers = object : DefaultRenderersFactory(app) {
+        override fun buildAudioSink(context: android.content.Context, enableFloatOutput: Boolean,
+                                    enableAudioTrackPlaybackParams: Boolean): AudioSink =
+            DefaultAudioSink.Builder(context).setAudioProcessors(arrayOf(eq))
+                .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams).build()
+    }
+
+    val exo: ExoPlayer = ExoPlayer.Builder(app, renderers)
         .setAudioAttributes(
             AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MUSIC).build(), true,
         )
@@ -146,6 +158,7 @@ class AudioBridge(private val app: App) {
         val url = nextUrl ?: return
         nextUrl = null
         metadata = nextMeta
+        eq.settings = EqProcessor.Settings()    // (the last song's live EQ isn't this one's: the page sets its own)
         main.post {
             if (exo.currentMediaItemIndex > 0) exo.removeMediaItems(0, exo.currentMediaItemIndex)
             val last = exo.mediaItemCount - 1
@@ -238,6 +251,13 @@ class AudioBridge(private val app: App) {
 
     fun setVolume(v: Float) { exo.volume = v.coerceIn(0f, 1f) }
 
+    fun setEq(json: String) {
+        val o = JSONObject(json)
+        eq.settings = EqProcessor.Settings(o.optDouble("low", 0.0), o.optDouble("mid", 0.0), o.optDouble("high", 0.0),
+            o.optDouble("pre", 0.0).coerceAtMost(0.0), o.optDouble("low_hz", 100.0), o.optDouble("mid_hz", 1000.0),
+            o.optDouble("mid_q", 0.7), o.optDouble("high_hz", 8000.0))
+    }
+
     /** Phones lose the network for a moment all the time: keep trying for about a minute; a missing file is final. */
     private class NetworkRetries : DefaultLoadErrorHandlingPolicy() {
         override fun getMinimumLoadableRetryCount(dataType: Int) = 20
@@ -268,6 +288,7 @@ class PageBridge(private val app: App) {
     @JavascriptInterface fun pause() = on { audio.pause() }
     @JavascriptInterface fun seek(ms: Long) = on { audio.seek(ms) }
     @JavascriptInterface fun setVolume(v: Float) = on { audio.setVolume(v) }
+    @JavascriptInterface fun setEq(json: String) = on { audio.setEq(json) }
     // Find music's − / + in the notification: -1 = not Find music, 0 = neither chosen, 1 = −, 3 = +.
     @JavascriptInterface fun setVotes(v: Int) = on { audio.setVotes(if (v < 0) null else v) }
     // Download on a playlist's menu.
