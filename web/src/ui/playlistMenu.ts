@@ -3,7 +3,7 @@ import { api, cached, keep, type Playlist } from "../core/api";
 import { playlistModel, type PlaylistModel } from "../core/library";
 import { go } from "../core/router";
 import { ask, askText, pickPicture } from "./dialogs";
-import { editing, menu, type MenuItem, type MenuSpec } from "./overlay";
+import { editing, menu, menuLive, type MenuItem, type MenuSpec } from "./overlay";
 
 /** Playlists being deleted: Home leaves them out even if a view from before the deletion arrives. */
 export const deleting = new Set<number>();
@@ -33,8 +33,20 @@ export function playlistItems(p: Playlist, after: () => void = () => {}, removed
       app.offlineSet(p.id, !st.on);
     }});
   }
-  const synced = !!p.sync?.on;
-  items.push({label: !synced ? "Sync" : syncLabel(p.sync) ? "Syncing" : "Synced", off: !synced, act: async () => { await m.setSync(!synced); after(); }});
+  // Sync (#151): "Sync" while off; once on, how many songs the laptop has ("12/57 synced"), live while the menu is
+  // open, then "Synced". Nothing about it on the playlist page itself.
+  const syncId = `sync:${p.id}`;
+  let sync = p.sync;
+  showSync(syncId, sync);
+  items.push({label: syncLabel(sync), off: !sync?.on, id: syncId, keep: true, act: async () => {
+    const on = !sync?.on;
+    sync = {...(sync ?? {tracks: 0, ready: 0}), on};
+    showSync(syncId, sync);
+    await m.setSync(on);
+    after();
+    if (on) watchSync(p.id, syncId, (s) => (sync = s));
+  }});
+  if (sync?.on) watchSync(p.id, syncId, (s) => (sync = s));
   items.push({label: "Results", act: () => go(`/playlist/${p.id}/results`)});
   if (p.others?.length) items.push({label: "Merge into…", keep: true, act: () => sub(mergeItems(p, m))});
   items.push("hr", {label: "Delete playlist", danger: true, act: async () => {
@@ -77,12 +89,30 @@ function mergeItems(p: Playlist, m: PlaylistModel): MenuItem[] {
   ];
 }
 
-/** What's still syncing, for the playlist page (2026-12-07): "Pi 12/57 · Laptop 3/57", each part only while it isn't
- * done ("Laptop 40/57" once the Pi's folder is complete), and nothing once both are. */
+/** The Sync option's label (#151): "Sync" while off; "12/57 synced" while the laptop is still catching up (the Pi's
+ * own folder while the laptop's count is unknown), "Synced" once it has every song. */
 export function syncLabel(s: Playlist["sync"] | null | undefined): string {
-  if (!s?.on) return "";
-  const l = s.laptop;
-  return [s.ready < s.tracks ? `Pi ${s.ready}/${s.tracks}` : "",
-          l && l.done < s.tracks ? `Laptop ${l.connected ? "" : "offline "}${l.done}/${s.tracks}` : ""]
-    .filter(Boolean).join(" · ");
+  if (!s?.on) return "Sync";
+  const done = s.laptop ? s.laptop.done : s.ready;
+  return done < s.tracks ? `${done}/${s.tracks} synced` : "Synced";
+}
+
+function showSync(id: string, s: Playlist["sync"] | null | undefined): void {
+  menuLive.update((l) => ({...l, [id]: {label: syncLabel(s), off: !s?.on}}));
+}
+
+/** While the menu holding this Sync option is open: the Pi's count, every few seconds, until it reads Synced. */
+let watching: ReturnType<typeof setTimeout> | undefined;
+function watchSync(pid: number, id: string, seen: (s: Playlist["sync"]) => void): void {
+  clearTimeout(watching);
+  const open = () => !!menu.get()?.items.some((i) => typeof i === "object" && "id" in i && i.id === id);
+  const tick = async () => {
+    if (!open()) return;
+    let s: Playlist["sync"] | undefined;
+    try { s = await api<Playlist["sync"]>(`/api/playlists/${pid}/sync`); } catch { /* keep what's shown */ }
+    if (!open()) return;
+    if (s) { seen(s); showSync(id, s); }
+    if (!s || (s.on && syncLabel(s) !== "Synced")) watching = setTimeout(tick, 3000);
+  };
+  watching = setTimeout(tick, 0);
 }

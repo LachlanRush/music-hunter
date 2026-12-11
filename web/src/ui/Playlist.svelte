@@ -13,7 +13,7 @@
   import { pressable } from "./gestures";
   import { PAUSE, PLAY, SHUFFLE } from "./icons";
   import { editing, eqEdit, menuAt, menuPoint, sheet, toast, type MenuItem } from "./overlay";
-  import { playlistItems, syncLabel } from "./playlistMenu";
+  import { playlistItems } from "./playlistMenu";
   import TrackRow from "./TrackRow.svelte";
 
   let { id }: { id: number } = $props();
@@ -93,21 +93,6 @@
     return () => { stop(); clearInterval(clock); };
   });
   onDestroy(() => { stopWatch(); clearTimeout(findTimer); document.body.classList.remove("glow"); });
-
-  // Sync's progress (2026-12-07): the Pi's folder and the laptop's copy, checked every few seconds; gone once both are done.
-  let syncNow = $state<Playlist["sync"] | null>(null);
-  const syncState = $derived(syncNow ?? p?.sync);
-  $effect(() => {
-    if (!p?.sync?.on) { syncNow = null; return; }
-    let stop = false, timer: ReturnType<typeof setTimeout> | undefined;
-    const tick = async () => {
-      try { if (!document.hidden) syncNow = await api(`/api/playlists/${id}/sync`); } catch { /* keep what's shown */ }
-      const s = syncNow ?? p?.sync, done = !!s && s.ready >= s.tracks && (!s.laptop || s.laptop.done >= s.tracks);
-      if (!stop) timer = setTimeout(tick, done ? 30000 : 3000);
-    };
-    timer = setTimeout(tick, 0);
-    return () => { stop = true; clearTimeout(timer); };
-  });
 
   const byId = (tid: number) => p?.tracks.find((t) => t.id === tid);
   $effect(() => { if ($route) void findSong(); });      // "Playing from …" while already here
@@ -309,7 +294,6 @@
       </select>
       <button class="icon-btn" aria-label="More for this playlist" onclick={(e) => menuAt(e.currentTarget, playlistItems(p), false)}>
         <svg viewBox="0 0 24 24"><circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/></svg></button>
-      {#if syncLabel(syncState)}<span class="sync-line">{syncLabel(syncState)}</span>{/if}
     </section>
 
     <section class="tempo" aria-label="Tempo">
@@ -456,7 +440,6 @@
   .actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
   .actions .play-big { width: 44px; height: 44px; }
   .actions .play-big svg { width: 20px; height: 20px; }
-  .actions .sync-line { color: var(--muted); font-size: 13px; white-space: nowrap; font-variant-numeric: tabular-nums; }
   .filter { appearance: none; -webkit-appearance: none; border-radius: 999px; padding: 7px 14px; font: 600 13px var(--body);
     border: 0; cursor: pointer; background: var(--accent-soft); color: var(--accent); }
   .find { border: 0; border-radius: 999px; background: rgba(255, 255, 255, 0.07); padding: 7px 14px; font: 600 13px var(--body); color: var(--fg); }

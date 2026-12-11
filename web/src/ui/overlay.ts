@@ -2,7 +2,7 @@
 import { Store } from "../core/store";
 
 export type MenuItem =
-  | {label: string; act: () => void | Promise<void>; danger?: boolean; off?: boolean; keep?: boolean}
+  | {label: string; act: () => void | Promise<void>; danger?: boolean; off?: boolean; keep?: boolean; id?: string}
   | {heading: string}
   | "hr";
 
@@ -15,6 +15,9 @@ export interface MenuSpec {
 }
 
 export const menu = new Store<MenuSpec | null>(null);
+
+/** Labels that change while the menu is open (Sync's "12/57 synced"), by item id; cleared when a menu opens. */
+export const menuLive = new Store<Record<string, {label: string; off?: boolean}>>({});
 
 /** Opens below a button; the same button again closes it. */
 export function menuAt(el: HTMLElement, items: MenuItem[], alignRight = true): void {
