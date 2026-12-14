@@ -27,6 +27,13 @@ export function playlistCopies(pid: number, base = ""): TempoSource {
   };
 }
 
+/** A copy the playlist's data says is already made. */
+export type Known = {url: string; rate: number; eq: string} | null | undefined;
+
+function matches(k: Known, rate: number, eq: string): boolean {
+  return !!k && !!k.url && k.rate === (rate || 1) && (k.eq || "") === eq && (k.rate !== 1 || !!k.eq);
+}
+
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const START_WAIT_MS = 350;      // how long a song's start waits to hear whether its copy is ready
 
@@ -51,10 +58,19 @@ export class TempoFollower {
    *  (2026-11-20, "Switching to 140 BPM…" while Bang's copy was ready: a playlist refresh during the start counted as
    *  a newer change, so the start gave up on the copy it had been told was ready; and a failed check was never
    *  repeated. Now only a new song cancels a start, and a failed check is tried again.) */
-  async start(id: number, original: string, rate: number, eq = ""): Promise<string> {
+  async start(id: number, original: string, rate: number, eq = "", known?: Known): Promise<string> {
     const song = ++this.song, op = ++this.op;
     this.loaded = 1;
     this.loadedEq = "";
+    if (matches(known, rate, eq)) {
+      // The playlist says the copy is already made: start on it, without waiting for the Pi (2026-12-13, #153: a busy
+      // Pi took longer than START_WAIT_MS, so songs set to a BPM days before started on the original and switched).
+      // If it has gone meanwhile, the player's error handling loads the original.
+      this.loaded = known!.rate;
+      this.loadedEq = known!.eq;
+      this.changed(known!.rate);
+      return known!.url;
+    }
     if ((rate && rate !== 1) || eq || this.source.corrects) {
       this.starting = true;
       // The Pi normally answers in ~10 ms, but a busy Pi took 1.5 s (Surrender, 2026-11-20): after a moment the song
@@ -85,7 +101,8 @@ export class TempoFollower {
   }
 
   /** What the next song would start with now (asks for its copy ahead if it isn't made yet). */
-  async peek(id: number, original: string, rate: number, eq = ""): Promise<{url: string; rate: number; eq: string}> {
+  async peek(id: number, original: string, rate: number, eq = "", known?: Known): Promise<{url: string; rate: number; eq: string}> {
+    if (matches(known, rate, eq)) return {url: known!.url, rate: known!.rate, eq: known!.eq};
     if ((rate && rate !== 1) || eq) {
       const s = await this.source.status(id, rate || 1, true);
       if (s.state === "ready" && s.url) return {url: s.url, rate: s.rate || rate || 1, eq: s.eq ?? ""};

@@ -132,6 +132,8 @@ def check(lib, track_id: int, yt, upgrade: bool = False) -> str:
     if other is not None:                             # that video was already in the library: one song, not two
         from .library import merge_tracks
         merge_tracks(lib, keep=track_id, drop=other[0])
+    from . import tempo
+    tempo.refresh_track(lib, track_id)                # its Set to BPM copies, from the new version
     return "replaced"
 
 

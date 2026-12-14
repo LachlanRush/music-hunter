@@ -246,7 +246,10 @@ def song_eq(lib, track_id: int) -> str:
     return eq.tag(eq.load(r[0])) if r else ""
 
 
-NOW, NEXT, LATER = 0, 1, 2                           # the track playing, the one after it, everything else
+NOW, NEXT, LATER = 0, 1, 2
+# A copy that failed used to stay failed until the app restarted, and a song then played its original for good while
+# the player said "Switching to … BPM…" (2026-12-13).
+FAILED_RETRY_S = 600                           # the track playing, the one after it, everything else
 
 
 class Renderer:
@@ -258,7 +261,7 @@ class Renderer:
     def __init__(self):
         self.queues: list[deque] = [deque(), deque(), deque()]
         self.level: dict[Path, int] = {}                 # queued, by priority
-        self.failed: dict[Path, str] = {}
+        self.failed: dict[Path, tuple[float, str]] = {}   # (when, why): tried again after FAILED_RETRY_S
         self.running: dict[str, Path] = {}               # lane -> being rendered now
         self.cancelled: set[Path] = set()                # … and no longer wanted (deleted when it finishes)
         self.cv = threading.Condition()
@@ -283,7 +286,9 @@ class Renderer:
             return "ready"
         with self.cv:
             if dest in self.failed:
-                return "failed"
+                if time.monotonic() - self.failed[dest][0] < FAILED_RETRY_S:
+                    return "failed"
+                del self.failed[dest]                    # (a passing problem, e.g. its file being replaced: again)
             if dest in self.running.values():
                 return "rendering"
             if dest in self.level:
@@ -348,11 +353,11 @@ class Renderer:
                              waited_s=round(t0 - queued_at, 1), seconds=round(time.monotonic() - t0, 1))
             except subprocess.CalledProcessError as e:
                 with self.cv:
-                    self.failed[dest] = (e.stderr or "")[-300:]
-                db.log_event(db.connect_library(), "tempo_failed", file=src.name, rate=rate, error=self.failed[dest])
+                    self.failed[dest] = (time.monotonic(), (e.stderr or "")[-300:])
+                db.log_event(db.connect_library(), "tempo_failed", file=src.name, rate=rate, error=self.failed[dest][1])
             except Exception as e:  # noqa: BLE001 — a missing source etc.: the lane carries on
                 with self.cv:
-                    self.failed[dest] = str(e)[-300:]
+                    self.failed[dest] = (time.monotonic(), str(e)[-300:])
                 db.log_event(db.connect_library(), "tempo_failed", file=src.name, rate=rate, error=str(e)[-300:])
             finally:
                 with self.cv:
@@ -462,6 +467,25 @@ def sync_session(sess, session: int) -> None:
         if bpm and rate_for(bpm[0], s, ignore_off=True)[0] == rate:
             wanted.add((tid, rate, eqt))
     _prune(scope, wanted)
+
+
+def refresh_track(lib, track_id: int) -> None:
+    """A song's audio was replaced (its ~256 kbps file, or its extended mix): its playlist copies were made from the
+    old file, so they're deleted and made again from the new one (before 2026-12-13 they stayed, and Set to BPM went
+    on playing the old file)."""
+    folder = path("cache") / "tempo"
+    old = {f for f in (folder.glob(f"pl*-{track_id}-*.webm") if folder.exists() else [])
+           if (m := NAME.match(f.name)) and int(m["track"]) == track_id}
+    with RENDERER.cv:
+        pending = {d for d in RENDERER.pending
+                   if (m := NAME.match(d.name)) and m["scope"].startswith("pl") and int(m["track"]) == track_id}
+        for d in pending | old:
+            RENDERER.failed.pop(d, None)
+    RENDERER.drop(pending)
+    for f in old:
+        f.unlink(missing_ok=True)
+    for (pid,) in lib.execute("SELECT DISTINCT playlist_id FROM playlist_tracks WHERE track_id = ?", (track_id,)).fetchall():
+        sync_playlist(lib, pid)
 
 
 def sync_all() -> None:

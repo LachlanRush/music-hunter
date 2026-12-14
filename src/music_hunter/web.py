@@ -723,9 +723,10 @@ class PlayerEvent(BaseModel):
 
 @app.post("/api/player-event")
 def player_event(body: PlayerEvent) -> dict:
-    """The one-page app's own player events (a playlist's songs; Find music reports through its session):
-    how long a song took to start."""
-    if body.kind not in {"start"}:
+    """The one-page app's own player events (a playlist's songs; Find music reports through its session): how long a
+    song took to start, and songs that wouldn't play (an error, or no sound after a few seconds) and were loaded again
+    from the original or skipped."""
+    if body.kind not in {"start", "audio_error", "autoplay_stuck", "skipped"}:
         raise HTTPException(400, f"Unknown event kind {body.kind!r}")
     db.log_event(db.connect_library(), f"player_{body.kind}", **{k: v for k, v in body.data.items() if k != "kind"})
     return {"ok": True}
@@ -884,6 +885,18 @@ def retry_import(playlist_id: int) -> dict:
     return {"job_id": job_id}
 
 
+def _ready_copy(scope: str, playlist_id: int, t, rate: float, eqt: str) -> dict | None:
+    """The song's stretched copy if it's already made: the player starts on it straight away instead of asking the Pi
+    first (2026-12-13, feedback #153: songs set to a BPM days before still started on the original and switched,
+    because a busy Pi took more than the 0.35 s a start waits for its answer — 96 of 1,242 starts up to 7 Dec)."""
+    from . import tempo
+
+    if not t["has_audio"] or (rate == 1.0 and not eqt) or not tempo.target(scope, t["id"], rate, eqt).exists():
+        return None
+    return {"url": f"/tempo/{t['id']}/audio?rate={rate}&pl={playlist_id}" + (f"&eq={eqt}" if eqt else ""),
+            "rate": rate, "eq": eqt}
+
+
 @app.get("/api/playlists/{playlist_id}")
 def get_playlist(playlist_id: int) -> dict:
     conn = db.connect()
@@ -895,14 +908,18 @@ def get_playlist(playlist_id: int) -> dict:
     core = tempo.playlist_tempo(conn, playlist_id)
     around = core["center"] if core else tempo.median_bpm(t["bpm"] for t in tracks)
 
+    scope = tempo.scope_for(None, playlist_id)
+
     def view(t):
         rate, note = tempo.rate_for(t["bpm"], s)
         if s["on"] and t["bpm_override"]:                       # this track's own tempo in this playlist wins
             rate = tempo.override_rate(t["bpm"], t["bpm_override"], around) or 1.0
             note = f"Set to {t['bpm_override']:g} BPM"
-        return {**t, "eq": eq.load(t["eq"]), "audio": f"/audio/{t['id']}" if t["has_audio"] else None,
+        e = eq.load(t["eq"])
+        return {**t, "eq": e, "audio": f"/audio/{t['id']}" if t["has_audio"] else None,
                 "art": f"/art/{t['id']}" if t["has_art"] else None,
-                "bpm_shown": tempo.shown_bpm(t["bpm"], around), "rate": rate, "tempo_note": note}
+                "bpm_shown": tempo.shown_bpm(t["bpm"], around), "rate": rate, "tempo_note": note,
+                "copy": _ready_copy(scope, playlist_id, t, rate, eq.tag(e))}
     return {"id": p["id"], "name": p["name"], "description": p["description"],
             "image": library.cover_url(p["id"], p["image_path"]),
             "job": _job_view(jobs.latest_for(conn, playlist_id)),

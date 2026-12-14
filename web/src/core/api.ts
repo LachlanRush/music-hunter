@@ -20,6 +20,7 @@ export interface Track {
   bpm_override: number | null;
   quality?: number | null;  // 2: ~256 kbps M4A (signed in); 1 or none: ~128
   eq?: Eq | null;           // the song's EQ (every playlist), dB; null = flat
+  copy?: {url: string; rate: number; eq: string} | null;   // its stretched copy, if the Pi had already made it
 }
 
 export interface Eq {

@@ -965,6 +965,8 @@ def quality_receive(lib, track_id: int, body: bytes, ext: str, quality: int, luf
                     " WHERE id = ?", (relative(dest), quality, lufs, peak, gain, track_id))
     if relative(dest) != old:
         db.release_audio(lib, old)
+    from . import tempo
+    tempo.refresh_track(lib, track_id)                # its Set to BPM copies, from the new file
     db.log_event(lib, "track_quality", track_id=track_id, quality=quality, bytes=len(body), why=why[:200] or None)
     if quality >= 2:
         signin_report(lib, "ok")

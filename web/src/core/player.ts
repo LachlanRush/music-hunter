@@ -5,7 +5,9 @@ import type { Engine, EngineEvent, Meta } from "./engine";
 import { asTrack, DOWN, FindDriver, findCopies, UP } from "./find";
 import { buildQueue, playable, ShuffleRound } from "./queue";
 import { Store } from "./store";
-import { playlistCopies, TempoFollower } from "./tempo";
+import { playlistCopies, TempoFollower, type Known } from "./tempo";
+
+const STUCK_MS = 6000;   // a song started but silent this long is loaded again, then skipped
 
 export interface Source {
   kind: "playlist" | "find";
@@ -109,7 +111,8 @@ export class Player {
     const filter = this.minStars;
     this.take(p);
     const t = this.queue[this.pos];
-    if (t && t.audio) void this.tempo.retune(t.id, t.audio, this.rateOf(t), this.eqOf(t));
+    // (not for a song that has just been loaded again from its original: its copy may be what wouldn't play)
+    if (t && t.audio && this.retried !== t) void this.tempo.retune(t.id, t.audio, this.rateOf(t), this.eqOf(t));
     this.applyEq();
     if (filter !== this.minStars && !this.source.deleted) this.rebuildRest();   // the star filter changed
     this.publish();
@@ -345,7 +348,11 @@ export class Player {
   private async playAt(i: number, autoplay = true): Promise<void> {
     this.pos = i;
     const t = this.queue[i];
-    if (!t || !t.audio) return;
+    if (!t) return;
+    if (!t.audio) {                                       // (no audio: on to the next song, not stuck here)
+      if (i + 1 < this.queue.length) return this.playAt(i + 1, autoplay);
+      return;
+    }
     if (this.shuffle) this.round?.mark(t.id);
     const t0 = performance.now();
     this.engine.pause();                                  // the song being left stops now (#53)
@@ -355,7 +362,7 @@ export class Player {
     this.media(t);
     if (this.source) this.hooks.played(this.source.pid);
     this.engine.setEq?.(FLAT, this.eqCfg, false);        // (the song being left's EQ isn't this one's)
-    const src = await this.tempo.start(t.id, t.audio, this.rateOf(t), this.eqOf(t));
+    const src = await this.tempo.start(t.id, t.audio, this.rateOf(t), this.eqOf(t), this.fresh(t).copy);
     if (this.queue[this.pos] !== t) return;              // another song was chosen meanwhile
     // How long it takes to start (logged on the Pi once it plays): the wait for the copy's status, then the engine's.
     this.starting = {pid: this.source?.pid ?? null, track_id: t.id, t0, status_ms: Math.round(performance.now() - t0),
@@ -363,8 +370,11 @@ export class Player {
     this.engine.load(src, 0, meta(t));
     this.applyEq();
     this.held = null;
+    this.retried = null;
+    this.waitingStart = autoplay;
     if (!autoplay) this.publish({loading: false, playing: false});
     else {
+      this.watch(t);
       try {
         await this.engine.play();
       } catch {
@@ -374,10 +384,58 @@ export class Player {
     this.preloadNext();
   }
 
+  // A song that won't play (an error from the player, or no sound 6 s after it was started): loaded again once from
+  // the Pi's original file (not a copy or what was fetched ahead), and if that fails too, skipped. Find music did this
+  // since 2026-11-19; a playlist's songs just stopped, with the spinner going (2026-12-13).
+  private retried: Track | null = null;
+  private waitingStart = false;
+  private watchSeq = 0;
+
+  private watch(t: Track): void {
+    const my = ++this.watchSeq;
+    setTimeout(() => {
+      if (my !== this.watchSeq || this.fm || !this.waitingStart || this.engine.paused || this.queue[this.pos] !== t) return;
+      this.recover(t, "autoplay_stuck", {});
+    }, STUCK_MS);
+  }
+
+  private recover(t: Track | undefined, kind: string, extra: Record<string, unknown>): void {
+    if (!t || !t.audio || this.fm) return;
+    this.event(kind, {pid: this.source?.pid ?? null, track_id: t.id, retried: this.retried === t, ...extra});
+    if (this.retried === t) {
+      this.retried = null;
+      this.waitingStart = false;
+      this.event("skipped", {pid: this.source?.pid ?? null, track_id: t.id});
+      this.hooks.notice(`Skipped ${t.title}: it wouldn't play`);
+      if (this.pos + 1 < this.queue.length) void this.playAt(this.pos + 1);
+      else this.publish({playing: false, loading: false});
+      return;
+    }
+    this.retried = t;
+    // From where it had got to (an error a minute in shouldn't start it again from the top); a copy's place is
+    // converted to the original's.
+    const at = kind === "audio_error" ? this.engine.time * (this.tempo.loaded || 1) : 0;
+    this.tempo.cancel();                                 // (no swapping back to a copy that may be what failed)
+    this.tempo.loaded = 1;
+    this.tempo.loadedEq = "";
+    this.engine.load(t.audio, at > 2 ? at : 0, meta(t));
+    this.applyEq();
+    this.waitingStart = true;
+    this.publish({loading: true});
+    void this.engine.play().catch(() => this.publish({loading: false}));
+    this.watch(t);
+  }
+
+  private event(kind: string, data: Record<string, unknown>): void {
+    void fetch("/api/player-event", {method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({kind, data})}).catch(() => {});
+  }
+
   private async preloadNext(): Promise<void> {
     const n = this.queue[this.pos + 1];
     if (!n || !n.audio) return;
-    await this.preloadFor(n.id, n.audio, this.rateOf(n), meta(n), () => this.queue[this.pos + 1] === n, this.eqOf(n));
+    await this.preloadFor(n.id, n.audio, this.rateOf(n), meta(n), () => this.queue[this.pos + 1] === n, this.eqOf(n),
+                          this.fresh(n).copy);
   }
 
   // What was fetched ahead. If that was the original because the song's stretched copy wasn't made yet, it's checked
@@ -398,9 +456,10 @@ export class Player {
       body: JSON.stringify({kind: "start", data: {...rest, latency_ms: Math.round(performance.now() - t0)}})}).catch(() => {});
   }
 
-  private async preloadFor(id: number, audio: string, rate: number, m: Meta, still: () => boolean, eq = ""): Promise<void> {
+  private async preloadFor(id: number, audio: string, rate: number, m: Meta, still: () => boolean, eq = "",
+                           known?: Known): Promise<void> {
     const at = Date.now();
-    const p = await this.tempo.peek(id, audio, rate, eq);
+    const p = await this.tempo.peek(id, audio, rate, eq, known);
     if (!still()) return;
     this.engine.preload(p.url, m);
     this.aheadUrl = p.url;
@@ -437,6 +496,7 @@ export class Player {
         else this.publish({playing: false});
         return;
       case "playing":
+        this.waitingStart = false;
         this.reportStart();
         this.publish({playing: true, loading: false});
         return;
@@ -447,7 +507,8 @@ export class Player {
         this.publish({loading: true});
         return;
       case "error":
-        this.publish({loading: false});
+        if (!this.fm && this.pos >= 0) this.recover(this.queue[this.pos], "audio_error", {message: e.message.slice(0, 120)});
+        else this.publish({loading: false});
         return;
       default:
         this.publish();

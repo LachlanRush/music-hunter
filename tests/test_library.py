@@ -211,6 +211,63 @@ def test_song_eq_is_rendered_into_its_copies(lib):
         time.sleep(0.05)
 
 
+def test_ready_copy_in_playlist_and_remade_after_a_swap(lib, monkeypatch):
+    """2026-12-13 (#153): the playlist says which songs' copies are already made, so the player starts on them without
+    waiting for the Pi; a song whose audio is replaced (256 kbps, extended mix) gets its copies made again from the new
+    file; and a copy that failed is tried again after a while instead of never."""
+    import time
+
+    from fastapi.testclient import TestClient
+    from music_hunter import tempo, web
+
+    conn, track, root = lib
+    rendered = []
+
+    def fake_render(src, dest, rate, background=False, eqt=""):
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(src.read_bytes())
+        rendered.append((src.name, dest.name))
+    monkeypatch.setattr(tempo, "_render", fake_render)
+    t = track("Tone")
+    with conn:
+        conn.execute("UPDATE tracks SET bpm = 140 WHERE id = ?", (t,))
+    pid = library.create_playlist(conn, "p")
+    library.add_to_playlist(conn, pid, t)
+    client = TestClient(web.app)
+
+    def settle():
+        for _ in range(100):
+            if not tempo.RENDERER.pending:
+                return
+            time.sleep(0.02)
+    client.put(f"/api/playlists/{pid}/tempo", json={"on": True, "bpm": 147})
+    settle()
+    tr = client.get(f"/api/playlists/{pid}").json()["tracks"][0]
+    assert tr["rate"] == 1.05 and tr["copy"] == {"url": f"/tempo/{t}/audio?rate=1.05&pl={pid}", "rate": 1.05, "eq": ""}
+    assert client.get(tr["copy"]["url"]).content == b"audio"
+    # The audio is replaced: the copy made from the old file goes, and is made again from the new one.
+    (root / "library" / "new.m4a").write_bytes(b"better")
+    with conn:
+        conn.execute("UPDATE tracks SET file_path = 'library/new.m4a' WHERE id = ?", (t,))
+    tempo.refresh_track(conn, t)
+    settle()
+    assert rendered[-1] == ("new.m4a", f"pl{pid}-{t}-1.050.webm")
+    assert client.get(tr["copy"]["url"]).content == b"better"
+    # A failed copy: failed for now, tried again once FAILED_RETRY_S has passed.
+    dest = tempo.target("pl999", t, 1.2)
+    with tempo.RENDERER.cv:
+        tempo.RENDERER.failed[dest] = (time.monotonic(), "boom")
+    assert tempo.status("pl999", t, "library/new.m4a", 1.2, urgent=False) == "failed"
+    with tempo.RENDERER.cv:
+        tempo.RENDERER.failed[dest] = (time.monotonic() - tempo.FAILED_RETRY_S - 1, "boom")
+    assert tempo.status("pl999", t, "library/new.m4a", 1.2, urgent=False) in ("rendering", "ready")
+    settle()
+    assert dest.exists()
+    # The player's events for songs that wouldn't play are accepted.
+    for kind in ("audio_error", "autoplay_stuck", "skipped"):
+        assert client.post("/api/player-event", json={"kind": kind, "data": {"track_id": t}}).status_code == 200
+
+
 def test_feedback(lib, monkeypatch):
     from fastapi.testclient import TestClient
     from music_hunter import web
