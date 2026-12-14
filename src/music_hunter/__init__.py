@@ -480,12 +480,6 @@ def main() -> None:
 
     sub.add_parser("report", help="Operational report: sessions, delays, pipeline timings, errors")
 
-    p = sub.add_parser("soundcloud-test", help="Test SoundCloud's related tracks as a source for a playlist (needs"
-                       " --playlist; changes nothing; run on a snapshot)")
-    p.add_argument("--seeds", type=int, help="Only the N highest-starred seeds")
-    p.add_argument("--youtube", type=int, default=20, metavar="N",
-                   help="Look up the first N new related tracks per seed on YouTube Music (0: none)")
-
     p = sub.add_parser("candidates", help="List candidates with sources and filter-reason counts")
     p.add_argument("--generation", type=int, help="Defaults to the latest pull")
 
@@ -563,8 +557,3 @@ def main() -> None:
         report(db.connect())
     elif args.command == "candidates":
         candidates(args.generation)
-    elif args.command == "soundcloud-test":
-        if args.playlist is None:
-            sys.exit("soundcloud-test needs --playlist <id>")
-        from .soundcloud_test import run
-        run(args.playlist, args.seeds, args.youtube)

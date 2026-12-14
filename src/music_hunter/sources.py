@@ -1,6 +1,5 @@
 """Candidate sources: Last.fm artist similarity, YouTube Music radio, "You might also like" and
-search, Deezer artist radio and TIDAL similar tracks (SPEC.md §4.1, §15.5, §16.3); SoundCloud related
-tracks under test (not used by pulls).
+search, Deezer artist radio and TIDAL similar tracks (SPEC.md §4.1, §15.5, §16.3).
 
 Calls are paced by [sources] api_delay_seconds. These return lists only — no downloads.
 """
@@ -31,7 +30,6 @@ class Item:
     release_date: str | None = None
     deezer_id: int | None = None
     kind: str | None = None       # YouTube Music's video type: ATV (official track), OMV (official video), UGC (upload)
-    urn: str | None = None        # SoundCloud's track ID (test source, 2026-12-11)
 
 
 def _pause() -> None:
@@ -335,90 +333,3 @@ class Tidal:
                                   isrc=a.get("isrc") or None))
             url, params = page.get("links", {}).get("next"), None   # the next link carries its own query
         return items[:CFG["tidal_similar_limit"]]
-
-
-SOUNDCLOUD_AUTH = "https://secure.soundcloud.com/oauth/token"
-SOUNDCLOUD_URL = "https://api.soundcloud.com"
-
-
-class SoundCloud:
-    """SoundCloud's public API, app-only access (client ID and secret in .env; registering an app needs Artist Pro).
-    Being tested as a source (2026-12-11): related tracks. Not used by pulls yet.
-
-    Seeds are found by search (same song, duration within tolerance). A track's artist is the uploader's
-    "artist" metadata when given, else read from an "Artist - Title" title, else the uploader's name.
-    """
-
-    def __init__(self):
-        load_env()
-        self.client = (os.environ.get("SOUNDCLOUD_CLIENT_ID", ""), os.environ.get("SOUNDCLOUD_CLIENT_SECRET", ""))
-        if not all(self.client):
-            raise RuntimeError("SOUNDCLOUD_CLIENT_ID / SOUNDCLOUD_CLIENT_SECRET are not set in .env")
-        self.stats = CallStats()
-        self.token, self.expires = None, 0.0    # one token per run: SoundCloud allows 50 per app per 12 hours
-
-    def _headers(self) -> dict:
-        if not self.token or time.monotonic() > self.expires - 60:
-            resp = self.stats.timed(requests.post, SOUNDCLOUD_AUTH, data={"grant_type": "client_credentials"},
-                                    auth=self.client, headers={"accept": "application/json; charset=utf-8"},
-                                    timeout=30)
-            resp.raise_for_status()
-            data = resp.json()
-            self.token, self.expires = data["access_token"], time.monotonic() + data.get("expires_in", 3600)
-        return {"Authorization": f"OAuth {self.token}", "accept": "application/json; charset=utf-8"}
-
-    def _get(self, url: str, params: dict | None = None) -> dict | list:
-        _pause()
-        full = url if url.startswith("http") else SOUNDCLOUD_URL + url
-        resp = self.stats.timed(requests.get, full, params=params, headers=self._headers(), timeout=30)
-        if resp.status_code == 401:                     # token expired early: fetch a new one once
-            self.token = None
-            resp = self.stats.timed(requests.get, full, params=params, headers=self._headers(), timeout=30)
-        resp.raise_for_status()
-        return resp.json()
-
-    @staticmethod
-    def _item(t: dict) -> Item:
-        title = t.get("title") or ""
-        uploader = (t.get("user") or {}).get("username") or ""
-        if t.get("metadata_artist"):
-            artist = t["metadata_artist"]
-        else:
-            artist, title = parse_upload(uploader, title)
-        duration = t["duration"] / 1000 if t.get("duration") else None
-        item = Item(artist, title, duration, isrc=t.get("isrc") or None, urn=t.get("urn"))
-        item.kind = t.get("access")                     # playable | preview | blocked
-        return item
-
-    def _pages(self, url: str, params: dict, limit: int) -> list[Item]:
-        items: list[Item] = []
-        while url and len(items) < limit:
-            page = self._get(url, params)
-            collection = page.get("collection", []) if isinstance(page, dict) else page
-            items += [self._item(t) for t in collection if t.get("urn")]
-            url, params = (page.get("next_href") if isinstance(page, dict) else None), None
-        return items[:limit]
-
-    def search(self, query: str) -> list[Item]:
-        return self._pages("/tracks", {"q": query, "limit": CFG["soundcloud_search_limit"],
-                                       "linked_partitioning": "true"}, CFG["soundcloud_search_limit"])
-
-    def find(self, artist: str, title: str, duration_s: float | None) -> Item | None:
-        """The seed on SoundCloud: same song (names.song), duration within tolerance when both are known."""
-        from . import names
-
-        target = names.song(artist, title)
-        same = [r for r in self.search(f"{artist} {title}")
-                if names.song(r.artist, r.title).same_song(target)]
-        if duration_s:
-            tol = CFG["duration_tolerance_seconds"]
-            same = [r for r in same if r.duration_s is None or abs(r.duration_s - duration_s) <= tol]
-            same.sort(key=lambda r: abs((r.duration_s or 0) - duration_s))
-        return same[0] if same else None
-
-    def related(self, urn: str) -> list[Item]:
-        """Related tracks (the seed itself excluded), following pages until soundcloud_related_limit."""
-        limit = CFG["soundcloud_related_limit"]
-        items = self._pages(f"/tracks/{urn}/related", {"limit": min(limit, 200), "linked_partitioning": "true"},
-                            limit + 1)
-        return [it for it in items if it.urn != urn][:limit]
