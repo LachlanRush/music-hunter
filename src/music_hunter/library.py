@@ -78,6 +78,7 @@ def merge_tracks(conn: sqlite3.Connection, keep: int, drop: int) -> None:
                     conn.execute(f"DELETE FROM {table} WHERE playlist_id = ? AND track_id = ?", (pid, drop))
                 else:
                     conn.execute(f"UPDATE {table} SET track_id = ? WHERE playlist_id = ? AND track_id = ?", (keep, pid, drop))
+        conn.execute("UPDATE set_lines SET track_id = ? WHERE track_id = ?", (keep, drop))   # a DJ set's lines (§20.11)
         old = conn.execute("SELECT file_path FROM tracks WHERE id = ?", (drop,)).fetchone()["file_path"]
         conn.execute("UPDATE tracks SET eq = coalesce(eq, (SELECT eq FROM tracks WHERE id = ?)) WHERE id = ?",
                      (drop, keep))                       # (a song's EQ goes with it)
@@ -163,7 +164,7 @@ def delete_playlist(conn: sqlite3.Connection, playlist_id: int) -> None:
 
 def list_playlists(conn: sqlite3.Connection) -> list[dict]:
     return [{**dict(r), "image": cover_url(r["id"], r["image_path"])} for r in conn.execute(
-        "SELECT p.id, p.name, p.description, p.image_path, p.folder_id, p.position,"
+        "SELECT p.id, p.name, p.description, p.image_path, p.folder_id, p.position, p.kind,"
         " count(pt.track_id) AS tracks, count(pt.stars) AS seeds,"
         " sum(pt.status = 'added') AS waiting"
         " FROM playlists p LEFT JOIN playlist_tracks pt ON pt.playlist_id = p.id GROUP BY p.id"
@@ -186,17 +187,19 @@ def order_home(conn: sqlite3.Connection, items: list[dict]) -> None:
 def playlist_tracks(conn: sqlite3.Connection, playlist_id: int) -> list[dict]:
     """Added (waiting for stars) first, newest first; then by stars, 5 at the top and unstarred last; within the same
     stars, tracks I haven't placed by dragging first (the most recently starred first), then in the order I dragged
-    them into (static/playlist.html sorts the same way)."""
+    them into (static/playlist.html sorts the same way). A DJ set's songs: in tracklist order (§20.11)."""
+    kind = conn.execute("SELECT kind FROM playlists WHERE id = ?", (playlist_id,)).fetchone()
+    order = ("pt.position IS NULL, pt.position, t.id" if kind and kind[0] == "set" else
+             "pt.status = 'added' DESC, CASE WHEN pt.status = 'added' THEN pt.added_at END DESC,"
+             " pt.stars IS NULL, pt.stars DESC, pt.position IS NOT NULL, pt.position,"
+             " coalesce(pt.starred_at, pt.added_at) DESC, pt.added_at DESC, t.id DESC")
     return [dict(r) for r in conn.execute(
         "SELECT t.id, t.artist, t.title, t.duration_s, t.gain_db, t.bpm, t.release_date,"
         " t.art_path IS NOT NULL AS has_art, t.file_path IS NOT NULL AS has_audio, pt.stars, pt.status, pt.added_at,"
         " pt.starred_at, pt.position,"
         " pt.bpm_override, t.quality, t.eq"
         " FROM playlist_tracks pt JOIN tracks t ON t.id = pt.track_id WHERE pt.playlist_id = ?"
-        " ORDER BY pt.status = 'added' DESC, CASE WHEN pt.status = 'added' THEN pt.added_at END DESC,"
-        " pt.stars IS NULL, pt.stars DESC, pt.position IS NOT NULL, pt.position,"
-        " coalesce(pt.starred_at, pt.added_at) DESC, pt.added_at DESC, t.id DESC",
-        (playlist_id,))]
+        " ORDER BY " + order, (playlist_id,))]
 
 
 def set_stars(conn: sqlite3.Connection, playlist_id: int, track_id: int, stars: int | None) -> None:
@@ -257,7 +260,7 @@ def track_playlists(conn: sqlite3.Connection, track_id: int) -> list[dict]:
     """Every playlist, and whether this track is in it (the Add to playlist sheet)."""
     return [{**dict(r), "image": cover_url(r["id"], r["image_path"]), "has": bool(r["has"])} for r in conn.execute(
         "SELECT p.id, p.name, p.image_path, p.folder_id, EXISTS (SELECT 1 FROM playlist_tracks pt WHERE pt.playlist_id = p.id"
-        " AND pt.track_id = ?) AS has FROM playlists p"
+        " AND pt.track_id = ?) AS has FROM playlists p WHERE p.kind != 'set'"     # (sets hold their tracklist only)
         " ORDER BY p.position IS NULL, p.position, p.created_at, p.id",
         (track_id,))]
 
@@ -300,6 +303,9 @@ def restore_track(conn: sqlite3.Connection, playlist_id: int, track_id: int) -> 
         conn.execute("DELETE FROM deleted_tracks WHERE playlist_id = ? AND track_id = ?", (playlist_id, track_id))
     if not n:
         raise ValueError("That track isn't in Recently deleted")
+    if conn.execute("SELECT kind FROM playlists WHERE id = ?", (playlist_id,)).fetchone()[0] == "set":
+        from .sets import _sync_members
+        _sync_members(conn, playlist_id)               # back in its place in the tracklist (§20.11)
 
 
 def delete_forever(conn: sqlite3.Connection, playlist_id: int, track_id: int) -> None:

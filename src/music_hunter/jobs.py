@@ -70,6 +70,11 @@ def run_job(conn: sqlite3.Connection, job: dict) -> None:
             result = library.add_song(conn, job["payload"]["link"], job["playlist_id"], report)
             progress.update(result)
             after_tracks_added(conn, job["playlist_id"])
+        elif job["kind"] == "set":                              # §20.11: a DJ set, or its tracklist pasted again
+            from . import sets
+            result = sets.run(conn, job["playlist_id"], report, job["payload"].get("pasted"))
+            progress.update(result)
+            after_tracks_added(conn, job["playlist_id"])
         else:
             raise ValueError(f"Unknown job kind {job['kind']!r}")
         _set(conn, job["id"], state="done", progress=progress)

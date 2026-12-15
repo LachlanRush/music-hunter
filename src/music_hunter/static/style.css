@@ -122,6 +122,8 @@ dialog.ask { width: min(380px, calc(100vw - 32px)); }
 dialog.ask h3 { margin: 0 0 8px; font: 700 18px/1.3 var(--display); }
 dialog.ask p { margin: 0 0 14px; color: var(--muted); font-size: 14px; line-height: 1.45; }
 dialog.ask input { width: 100%; margin: 6px 0 4px; font-size: 15px; }
+dialog.ask:has(form.long) { width: min(560px, calc(100vw - 32px)); }
+dialog.ask textarea { min-height: 240px; font: 400 13px/1.5 var(--body); white-space: pre; }
 .btn.danger-fill { background: var(--bad); border-color: var(--bad); color: #111; }
 
 /* Fold-outs: "couldn't be imported", Recently deleted and the feedback box share one look */

@@ -231,6 +231,38 @@ CREATE TABLE IF NOT EXISTS jobs (
     updated_at  TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
+-- §20.11 (2026-12-14): DJ sets. A set is a playlist (kind 'set') whose found songs are its members in tracklist
+-- order; its one long audio file is a track of origin 'set' (in no playlist), its lines here.
+CREATE TABLE IF NOT EXISTS sets (
+    playlist_id  INTEGER PRIMARY KEY REFERENCES playlists(id) ON DELETE CASCADE,
+    source       TEXT NOT NULL,          -- 'youtube' | 'mixcloud'
+    key          TEXT NOT NULL,          -- YouTube video ID, or 'mixcloud:<user>/<show>'
+    url          TEXT NOT NULL,
+    title        TEXT,
+    channel      TEXT,
+    duration_s   REAL,
+    track_id     INTEGER REFERENCES tracks(id),   -- the set's audio (origin 'set')
+    tracklist    TEXT,                   -- where the lines came from: pasted | chapters | description | comment
+    info         TEXT NOT NULL DEFAULT '{}',      -- JSON: comment author / likes, counts
+    added_at     TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS set_lines (
+    playlist_id  INTEGER NOT NULL REFERENCES playlists(id) ON DELETE CASCADE,
+    position     INTEGER NOT NULL,
+    start_s      REAL,                   -- as given; NULL if untimed
+    estimated    INTEGER NOT NULL DEFAULT 0,      -- 1: start_s placed by the sound check
+    raw          TEXT NOT NULL,
+    artist       TEXT,
+    title        TEXT,
+    status       TEXT NOT NULL,          -- 'pending' | 'found' | 'id' | 'not_found'
+    reason       TEXT,
+    track_id     INTEGER REFERENCES tracks(id),
+    similarity   REAL,                   -- sound check: best match of the song against the set around its time
+    suggestion   TEXT,                   -- JSON {artist, title, similarity}: an analysed song that sounds like this part
+    PRIMARY KEY (playlist_id, position)
+);
+
 -- v5: notes sent from the feedback box at the bottom of every page, for later review.
 CREATE TABLE IF NOT EXISTS feedback (
     id      INTEGER PRIMARY KEY,
@@ -364,6 +396,7 @@ MIGRATIONS = [
     ("playlist_tracks", "starred_at", "TEXT"),
     ("playlists", "folder_id", "INTEGER REFERENCES folders(id) ON DELETE SET NULL"),   # its folder on the home page
     ("playlists", "position", "INTEGER"),            # its place on the home page (dragged); NULL: after, oldest first
+    ("playlists", "kind", "TEXT NOT NULL DEFAULT 'playlist'"),   # §20.11: 'playlist' | 'set'
     ("folders", "position", "INTEGER"),
     ("playlists", "played_at", "TEXT"),
     ("tracks", "grid", "TEXT"),                      # beat grid and phrase marks for Rekordbox (grid.py, JSON; 2026-11-13)

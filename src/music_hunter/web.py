@@ -23,7 +23,7 @@ from pydantic import BaseModel
 
 from fastapi.staticfiles import StaticFiles
 
-from . import analysis, db, find, jobs, library, priority, ratings, reweight, sync, veto
+from . import analysis, db, find, jobs, library, priority, ratings, reweight, sets, sync, veto
 from .config import CONFIG, path, resolve
 from .results import results as results_data
 from .scoring import pool_tracks
@@ -869,12 +869,56 @@ def new_playlist(body: NewPlaylist) -> dict:
     return {"playlist_id": library.create_playlist(conn, body.name or ""), "job_id": None}
 
 
+class SetBody(BaseModel):
+    link: str
+
+
+class TracklistBody(BaseModel):
+    text: str
+
+
+@app.post("/api/sets")
+def new_set(body: SetBody) -> dict:
+    """A DJ set from a YouTube or Mixcloud link (§20.11): its tracklist is read and its songs found in the background."""
+    conn = db.connect()
+    try:
+        pid = sets.create(conn, body.link)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    job_id = jobs.enqueue(conn, "set", pid)
+    job_runner.kick()
+    return {"playlist_id": pid, "job_id": job_id}
+
+
+@app.post("/api/playlists/{playlist_id}/tracklist")
+def paste_tracklist(playlist_id: int, body: TracklistBody) -> dict:
+    """Replace a set's tracklist with pasted text (e.g. copied from 1001Tracklists); its songs are found again (songs
+    already found keep their match)."""
+    conn = db.connect()
+    if _playlist_or_404(conn, playlist_id)["kind"] != "set":
+        raise HTTPException(400, "Not a set")
+    if not sets.parse(body.text):
+        raise HTTPException(400, "No songs found in that text: lines like “12:34 Artist - Title”")
+    last = jobs.latest_for(conn, playlist_id)
+    if last and last["state"] in ("queued", "running"):
+        raise HTTPException(409, "The set is still being read; try again once it's done")
+    job_id = jobs.enqueue(conn, "set", playlist_id, pasted=body.text)
+    job_runner.kick()
+    return {"job_id": job_id}
+
+
 @app.post("/api/playlists/{playlist_id}/import")
 def retry_import(playlist_id: int) -> dict:
     """Run the playlist's Spotify import again ("Try again", "Refresh from Spotify"): new tracks on Spotify are added,
     tracks already here are kept, failed ones tried again; tracks removed from this playlist stay out."""
     conn = db.connect()
-    _playlist_or_404(conn, playlist_id)
+    if _playlist_or_404(conn, playlist_id)["kind"] == "set":   # a set: read, download and find its songs again
+        last = jobs.latest_for(conn, playlist_id)
+        if last and last["state"] in ("queued", "running"):
+            return {"job_id": last["id"]}
+        job_id = jobs.enqueue(conn, "set", playlist_id)
+        job_runner.kick()
+        return {"job_id": job_id}
     last = jobs.latest_for(conn, playlist_id, "import")
     if last is None or not last["payload"].get("link"):
         raise HTTPException(400, "This playlist wasn't imported from Spotify")
@@ -928,7 +972,9 @@ def get_playlist(playlist_id: int) -> dict:
                         for d in library.deleted_tracks(conn, playlist_id)],
             "can_refresh": bool((jobs.latest_for(conn, playlist_id, "import") or {}).get("payload", {}).get("link")),
             "tracks": [view(t) for t in tracks], "tempo": _tempo_view(s),
-            "others": [{"id": o["id"], "name": o["name"]} for o in library.list_playlists(conn) if o["id"] != playlist_id],
+            "others": [{"id": o["id"], "name": o["name"]} for o in library.list_playlists(conn)
+                       if o["id"] != playlist_id and o["kind"] != "set"],
+            "kind": p["kind"], "set": sets.view(conn, playlist_id) if p["kind"] == "set" else None,
             "eq": _eq_view(), "max_stretch": CONFIG["tempo"].get("play_max_stretch", CONFIG["bpm"]["max_stretch"]), "phone_headroom_db": CONFIG["loudness"]["phone_headroom_db"],
             "back_restart_s": CONFIG["ui"]["back_restart_s"], "sync": sync.state(conn, playlist_id),
             "folder_id": p["folder_id"], "folders": library.list_folders(conn),
@@ -1126,8 +1172,11 @@ def merge_playlist(playlist_id: int, body: MergeBody) -> dict:
 def delete_playlist(playlist_id: int) -> dict:
     conn = db.connect()
     _playlist_or_404(conn, playlist_id)
-    name = conn.execute("SELECT name FROM playlists WHERE id = ?", (playlist_id,)).fetchone()[0]
-    library.delete_playlist(conn, playlist_id)
+    name, kind = conn.execute("SELECT name, kind FROM playlists WHERE id = ?", (playlist_id,)).fetchone()
+    if kind == "set":
+        sets.delete(conn, playlist_id)                 # its lines and its audio too (§20.11)
+    else:
+        library.delete_playlist(conn, playlist_id)
     db.log_event(conn, "playlist_deleted", playlist_id=playlist_id, name=name)
     wait_follow_ups()                                  # its Find music may still be catching up with a change
     _delete_session(playlist_id)
@@ -1406,7 +1455,8 @@ def find_state(playlist_id: int) -> dict:
 def start_find(playlist_id: int) -> dict:
     """First time: create the playlist's session, copy its starred tracks in as seeds, start pulling and filling."""
     conn = db.connect()
-    _playlist_or_404(conn, playlist_id)
+    if _playlist_or_404(conn, playlist_id)["kind"] == "set":
+        raise HTTPException(400, "Find music isn't for sets")
     if not conn.execute("SELECT 1 FROM playlist_tracks WHERE playlist_id = ?", (playlist_id,)).fetchone():
         raise HTTPException(400, "Add a song first — Find music searches from the playlist's tracks")
     find.sync_seeds(conn, db.connect(playlist_id), playlist_id)

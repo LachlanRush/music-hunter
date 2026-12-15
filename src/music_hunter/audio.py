@@ -36,3 +36,13 @@ def artist_title(file: Path) -> tuple[str, str]:
 def audio_files(folder: Path) -> list[Path]:
     exts = set(CONFIG["audio"]["extensions"])
     return sorted(p for p in folder.iterdir() if p.is_file() and p.suffix.lower() in exts)
+
+
+def duration(file: Path) -> float | None:
+    """The file's length in seconds (ffprobe), or None if it can't be read."""
+    try:
+        out = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(file)],
+                             capture_output=True, text=True, check=True).stdout.strip()
+        return float(out)
+    except (subprocess.CalledProcessError, ValueError):
+        return None

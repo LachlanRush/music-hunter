@@ -1,0 +1,581 @@
+"""DJ sets — SPEC.md §20.11 (2026-12-14).
+
+A set is a playlist (kind 'set') with the set on top: one long audio file (a track of origin 'set', in no playlist)
+and its tracklist, whose songs are found on YouTube Music and downloaded like playlist songs, then added to the set's
+playlist in tracklist order.
+
+No audio recognition (no paid services): the tracklist comes from what people have written. Best first:
+  1. text I paste (e.g. copied from 1001Tracklists or MixesDB);
+  2. YouTube chapters;
+  3. the video's description;
+  4. the best comment (most timed songs; the uploader's own counts extra; then likes).
+Mixcloud's public API no longer returns tracklists (its "sections" were empty for every show checked on 2026-12-14),
+so a Mixcloud set takes its tracklist from its description or from pasted text.
+
+Each found song is checked by sound: its fingerprint sections against the set's sections around its time. Untimed
+songs are placed where they match best. Gaps (ID, not found) are compared with every analysed song in the library,
+and the closest is suggested if it's close enough.
+"""
+
+import json
+import re
+import shutil
+import sqlite3
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import numpy as np
+
+from . import db, names
+from .config import CONFIG, path, relative, resolve
+
+CFG = CONFIG["sets"]
+
+
+# --- links ----------------------------------------------------------------------------------
+
+def parse_link(link: str) -> tuple[str, str, str] | None:
+    """(source, key, url) for a YouTube or Mixcloud link, or None."""
+    from urllib.parse import urlparse
+
+    from .library import youtube_video_id
+
+    link = link.strip()
+    vid = youtube_video_id(link)
+    if vid:
+        return "youtube", vid, f"https://www.youtube.com/watch?v={vid}"
+    u = urlparse(link if "://" in link else "https://" + link)
+    if (u.hostname or "").lower().removeprefix("www.").removeprefix("m.") == "mixcloud.com":
+        parts = [p for p in u.path.split("/") if p]
+        if len(parts) >= 2 and parts[0] not in ("discover", "upload", "live", "search", "select"):
+            user, show = parts[0], parts[1]
+            return "mixcloud", f"mixcloud:{user}/{show}", f"https://www.mixcloud.com/{user}/{show}/"
+    return None
+
+
+def download_url(key: str) -> str:
+    """What yt-dlp fetches for a track key: a YouTube video ID, or a set's 'mixcloud:<user>/<show>'."""
+    if key.startswith("mixcloud:"):
+        return f"https://www.mixcloud.com/{key.removeprefix('mixcloud:')}/"
+    return f"https://music.youtube.com/watch?v={key}"
+
+
+def file_key(key: str) -> str:
+    """A key made safe for a file name (Mixcloud keys hold a slash)."""
+    return re.sub(r"[^A-Za-z0-9_-]", "_", key)
+
+
+# --- tracklist parsing ----------------------------------------------------------------------
+
+@dataclass
+class Line:
+    start_s: float | None
+    raw: str
+    artist: str = ""
+    title: str = ""
+    is_id: bool = False
+    together: bool = False      # "w/": played over the line before (same time)
+    extra: dict = field(default_factory=dict)
+
+
+_T = r"(?:(\d{1,2}):)?(\d{1,2}):(\d{2})"
+_TIME = re.compile(rf"^[\[(]?{_T}[\])]?")
+_RANGE_END = re.compile(rf"^\s*[-–—~]\s*[\[(]?{_T}[\])]?")
+_TRAIL_TIME = re.compile(rf"\s*[\[(]?{_T}[\])]?\s*$")
+_ONLY_TIME = re.compile(rf"^[\[(]?{_T}[\])]?$")
+_NUMBER = re.compile(r"^(?:#?\d{1,3}[.):]?|\d{1,3}\s*/\s*\d{1,3})\s+")
+_ONLY_NUMBER = re.compile(r"^#?\d{1,3}[.)]?$")
+_BULLET = re.compile(r"^[-–—•*·>►▶|]+\s*")
+_SEP = re.compile(r"\s+[-–—]+\s+|\s+[-–—](?=\S)|(?<=\S)[–—]\s+")
+_WITH = re.compile(r"^(?:w/|with\s+|\+\s*)", re.I)
+_LABEL = re.compile(r"\s*\[([^\]]*)\]\s*$")
+_KEEP_BRACKETS = re.compile(r"^(?:feat|ft|with|prod|vip|remix|edit|mix|bootleg|flip|rework|dub|vocal)\b|"
+                            r"\b(?:remix|edit|mix|bootleg|flip|rework|dub|vip)$", re.I)
+_UNRELEASED = re.compile(r"\s*[(\[]\s*(?:unreleased|forthcoming|out soon|tba|tbc|clip|dub ?plate)[^)\]]*[)\]]", re.I)
+_UNKNOWN = {"id", "ids", "unknown", "tba", "tbc", ""}
+
+
+def _seconds(m) -> float:
+    h, mm, ss = m.group(1), m.group(2), m.group(3)
+    return int(h or 0) * 3600 + int(mm) * 60 + int(ss)
+
+
+def _is_unknown(part: str) -> bool:
+    p = re.sub(r"[^a-z0-9 ]", " ", part.lower()).strip()
+    return p in _UNKNOWN or re.fullmatch(r"(?:id ?)+", p or "id") is not None or part.strip().strip("?") == ""
+
+
+def parse_line(text: str) -> Line | None:
+    """One tracklist line: its time (if any) and artist / title. None if it isn't a song line."""
+    raw = " ".join(text.split())
+    s = _BULLET.sub("", raw)
+    s = _NUMBER.sub("", s)
+    start = None
+    m = _TIME.match(s)
+    if m:
+        start = _seconds(m)
+        s = s[m.end():]
+        r = _RANGE_END.match(s)
+        if r:
+            s = s[r.end():]
+        s = re.sub(r"^[\s:|.\-–—]+", "", s)
+        s = _NUMBER.sub("", s)
+    else:
+        m = _TRAIL_TIME.search(s)
+        if m and m.start() > 0:
+            start = _seconds(m)
+            s = s[:m.start()]
+    if "http://" in s or "https://" in s or "www." in s:
+        return None
+    together = bool(_WITH.match(s))
+    s = _WITH.sub("", s).strip()
+    extra = {}
+    if _UNRELEASED.search(s):
+        extra["unreleased"] = True
+        s = _UNRELEASED.sub("", s)
+    while (lab := _LABEL.search(s)) and not _KEEP_BRACKETS.search(lab.group(1).strip()):
+        if lab.group(1).strip():
+            extra.setdefault("label", lab.group(1).strip())
+        s = s[:lab.start()]
+    s = s.strip()
+    if m := re.search(r"\s*[-–—]+$", s):            # "southstar - (unreleased)": the artist, title unknown
+        return Line(start, raw, s[:m.start()].strip(), "", True, together, extra) if m.start() else None
+    parts = _SEP.split(s, maxsplit=1)
+    if len(parts) != 2:
+        if start is not None and _is_unknown(s):
+            return Line(start, raw, "", "", True, together, extra)
+        return None
+    artist, title = (p.strip(" \"'“”") for p in parts)
+    title = _UNRELEASED.sub("", title).strip()
+    return Line(start, raw, artist, title, _is_unknown(artist) or _is_unknown(title), together, extra)
+
+
+def parse(text: str, need_time: bool = False) -> list[Line]:
+    """A tracklist from free text. A time alone on its line (as 1001Tracklists' copied text has) belongs to the next
+    song line. With need_time (descriptions and comments), only timed lines count."""
+    out, pending = [], None
+    for row in (text or "").splitlines():
+        row = row.strip()
+        if not row or _ONLY_NUMBER.match(row):
+            continue
+        if m := _ONLY_TIME.match(row):
+            pending = _seconds(m)
+            continue
+        line = parse_line(row)
+        if line is None:
+            continue
+        if line.start_s is None and pending is not None:
+            line.start_s = pending
+        pending = None
+        if line.together and line.start_s is None and out:
+            line.start_s = out[-1].start_s
+        if need_time and line.start_s is None:
+            continue
+        out.append(line)
+    if need_time and not _rising(out):
+        return []
+    return out
+
+
+def _rising(lines: list[Line]) -> bool:
+    """Times that mostly go up (a list of songs), not a list of moments people liked."""
+    times = [ln.start_s for ln in lines if ln.start_s is not None]
+    if len(times) < 3:
+        return True
+    ups = sum(b >= a for a, b in zip(times, times[1:]))
+    return ups >= 0.8 * (len(times) - 1)
+
+
+def from_chapters(chapters: list[dict]) -> list[Line]:
+    out = []
+    for c in chapters or []:
+        line = parse_line(c.get("title") or "")
+        if line is None:
+            continue
+        line.start_s = float(c.get("start_time") or 0)
+        out.append(line)
+    return out
+
+
+def choose(info: dict) -> tuple[str | None, list[Line], dict]:
+    """The best tracklist in a set's metadata (yt-dlp info with comments): (source, lines, details)."""
+    found = []
+    chapters = from_chapters(info.get("chapters"))
+    if sum(not ln.is_id for ln in chapters) or len(chapters) >= CFG["min_lines"]:
+        found.append(("chapters", chapters, {}))
+    desc = parse(info.get("description") or "", need_time=True)
+    if desc:
+        found.append(("description", desc, {}))
+    best = None
+    for c in info.get("comments") or []:
+        lines = parse(c.get("text") or "", need_time=True)
+        if not lines:
+            continue
+        score = len(lines) * (CFG["uploader_bonus"] if c.get("author_is_uploader") else 1)
+        key = (score, c.get("like_count") or 0)
+        if best is None or key > best[0]:
+            best = (key, lines, {"author": c.get("author"), "likes": c.get("like_count") or 0,
+                                 "uploader": bool(c.get("author_is_uploader"))})
+    if best:
+        found.append(("comment", best[1], best[2]))
+    for src, lines, details in found:            # in order of preference: the first with enough songs
+        if len(lines) >= CFG["min_lines"]:
+            return src, lines, details
+    if found:
+        src, lines, details = max(found, key=lambda f: len(f[1]))
+        return src, lines, details
+    return None, [], {}
+
+
+# --- metadata -------------------------------------------------------------------------------
+
+def read_info(source: str, url: str, comments: bool = True) -> dict:
+    """The set's metadata through yt-dlp: title, channel, duration, thumbnail, chapters, description, comments."""
+    import yt_dlp
+
+    opts = {"quiet": True, "no_warnings": True, "skip_download": True, "noplaylist": True,
+            "js_runtimes": {"node": {}}}
+    if source == "youtube" and comments:
+        opts["getcomments"] = True
+        opts["extractor_args"] = {"youtube": {"max_comments": [str(CFG["max_comments"])], "comment_sort": ["top"]}}
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(url, download=False)
+    return {"title": info.get("title"), "channel": info.get("channel") or info.get("uploader"),
+            "duration": info.get("duration"), "thumbnail": info.get("thumbnail"),
+            "description": info.get("description"), "chapters": info.get("chapters") or [],
+            "comments": [{"text": c.get("text"), "like_count": c.get("like_count"), "author": c.get("author"),
+                          "author_is_uploader": c.get("author_is_uploader"), "parent": c.get("parent")}
+                         for c in info.get("comments") or []]}
+
+
+# --- finding songs --------------------------------------------------------------------------
+
+def find_song(yt, artist: str, title: str):
+    """The song on YouTube Music by name, without a length check (songs in a mix are cut short): an extended version
+    when there is one. Tries "Artist - Title" and, failing that, the other way round (some lists are "Title - Artist").
+    Returns (Item, None) or (None, reason)."""
+    for a, t in ((artist, title), (title, artist)):
+        target = names.song(a, t)
+        if not target.title or not target.artists:
+            continue
+        clean = names.strip_versions(t)[0]
+        query = f"{a} {clean}"
+        same = [r for r in yt.search_songs(query) if names.song(r.artist, r.title).same_song(target)]
+        if not same:
+            same = [r for r in yt.search_videos(query)
+                    if r.video_id and names.song(r.artist, r.title).same_song(target)]
+        if same:
+            ext = [r for r in same if names.song(r.artist, r.title).is_extended]
+            return (ext or same)[0], None
+    return None, "not on YouTube Music under this artist and title"
+
+
+# --- sound check ----------------------------------------------------------------------------
+
+def _chunks(conn: sqlite3.Connection, track_id: int) -> tuple[np.ndarray, np.ndarray]:
+    """(sections × dims, start times) of a track's fingerprint sections."""
+    rows = conn.execute("SELECT start_s, embedding FROM chunk_embeddings WHERE track_id = ? ORDER BY chunk_index",
+                        (track_id,)).fetchall()
+    if not rows:
+        return np.zeros((0, 1), np.float32), np.zeros(0)
+    return np.stack([db.from_blob(r[1]) for r in rows]), np.array([r[0] for r in rows], float)
+
+
+def _windows(lines: list[dict], duration: float) -> list[tuple[float, float] | None]:
+    """Each line's stretch of the set: from its start to the next different start (or default_song_s)."""
+    starts = [ln["start_s"] for ln in lines]
+    out = []
+    for i, s in enumerate(starts):
+        if s is None:
+            out.append(None)
+            continue
+        nxt = next((x for x in starts[i + 1:] if x is not None and x > s), None)
+        out.append((s, min(nxt if nxt is not None else s + CFG["default_song_s"], duration or 1e9)))
+    return out
+
+
+def sound_check(conn: sqlite3.Connection, playlist_id: int) -> None:
+    """Compare each found song with the set around its time; place untimed found songs where they match best between
+    their neighbours; suggest analysed songs for the gaps."""
+    s = conn.execute("SELECT track_id, duration_s FROM sets WHERE playlist_id = ?", (playlist_id,)).fetchone()
+    if not s or not s["track_id"]:
+        return
+    set_emb, set_t = _chunks(conn, s["track_id"])
+    if not len(set_t):
+        return
+    duration = s["duration_s"] or float(set_t[-1] + 30)
+    lines = [dict(r) for r in conn.execute("SELECT * FROM set_lines WHERE playlist_id = ? ORDER BY position",
+                                           (playlist_id,))]
+    # untimed lines placed first (so the windows below use their places)
+    for i, ln in enumerate(lines):
+        if ln["status"] != "found" or ln["start_s"] is not None and not ln["estimated"]:
+            continue
+        lo = max([x["start_s"] for x in lines[:i] if x["start_s"] is not None and not x["estimated"]], default=0.0)
+        hi = min([x["start_s"] for x in lines[i + 1:] if x["start_s"] is not None and not x["estimated"]],
+                 default=duration)
+        song, _ = _chunks(conn, ln["track_id"])
+        mask = (set_t >= lo - 15) & (set_t < hi)
+        if not len(song) or not mask.any():
+            continue
+        sims = (song @ set_emb[mask].T).max(axis=0)
+        k = int(np.argmax(sims >= sims.max() - 0.02))   # the first section about as close as the best: its start
+        if sims[k] >= CFG["sound_check"]:
+            ln["start_s"], ln["estimated"] = float(max(lo, set_t[mask][k])), 1
+        else:
+            ln["start_s"], ln["estimated"] = None, 0
+    windows = _windows(lines, duration)
+    library = None
+    for ln, w in zip(lines, windows):
+        ln["similarity"], ln["suggestion"] = None, None
+        if w is None:
+            continue
+        mask = (set_t >= w[0] - 15) & (set_t < w[1])    # (not the song before's sections running into it)
+        if not mask.any():
+            continue
+        if ln["status"] == "found" and ln["track_id"]:
+            song, _ = _chunks(conn, ln["track_id"])
+            if len(song):
+                ln["similarity"] = round(float((song @ set_emb[mask].T).max()), 3)
+        elif ln["status"] in ("id", "not_found"):
+            library = library if library is not None else _library_vectors(conn, playlist_id)
+            ids, names_, vecs = library
+            if len(ids):
+                sims = (set_emb[mask] @ vecs.T).max(axis=0)
+                k = int(np.argmax(sims))
+                if sims[k] >= CFG["suggest_min"]:
+                    ln["suggestion"] = json.dumps({"track_id": ids[k], "artist": names_[k][0], "title": names_[k][1],
+                                                   "similarity": round(float(sims[k]), 3)})
+    with conn:
+        for ln in lines:
+            conn.execute("UPDATE set_lines SET start_s = ?, estimated = ?, similarity = ?, suggestion = ?"
+                         " WHERE playlist_id = ? AND position = ?",
+                         (ln["start_s"], ln["estimated"], ln["similarity"], ln["suggestion"], playlist_id,
+                          ln["position"]))
+
+
+def _library_vectors(conn: sqlite3.Connection, playlist_id: int):
+    """Every analysed library song's fingerprint sections (ids, (artist, title), sections), except the set's own songs
+    (a gap next to a found song otherwise "sounds like" that song)."""
+    rows = conn.execute("SELECT c.track_id, t.artist, t.title, c.embedding FROM chunk_embeddings c"
+                        " JOIN tracks t ON t.id = c.track_id WHERE t.origin = 'library' AND t.id NOT IN"
+                        " (SELECT track_id FROM set_lines WHERE playlist_id = ? AND track_id IS NOT NULL)",
+                        (playlist_id,)).fetchall()
+    if not rows:
+        return [], [], np.zeros((0, 1), np.float32)
+    return ([r[0] for r in rows], [(r[1], r[2]) for r in rows], np.stack([db.from_blob(r[3]) for r in rows]))
+
+
+# --- the set's job --------------------------------------------------------------------------
+
+def create(conn: sqlite3.Connection, link: str) -> int:
+    """A new set from a link: its playlist (kind 'set') and its row. The job then reads and downloads it."""
+    parsed = parse_link(link)
+    if parsed is None:
+        raise ValueError("Not a YouTube or Mixcloud link")
+    source, key, url = parsed
+    with conn:
+        pid = conn.execute("INSERT INTO playlists (name, kind) VALUES (?, 'set')", ("Loading set…",)).lastrowid
+        conn.execute("INSERT INTO sets (playlist_id, source, key, url) VALUES (?, ?, ?, ?)", (pid, source, key, url))
+    db.log_event(conn, "set_added", playlist_id=pid, source=source, key=key)
+    return pid
+
+
+def save_lines(conn: sqlite3.Connection, playlist_id: int, lines: list[Line], source: str, details: dict) -> None:
+    """Replace a set's tracklist. Songs already found for the same artist and title keep their match."""
+    old = {(names.fold(r["artist"] or ""), names.fold(r["title"] or "")): dict(r) for r in conn.execute(
+        "SELECT * FROM set_lines WHERE playlist_id = ? AND status = 'found'", (playlist_id,))}
+    with conn:
+        conn.execute("DELETE FROM set_lines WHERE playlist_id = ?", (playlist_id,))
+        for i, ln in enumerate(lines):
+            prev = old.get((names.fold(ln.artist), names.fold(ln.title)))
+            status = "id" if ln.is_id else ("found" if prev else "pending")
+            conn.execute("INSERT INTO set_lines (playlist_id, position, start_s, raw, artist, title, status, track_id)"
+                         " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                         (playlist_id, i, ln.start_s, ln.raw, ln.artist or None, ln.title or None, status,
+                          prev and prev["track_id"]))
+        conn.execute("UPDATE sets SET tracklist = ?, info = ? WHERE playlist_id = ?",
+                     (source, json.dumps({**details, "lines": len(lines)}), playlist_id))
+    _sync_members(conn, playlist_id)
+
+
+def _sync_members(conn: sqlite3.Connection, playlist_id: int) -> None:
+    """The set's playlist holds its found songs, in tracklist order (playlist_tracks.position); songs no longer in its
+    tracklist leave it (not into Recently deleted)."""
+    from .library import _drop_if_orphaned
+
+    found = [r[0] for r in conn.execute("SELECT track_id FROM set_lines WHERE playlist_id = ? AND status = 'found'"
+                                        " AND track_id IS NOT NULL ORDER BY position", (playlist_id,))]
+    removed = {r[0] for r in conn.execute("SELECT track_id FROM deleted_tracks WHERE playlist_id = ? UNION"
+                                          " SELECT track_id FROM removed_tracks WHERE playlist_id = ?",
+                                          (playlist_id, playlist_id))}
+    order = [t for t in dict.fromkeys(found) if t not in removed]       # (songs I removed stay out)
+    members = {r[0] for r in conn.execute("SELECT track_id FROM playlist_tracks WHERE playlist_id = ?", (playlist_id,))}
+    gone = members - set(order)
+    with conn:
+        for i, tid in enumerate(order):
+            conn.execute("INSERT INTO playlist_tracks (playlist_id, track_id, status, position) VALUES (?, ?, 'member', ?)"
+                         " ON CONFLICT(playlist_id, track_id) DO UPDATE SET position = excluded.position",
+                         (playlist_id, tid, i))
+        for tid in gone:
+            conn.execute("DELETE FROM playlist_tracks WHERE playlist_id = ? AND track_id = ?", (playlist_id, tid))
+    for tid in gone:
+        _drop_if_orphaned(conn, tid)
+
+
+def run(conn: sqlite3.Connection, playlist_id: int, progress=None, pasted: str | None = None) -> dict:
+    """The set's job: read its metadata and tracklist (or the pasted one), download and analyse the set, then find,
+    download and analyse each song in its tracklist, and check them by sound. Safe to re-run."""
+    from .analysis import AnalysisFailed, DownloadFailed, backend
+    from .library import set_cover
+    from .sources import YouTubeMusic
+
+    report = lambda done, total, msg: progress and progress(done, total, msg)
+    s = dict(conn.execute("SELECT * FROM sets WHERE playlist_id = ?", (playlist_id,)).fetchone())
+    out = {"found": 0, "reused": 0, "failures": []}
+    report(0, 0, "Reading the set")
+    if pasted is not None:
+        lines = parse(pasted)
+        if not lines:
+            raise ValueError("No songs found in the pasted text (lines like “12:34 Artist - Title”)")
+        save_lines(conn, playlist_id, lines, "pasted", {})
+    if not s["title"] or (pasted is None and not s["tracklist"]):
+        info = read_info(s["source"], s["url"], comments=pasted is None and not s["tracklist"])
+        with conn:
+            conn.execute("UPDATE sets SET title = ?, channel = ?, duration_s = ? WHERE playlist_id = ?",
+                         (info["title"], info["channel"], info["duration"], playlist_id))
+            conn.execute("UPDATE playlists SET name = ?, description = ? WHERE id = ?",
+                         (info["title"] or "Set", info["channel"], playlist_id))
+        if info.get("thumbnail") and not conn.execute("SELECT image_path FROM playlists WHERE id = ?",
+                                                      (playlist_id,)).fetchone()[0]:
+            try:                                   # (a YouTube thumbnail may be WebP: made a square JPEG like a picture)
+                import requests
+                r = requests.get(info["thumbnail"], timeout=30)
+                r.raise_for_status()
+                set_cover(conn, playlist_id, r.content)
+            except Exception as e:
+                db.log_event(conn, "set_cover_failed", playlist_id=playlist_id, error=str(e)[:200])
+        if pasted is None and not s["tracklist"]:
+            src, lines, details = choose(info)
+            save_lines(conn, playlist_id, lines, src or "none", details)
+            db.log_event(conn, "set_tracklist", playlist_id=playlist_id, source=src, lines=len(lines),
+                         comments=len(info["comments"]), chapters=len(info["chapters"]))
+        s = dict(conn.execute("SELECT * FROM sets WHERE playlist_id = ?", (playlist_id,)).fetchone())
+
+    pending = [dict(r) for r in conn.execute("SELECT * FROM set_lines WHERE playlist_id = ? AND status = 'pending'"
+                                             " ORDER BY position", (playlist_id,))]
+    total = len(pending) + 1
+    # The set's own audio first (so it can play while the songs are found)
+    if not s["track_id"] or not conn.execute("SELECT file_path FROM tracks WHERE id = ?", (s["track_id"],)).fetchone()[0]:
+        report(0, total, f"{s['title'] or 'The set'}: downloading")
+        try:
+            res = backend().analyse(s["key"], status=lambda text: report(0, total, f"{s['title'] or 'The set'}: {text}"))
+        except DownloadFailed as e:
+            what = "analysis" if isinstance(e, AnalysisFailed) else "download"
+            raise RuntimeError(f"The set's {what} failed ({str(e)[:160]})") from e
+        folder = path("library") / "sets"
+        folder.mkdir(parents=True, exist_ok=True)
+        dest = folder / f"set-{playlist_id}-{file_key(s['key'])}{res.file.suffix}"
+        shutil.move(res.file, dest)
+        if s["track_id"]:                         # audio fetched again
+            with conn:
+                conn.execute("UPDATE tracks SET file_path = ?, gain_db = ?, loudness_lufs = ?, true_peak_db = ?"
+                             " WHERE id = ?", (relative(dest), res.gain, res.lufs, res.peak, s["track_id"]))
+        else:
+            from .library import store
+            res.bpm = None
+            tid = store(conn, res, dest, s["channel"] or "Set", s["title"] or "Set", "set", video_id=s["key"])
+            with conn:
+                conn.execute("UPDATE sets SET track_id = ?, duration_s = coalesce(duration_s, ?) WHERE playlist_id = ?",
+                             (tid, res.duration_s, playlist_id))
+        db.log_event(conn, "set_downloaded", playlist_id=playlist_id, minutes=round(res.duration_s / 60, 1))
+    yt = None
+    library = path("library")
+    for i, ln in enumerate(pending, start=1):
+        name = f"{ln['artist']} – {ln['title']}"
+        report(i, total, name)
+        yt = yt or YouTubeMusic()
+        try:
+            best, reason = find_song(yt, ln["artist"], ln["title"])
+        except Exception as e:
+            best, reason = None, f"search failed ({str(e)[:120]})"
+        if best is None:
+            _line(conn, playlist_id, ln["position"], "not_found", reason)
+            out["failures"].append({"artist": ln["artist"], "title": ln["title"], "reason": reason})
+            continue
+        row = conn.execute("SELECT id, file_path FROM tracks WHERE video_id = ? AND origin = 'library'"
+                           " ORDER BY file_path IS NULL, id LIMIT 1", (best.video_id,)).fetchone()
+        if row and row["file_path"]:
+            tid = row["id"]
+            out["reused"] += 1
+        else:
+            try:
+                res = backend().analyse(best.video_id, status=lambda text: report(i, total, f"{name}: {text}"))
+            except DownloadFailed as e:
+                what = "analysis" if isinstance(e, AnalysisFailed) else "download"
+                reason = f"{what} failed ({str(e)[:120]})"
+                _line(conn, playlist_id, ln["position"], "not_found", reason)
+                out["failures"].append({"artist": ln["artist"], "title": ln["title"], "reason": reason})
+                continue
+            from .library import store
+            from .ratings import _safe, _unique
+            library.mkdir(parents=True, exist_ok=True)
+            dest = _unique(library / f"{_safe(best.artist)} - {_safe(best.title)}{res.file.suffix}", res.file)
+            shutil.move(res.file, dest)
+            if row:                                # known, its audio had gone: fetched again
+                tid = row["id"]
+                with conn:
+                    conn.execute("UPDATE tracks SET file_path = ? WHERE id = ?", (relative(dest), tid))
+            else:
+                tid = store(conn, res, dest, best.artist, best.title, "library", video_id=best.video_id)
+            out["found"] += 1
+        _line(conn, playlist_id, ln["position"], "found", None, tid)
+        _sync_members(conn, playlist_id)
+        db.log_event(conn, "set_song_found", playlist_id=playlist_id, track_id=tid, video_id=best.video_id)
+    _sync_members(conn, playlist_id)
+    report(total, total, "Checking by sound")
+    sound_check(conn, playlist_id)
+    report(total, total, "Done")
+    return out
+
+
+def _line(conn, playlist_id: int, position: int, status: str, reason: str | None, track_id: int | None = None) -> None:
+    with conn:
+        conn.execute("UPDATE set_lines SET status = ?, reason = ?, track_id = ? WHERE playlist_id = ? AND position = ?",
+                     (status, reason, track_id, playlist_id, position))
+
+
+def delete(conn: sqlite3.Connection, playlist_id: int) -> None:
+    """Delete a set: its playlist (songs in no other playlist lose their audio), its lines and its audio."""
+    from .library import delete_playlist
+
+    s = conn.execute("SELECT track_id FROM sets WHERE playlist_id = ?", (playlist_id,)).fetchone()
+    with conn:
+        conn.execute("DELETE FROM set_lines WHERE playlist_id = ?", (playlist_id,))
+        conn.execute("DELETE FROM sets WHERE playlist_id = ?", (playlist_id,))
+    if s and s["track_id"]:
+        t = conn.execute("SELECT file_path FROM tracks WHERE id = ?", (s["track_id"],)).fetchone()
+        with conn:
+            conn.execute("UPDATE tracks SET file_path = NULL WHERE id = ?", (s["track_id"],))
+        if t and t["file_path"]:
+            resolve(t["file_path"]).unlink(missing_ok=True)
+    delete_playlist(conn, playlist_id)
+
+
+def view(conn: sqlite3.Connection, playlist_id: int) -> dict | None:
+    """The set for its page: the set itself and its tracklist lines."""
+    s = conn.execute("SELECT s.*, t.file_path, t.gain_db, t.art_path FROM sets s LEFT JOIN tracks t ON t.id = s.track_id"
+                     " WHERE s.playlist_id = ?", (playlist_id,)).fetchone()
+    if s is None:
+        return None
+    lines = []
+    for r in conn.execute("SELECT * FROM set_lines WHERE playlist_id = ? ORDER BY position", (playlist_id,)):
+        lines.append({"position": r["position"], "start_s": r["start_s"], "estimated": bool(r["estimated"]),
+                      "raw": r["raw"], "artist": r["artist"], "title": r["title"], "status": r["status"],
+                      "reason": r["reason"], "track_id": r["track_id"], "similarity": r["similarity"],
+                      "heard": r["similarity"] is not None and r["similarity"] >= CFG["sound_check"],
+                      "suggestion": json.loads(r["suggestion"]) if r["suggestion"] else None})
+    return {"source": s["source"], "url": s["url"], "title": s["title"], "channel": s["channel"],
+            "duration_s": s["duration_s"], "track_id": s["track_id"] if s["file_path"] else None,
+            "gain_db": s["gain_db"], "tracklist": s["tracklist"], "info": json.loads(s["info"] or "{}"),
+            "overlap_s": CFG["overlap_s"], "lines": lines}

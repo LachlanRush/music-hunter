@@ -141,10 +141,13 @@ class Local:
         side = Local.helpers()
         loud = side.submit(loudness, file)
         bpm_sr = CONFIG["bpm"]["analysis_sample_rate"]
-        bpm = side.submit(lambda: estimate(audio.decode(file, bpm_sr), bpm_sr, bpm_prior))
+        # §20.11: a DJ set (an hour or more) gets no tempo or vocals: one tempo means nothing for a set, and the
+        # vocals helper would time out on it.
+        long = (audio.duration(file) or 0) > CONFIG["sets"]["long_minutes"] * 60
+        bpm = side.submit(lambda: None if long else estimate(audio.decode(file, bpm_sr), bpm_sr, bpm_prior))
         cover = side.submit(artwork.fetch, yt, video_id, self.folder and self.folder / "art")
-        vocal = None if self.vocals_later else side.submit(Local.vocals, file)
-        if self.vocals_later:
+        vocal = None if self.vocals_later or long else side.submit(Local.vocals, file)
+        if self.vocals_later and not long:
             self.vocals_later(file, video_id)          # measured after the result is sent (the PC worker)
         try:
             sr = self.embedder.sample_rate
@@ -1049,12 +1052,13 @@ def receive_file(lib, wid: int, kind: str, body: bytes, ext: str = "") -> bool:
     if w is None:
         return False
     from .config import relative
+    from .sets import file_key
 
     if kind == "audio":
         ext = ext if ext.startswith(".") and ext[1:].isalnum() and len(ext) <= 6 else ".audio"
-        dest, col = path("cache") / f"{w['video_id']}{ext}", "file_path"
+        dest, col = path("cache") / f"{file_key(w['video_id'])}{ext}", "file_path"
     elif kind == "art":
-        dest, col = path("cache") / "art" / f"{w['video_id']}.jpg", "art_path"
+        dest, col = path("cache") / "art" / f"{file_key(w['video_id'])}.jpg", "art_path"
     else:
         dest, col = path("data") / "work" / f"{wid}.npz", "embedding_path"
     dest.parent.mkdir(parents=True, exist_ok=True)

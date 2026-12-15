@@ -14,6 +14,8 @@ def fetch(yt, video_id: str, folder=None):
 
     The publish date stands in for the release date when Deezer didn't supply one.
     """
+    if ":" in video_id:                 # a set's Mixcloud key (§20.11): its cover comes with the set's details
+        return None, None
     song = yt.stats.timed(yt.api.get_song, video_id)
     micro = song.get("microformat", {}).get("microformatDataRenderer", {})
     published = (micro.get("publishDate") or micro.get("uploadDate") or "")[:10] or None

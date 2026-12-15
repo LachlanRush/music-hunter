@@ -19,3 +19,6 @@ secrets/
 
 # The new app (web/): its packages; the built app is committed in src/music_hunter/static/app/
 web/node_modules/
+
+# test fixtures (saved YouTube set metadata for the tracklist parser, §20.12)
+!tests/data/

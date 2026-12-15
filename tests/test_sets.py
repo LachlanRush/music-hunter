@@ -1,0 +1,202 @@
+"""DJ sets (SPEC.md §20.11): tracklist parsing on saved YouTube metadata, and the set's job with a stand-in for the
+download/analysis backend and YouTube Music — no network."""
+
+import json
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+import music_hunter.config as config
+from music_hunter import analysis, db, library, sets
+
+DATA = Path(__file__).parent / "data" / "sets"
+
+
+def info(name):
+    return json.loads((DATA / f"{name}.json").read_text())
+
+
+def test_links():
+    assert sets.parse_link("https://www.youtube.com/watch?v=pRnr9hRooAM&t=10") == (
+        "youtube", "pRnr9hRooAM", "https://www.youtube.com/watch?v=pRnr9hRooAM")
+    assert sets.parse_link("https://youtu.be/Cb74XSNMMz0")[1] == "Cb74XSNMMz0"
+    assert sets.parse_link("https://www.mixcloud.com/spartacus/party-time/") == (
+        "mixcloud", "mixcloud:spartacus/party-time", "https://www.mixcloud.com/spartacus/party-time/")
+    assert sets.parse_link("https://open.spotify.com/track/abc") is None
+    assert sets.file_key("mixcloud:spartacus/party-time") == "mixcloud_spartacus_party-time"
+    assert sets.download_url("mixcloud:a/b") == "https://www.mixcloud.com/a/b/"
+
+
+def test_lines():
+    ln = sets.parse_line("[00:00] Oliver Smith & Amy J Pryce - Open Up [ANJUNABEATS]")
+    assert (ln.start_s, ln.artist, ln.title, ln.extra["label"]) == (0, "Oliver Smith & Amy J Pryce", "Open Up", "ANJUNABEATS")
+    ln = sets.parse_line("2:12 KAYTRAMINÉ – Who He Iz")
+    assert (ln.start_s, ln.artist, ln.title) == (132, "KAYTRAMINÉ", "Who He Iz")
+    assert sets.parse_line("1:02:03 Artist - Song (X Remix) [feat. Y]").title == "Song (X Remix) [feat. Y]"
+    ln = sets.parse_line("00:00 - 01:45 southstar - (unreleased)")
+    assert ln.is_id and ln.artist == "southstar" and ln.start_s == 0
+    assert sets.parse_line("31:46 - 34:52 Bovskey & southstar - Cruel Summer Remix (unreleased)").title == "Cruel Summer Remix"
+    assert sets.parse_line("45:00 ID - ID").is_id
+    assert sets.parse_line("12. Artist - Title").start_s is None
+    assert sets.parse_line("10:00 this drop is insane") is None
+    assert sets.parse_line("Listen - https://on.soundcloud.com/x") is None
+
+
+def test_pasted_1001tracklists_style():
+    lines = sets.parse("00:00\n01\nChicane - Saltwater\nMODENA\n04:12\n02\nID - ID\n03\nAndrew Bayer - Destiny\n")
+    assert [(ln.start_s, ln.artist, ln.is_id) for ln in lines] == [(0, "Chicane", False), (252, "ID", True),
+                                                                   (None, "Andrew Bayer", False)]
+    w = sets.parse("18:30 Tangerine Dream - Love On A Real Train\nw/ PROFF - Love On A Real Train")
+    assert w[1].together and w[1].start_s == 1110
+
+
+def test_choose_on_real_sets():
+    src, lines, details = sets.choose(info("0dSsRJFil2Q"))                 # a top comment, label in brackets
+    assert src == "comment" and len(lines) == 26 and lines[1].start_s == 270 and details["likes"] == 8
+    src, lines, _ = sets.choose(info("pRnr9hRooAM"))                        # en dashes, a 4,500-like comment
+    assert src == "comment" and lines[0].title == "Twin Flame" and lines[-1].start_s == 3406
+    src, lines, _ = sets.choose(info("4aX_KcGDOyw"))                        # chapters ("Title - Artist")
+    assert src == "chapters" and len(lines) == 15 and lines[0].is_id and lines[1].start_s == 234
+    src, lines, _ = sets.choose(info("Cb74XSNMMz0"))                        # ranges, unreleased lines as IDs
+    assert src == "comment" and len(lines) == 16 and sum(ln.is_id for ln in lines) == 3
+    assert sets.choose(info("aApaZAJVHhs"))[0] is None                      # no tracklist anywhere
+
+
+class Item:
+    def __init__(self, artist, title, vid, duration=200):
+        self.artist, self.title, self.video_id, self.duration_s, self.kind = artist, title, vid, duration, "ATV"
+
+
+class FakeYT:
+    def __init__(self, catalogue):
+        self.catalogue = catalogue
+
+    def search_songs(self, q):
+        return [it for it in self.catalogue if it.title.split(" (")[0].lower() in q.lower()]
+
+    def search_videos(self, q):
+        return []
+
+
+def vec(i, dim=8):
+    v = np.zeros(dim, np.float32)
+    v[i] = 1
+    return v
+
+
+class FakeBackend:
+    """Downloads nothing: writes a stand-in file and returns a fingerprint whose sections are given per key."""
+
+    def __init__(self, root, prints):
+        self.root, self.prints, self.calls = root, prints, []
+
+    def analyse(self, key, bpm_prior=None, status=None):
+        from music_hunter.analysis import Embedding, Result
+        self.calls.append(key)
+        chunks = self.prints[key]
+        f = self.root / "cache" / f"{sets.file_key(key)}.webm"
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_bytes(b"audio")
+        spans = [(30.0 * i, 30.0 * (i + 1)) for i in range(len(chunks))]
+        mean = np.mean(chunks, axis=0)
+        return Result(f, 30.0 * len(chunks), -14, -1, 0, Embedding(mean / np.linalg.norm(mean), np.stack(chunks), spans),
+                      "test", 140.0)
+
+
+@pytest.fixture
+def scratch(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "ROOT", tmp_path)
+    (tmp_path / "library").mkdir()
+    return tmp_path, db.connect()
+
+
+def test_set_job(scratch, monkeypatch):
+    root, conn = scratch
+    meta = {"title": "Big Set", "channel": "Boiler Room", "duration": 600, "thumbnail": None, "chapters": [],
+            "description": "", "comments": [{"text": "0:00 Alpha - One\n2:00 ID - ID\n4:00 Beta - Two\n"
+                                                     "6:00 Gamma - Three\n8:00 Delta - Missing", "like_count": 3}]}
+    monkeypatch.setattr(sets, "read_info", lambda source, url, comments=True: meta)
+    # the set: sections 0-3 sound like Alpha (dim 0), 4-7 like an unknown song (dim 5), 8-11 like Beta (dim 1),
+    # 12-15 like Gamma (dim 2), 16-19 like Delta (dim 3)
+    set_prints = [vec(0)] * 4 + [vec(5)] * 4 + [vec(1)] * 4 + [vec(2)] * 4 + [vec(3)] * 4
+    backend = FakeBackend(root, {"vidSET00000": set_prints, "alpha000001": [vec(0)] * 6, "beta0000002": [vec(1)] * 6,
+                                 "gamma000003": [vec(7)] * 6})
+    monkeypatch.setattr(analysis, "backend", lambda: backend)
+    yt = FakeYT([Item("Alpha", "One (Extended Mix)", "alpha000001"), Item("Alpha", "One", "alpha0radio"),
+                 Item("Beta", "Two", "beta0000002"), Item("Gamma", "Three", "gamma000003")])
+    monkeypatch.setattr("music_hunter.sources.YouTubeMusic", lambda *a, **k: yt)
+    # an analysed library song that sounds like the ID part
+    other = library.create_playlist(conn, "mine")
+    f = root / "library" / "Known - Song.webm"
+    f.write_bytes(b"a")
+    with conn:
+        known = conn.execute("INSERT INTO tracks (artist, title, file_path, origin) VALUES ('Known', 'Song', ?,"
+                             " 'library')", ("library/Known - Song.webm",)).lastrowid
+    db.store_embedding(conn, known, "test", analysis.Embedding(vec(5), np.stack([vec(5)]), [(0, 30)]))
+    library.add_to_playlist(conn, other, known)
+
+    pid = sets.create(conn, "https://www.youtube.com/watch?v=vidSET00000")
+    out = sets.run(conn, pid)
+    assert out["found"] == 3 and [f["title"] for f in out["failures"]] == ["Missing"]
+    assert backend.calls[0] == "vidSET00000" and "alpha000001" in backend.calls      # the extended version
+    v = sets.view(conn, pid)
+    assert v["title"] == "Big Set" and v["tracklist"] == "comment" and v["track_id"]
+    st = {ln["title"] or ln["artist"]: ln for ln in v["lines"]}
+    assert st["One"]["heard"] and st["Two"]["heard"] and not st["Three"]["heard"]   # Gamma doesn't sound like it
+    assert st["ID"]["status"] == "id" and st["ID"]["suggestion"]["title"] == "Song"
+    assert st["Missing"]["status"] == "not_found"
+    tracks = library.playlist_tracks(conn, pid)
+    assert [t["title"] for t in tracks] == ["One (Extended Mix)", "Two", "Three"]    # in tracklist order
+    assert conn.execute("SELECT origin, bpm FROM tracks WHERE id = ?", (v["track_id"],)).fetchone()[:] == ("set", None)
+    assert pid not in [p["id"] for p in library.track_playlists(conn, known)]         # sets aren't Add to playlist targets
+
+    # pasting a new tracklist: Alpha keeps its match (no new download), Beta leaves the set, an untimed song is placed
+    backend.prints["delta000004"] = [vec(3)] * 6
+    yt.catalogue.append(Item("Delta", "Missing", "delta000004"))
+    calls = len(backend.calls)
+    sets.run(conn, pid, pasted="0:00 Alpha - One\nDelta - Missing\n")
+    assert backend.calls[calls:] == ["delta000004"]
+    v = sets.view(conn, pid)
+    delta = v["lines"][1]
+    assert delta["estimated"] and delta["start_s"] == 480 and v["tracklist"] == "pasted"
+    assert [t["title"] for t in library.playlist_tracks(conn, pid)] == ["One (Extended Mix)", "Missing"]
+
+    # a song I remove stays out when the songs are found again, and comes back in its place when restored
+    one = library.playlist_tracks(conn, pid)[0]["id"]
+    library.remove_from_playlist(conn, pid, one)
+    sets.run(conn, pid)
+    assert [t["title"] for t in library.playlist_tracks(conn, pid)] == ["Missing"]
+    library.restore_track(conn, pid, one)
+    assert [t["title"] for t in library.playlist_tracks(conn, pid)] == ["One (Extended Mix)", "Missing"]
+
+    # deleting the set deletes its audio; songs in no other playlist lose theirs
+    set_file = conn.execute("SELECT file_path FROM tracks WHERE id = ?", (v["track_id"],)).fetchone()[0]
+    sets.delete(conn, pid)
+    assert not (root / set_file).exists()
+    assert not conn.execute("SELECT 1 FROM playlists WHERE id = ?", (pid,)).fetchone()
+    assert conn.execute("SELECT file_path FROM tracks WHERE id = ?", (known,)).fetchone()[0]
+
+
+def test_set_api(scratch, monkeypatch):
+    from fastapi.testclient import TestClient
+    from music_hunter import web
+
+    root, conn = scratch
+    monkeypatch.setattr(web.job_runner, "kick", lambda: None)
+    client = TestClient(web.app)
+    assert client.post("/api/sets", json={"link": "https://open.spotify.com/x"}).status_code == 400
+    r = client.post("/api/sets", json={"link": "https://www.mixcloud.com/someone/a-show/"}).json()
+    pid = r["playlist_id"]
+    assert conn.execute("SELECT kind FROM jobs WHERE id = ?", (r["job_id"],)).fetchone()[0] == "set"
+    p = client.get(f"/api/playlists/{pid}").json()
+    assert p["kind"] == "set" and p["set"]["source"] == "mixcloud" and p["set"]["lines"] == []
+    assert [x["kind"] for x in client.get("/api/playlists").json()] == ["set"]
+    assert client.post(f"/api/playlists/{pid}/tracklist", json={"text": "nothing here"}).status_code == 400
+    assert client.post(f"/api/playlists/{pid}/tracklist", json={"text": "0:00 A - B"}).status_code == 409   # still queued
+    conn.execute("UPDATE jobs SET state = 'done'")
+    conn.commit()
+    j = client.post(f"/api/playlists/{pid}/tracklist", json={"text": "0:00 A - B"}).json()
+    assert json.loads(conn.execute("SELECT payload FROM jobs WHERE id = ?", (j["job_id"],)).fetchone()[0])["pasted"]
+    assert client.post(f"/api/playlists/{pid}/find").status_code == 400
+    assert client.delete(f"/api/playlists/{pid}").status_code == 200

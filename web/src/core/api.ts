@@ -98,6 +98,38 @@ export interface Playlist {
   job?: Job | null;
   can_refresh?: boolean;
   sync?: {on: boolean; tracks: number; ready: number; laptop?: {done: number; connected: boolean} | null};
+  kind?: "playlist" | "set";
+  set?: SetInfo | null;      // a DJ set (§20.11): the set on top, its tracklist
+}
+
+// §20.11: a DJ set's tracklist line. Found songs are the set playlist's tracks (track_id); the rest show as text.
+export interface SetLine {
+  position: number;
+  start_s: number | null;
+  estimated: boolean;        // placed by the sound check (the tracklist gave no time)
+  raw: string;
+  artist: string | null;
+  title: string | null;
+  status: "pending" | "found" | "id" | "not_found";
+  reason: string | null;
+  track_id: number | null;
+  similarity: number | null;
+  heard: boolean;            // the sound check heard it in the set
+  suggestion: {track_id: number; artist: string; title: string; similarity: number} | null;
+}
+
+export interface SetInfo {
+  source: "youtube" | "mixcloud";
+  url: string;
+  title: string | null;
+  channel: string | null;
+  duration_s: number | null;
+  track_id: number | null;   // the set's own audio (null until downloaded)
+  gain_db: number | null;
+  tracklist: string | null;  // pasted | chapters | description | comment | none
+  info: {author?: string; likes?: number; uploader?: boolean; lines?: number};
+  overlap_s: number;
+  lines: SetLine[];
 }
 
 export const busy = (j: Job | null | undefined): boolean => !!j && (j.state === "queued" || j.state === "running");
@@ -111,6 +143,7 @@ export interface PlaylistSummary {
   position: number | null;
   tracks: number;
   job?: Job | null;
+  kind?: "playlist" | "set";
 }
 
 export interface Folder {

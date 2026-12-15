@@ -23,6 +23,12 @@ export function sortTracks(list: Track[]): Track[] {
     || (b.id - a.id));
 }
 
+/** A playlist's songs in its order: a DJ set's in tracklist order (§20.11), any other playlist's by sortTracks. */
+export function ordered(p: Playlist, list: Track[]): Track[] {
+  if (p.kind !== "set") return sortTracks(list);
+  return [...list].sort((a, b) => (a.position ?? 1e9) - (b.position ?? 1e9) || a.id - b.id);
+}
+
 export class PlaylistModel {
   readonly data: Store<Playlist | null>;
   readonly error = new Store<string>("");
@@ -116,7 +122,7 @@ export class PlaylistModel {
     this.change((p) => {
       const rest = p.tracks.filter((x) => !(same(x) && (!on || x.id < 0)));
       if (on && !rest.some(same)) rest.unshift({...t, id: -t.id, status: "added", added_at: nowStamp(), rate: 1});
-      return {...p, tracks: sortTracks(rest)};
+      return {...p, tracks: ordered(p, rest)};
     });
   }
 
@@ -125,7 +131,7 @@ export class PlaylistModel {
     const t = this.p?.tracks.find((x) => x.id === trackId);
     if (!t) return;
     const stars = t.stars === n ? null : n;
-    this.change((p) => ({...p, tracks: sortTracks(p.tracks.map((x) => x.id !== trackId ? x : {
+    this.change((p) => ({...p, tracks: ordered(p, p.tracks.map((x) => x.id !== trackId ? x : {
       ...x, stars, starred_at: nowStamp(), position: null, status: stars != null ? "member" : x.status}))}));
     void this.send(api(`/api/playlists/${this.id}/tracks/${trackId}`, {stars}, "PUT"), "Couldn't save the stars", 4000);
   }
@@ -133,7 +139,7 @@ export class PlaylistModel {
   /** My order within one star level (dragged). */
   reorder(ids: number[]): void {
     const at = new Map(ids.map((id, i) => [id, i]));
-    this.change((p) => ({...p, tracks: sortTracks(p.tracks.map((t) => (at.has(t.id) ? {...t, position: at.get(t.id)!} : t)))}));
+    this.change((p) => ({...p, tracks: ordered(p, p.tracks.map((t) => (at.has(t.id) ? {...t, position: at.get(t.id)!} : t)))}));
     void this.send(api(`/api/playlists/${this.id}/track-order`, {ids}, "PUT"), "Couldn't save the order", 60000);
   }
 
@@ -150,7 +156,7 @@ export class PlaylistModel {
     const t = this.p?.deleted?.find((x) => x.id === trackId);
     if (!t) return;
     this.change((p) => ({...p, deleted: (p.deleted ?? []).filter((x) => x.id !== trackId),
-                          tracks: sortTracks([...p.tracks, {...t, status: "member", rate: 1}])}));
+                          tracks: ordered(p, [...p.tracks, {...t, status: "member", rate: 1}])}));
     void this.send(api(`/api/playlists/${this.id}/deleted/${trackId}/restore`, {}), "Couldn't restore it");
   }
 
@@ -262,6 +268,13 @@ export class PlaylistModel {
     if (!job) return;
     await this.send(job.kind === "add" ? api(`/api/playlists/${this.id}/add`, {link: job.payload_link || ""})
                                        : api(`/api/playlists/${this.id}/import`, {}), "Couldn't start the import", 0);
+  }
+
+  /** A DJ set's tracklist pasted (e.g. copied from 1001Tracklists): its songs are found again. */
+  async pasteTracklist(text: string): Promise<boolean> {
+    const ok = await this.send(api(`/api/playlists/${this.id}/tracklist`, {text}), "Couldn't use that tracklist", 0);
+    if (ok) void this.load(true);
+    return ok;
   }
 
   async refresh(): Promise<void> {

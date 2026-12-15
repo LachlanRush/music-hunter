@@ -4,6 +4,7 @@ import { eqFromTag, eqTag, FLAT, type Eq, type EqConfig, type Playlist, type Tra
 import type { Engine, EngineEvent, Meta } from "./engine";
 import { asTrack, DOWN, FindDriver, findCopies, UP } from "./find";
 import { buildQueue, playable, ShuffleRound } from "./queue";
+import { currentLine, setTrack } from "./sets";
 import { Store } from "./store";
 import { playlistCopies, TempoFollower, type Known } from "./tempo";
 
@@ -15,6 +16,7 @@ export interface Source {
   name: string;
   image: string | null;
   deleted?: boolean;     // playing through Recently deleted
+  set?: boolean;         // a DJ set's own file (§20.11): the bar names the song playing in it
 }
 
 export interface PlayerState {
@@ -80,6 +82,8 @@ export class Player {
   // the copy arrives.
   private live: {id: number; eq: Eq} | null = null;
   private eqCfg: EqConfig = {low_hz: 100, mid_hz: 1000, mid_q: 0.7, high_hz: 8000, max_db: 12, step_db: 0.5};
+  private setInfo: Playlist["set"] = null;        // the DJ set playing (its lines name the song at each moment)
+  private lineShown: number | null = null;
 
   constructor(private engine: Engine, hooks: Partial<Hooks> | ((pid: number) => void) = {}) {
     this.hooks = {...defaultHooks, ...(typeof hooks === "function" ? {played: hooks} : hooks)};
@@ -110,6 +114,7 @@ export class Player {
     }
     const filter = this.minStars;
     this.take(p);
+    if (this.source.set) { this.setInfo = p.set ?? null; this.publish(); return; }
     const t = this.queue[this.pos];
     // (not for a song that has just been loaded again from its original: its copy may be what wouldn't play)
     if (t && t.audio && this.retried !== t) void this.tempo.retune(t.id, t.audio, this.rateOf(t), this.eqOf(t));
@@ -121,8 +126,34 @@ export class Player {
   /** Sort by sound like this (`ids`), or back to normal order (null): Play follows the order shown. */
   setOrder(pid: number, ids: number[] | null): void {
     this.order = ids ? {pid, ids} : null;
-    if (this.source?.pid === pid && !this.source.deleted) this.rebuildRest();
+    if (this.source?.pid === pid && !this.source.deleted && !this.source.set) this.rebuildRest();
     this.publish();
+  }
+
+  /** A DJ set's own file (§20.11), from `at` seconds: the bar and lock screen name the song playing in it. */
+  playSet(p: Playlist, at = 0): void {
+    const t = setTrack(p);
+    if (!t) return;
+    this.leaveFind();
+    if (this.isSet(p.id)) { this.engine.seek(at); if (this.engine.paused) void this.engine.play().catch(() => {}); return; }
+    this.source = {kind: "playlist", pid: p.id, name: p.name, image: p.image, set: true};
+    this.take(p);
+    this.setInfo = p.set ?? null;
+    this.lineShown = null;
+    this.shuffle = false;
+    this.tempo.setSource(playlistCopies(p.id));
+    this.queue = [t, ...this.upNext];
+    this.upNext = [];
+    void this.playAt(0, true, at);
+  }
+
+  private inSetFile(): boolean {
+    return !!this.source?.set && this.pos === 0 && !!this.setInfo;
+  }
+
+  /** Whether this playlist's DJ set file is what's playing (or loaded). */
+  isSet(pid: number): boolean {
+    return !!this.source?.set && this.source.pid === pid && this.pos === 0 && !!this.queue[0];
   }
 
   /** A song in Recently deleted: it plays, then the rest of that list (no shuffle, no star filter). */
@@ -132,6 +163,7 @@ export class Player {
     const i = list.findIndex((t) => t.id === trackId);
     if (i < 0) return;
     this.source = {kind: "playlist", pid: p.id, name: p.name, image: p.image, deleted: true};
+    this.setInfo = null;
     this.take(p);
     this.shuffle = false;
     this.tempo.setSource(playlistCopies(p.id));
@@ -144,6 +176,7 @@ export class Player {
     this.leaveFind();
     const same = this.source?.pid === p.id && this.source.kind === "playlist";
     this.source = {kind: "playlist", pid: p.id, name: p.name, image: p.image};
+    this.setInfo = null;
     this.take(p);
     this.round = new ShuffleRound(String(p.id));
     this.shuffle = opts.shuffle ?? (same ? this.shuffle : this.round.on);
@@ -158,7 +191,8 @@ export class Player {
 
   /** Whether a song is the one playing (tapping it again doesn't restart it). */
   isCurrent(pid: number, trackId: number): boolean {
-    return this.source?.kind === "playlist" && this.source.pid === pid && !this.source.deleted && this.queue[this.pos]?.id === trackId;
+    return this.source?.kind === "playlist" && this.source.pid === pid && !this.source.deleted && !this.source.set
+      && this.queue[this.pos]?.id === trackId;
   }
 
   // --- Find music ------------------------------------------------------------------------------------------------
@@ -169,6 +203,7 @@ export class Player {
     this.engine.pause();
     this.queue = []; this.pos = -1; this.upNext = [];
     this.source = {kind: "find", pid: p.id, name: p.name, image: p.image};
+    this.setInfo = null;
     this.headroom = p.phone_headroom_db ?? 6;
     this.backRestart = p.back_restart_s ?? 5;
     this.findTempo = {on: p.tempo.on, bpm: p.tempo.bpm, target: p.tempo.target};
@@ -223,6 +258,11 @@ export class Player {
 
   next(): void {
     if (this.fm) { void this.fm.skip(); return; }
+    if (this.inSetFile()) {                           // a DJ set: on to the next song in it
+      const t = this.engine.time;
+      const nxt = this.setInfo!.lines.map((l) => l.start_s).filter((x): x is number => x != null && x > t + 1);
+      if (nxt.length) { this.engine.seek(Math.min(...nxt)); this.publish(); return; }
+    }
     if (this.pos + 1 < this.queue.length) void this.playAt(this.pos + 1);
   }
 
@@ -231,6 +271,13 @@ export class Player {
   prev(force = false): void {
     if (this.fm) { void this.fm.back(force); return; }
     if (this.pos < 0) return;
+    if (this.inSetFile()) {                           // a DJ set: the song playing from its start, or the one before
+      const t = this.engine.time, cur = currentLine(this.setInfo!.lines, t);
+      const back = cur && (force || t - cur.start_s! < this.backRestart) ? currentLine(this.setInfo!.lines, cur.start_s! - 1) : cur;
+      this.engine.seek(back?.start_s ?? 0);
+      this.publish();
+      return;
+    }
     if (this.pos === 0 || (!force && this.engine.time >= this.backRestart)) this.engine.seek(0);
     else void this.playAt(this.pos - 1);
   }
@@ -244,7 +291,7 @@ export class Player {
     if (this.fm) return;
     this.shuffle = on;
     if (this.round) this.round.on = on;
-    if (this.pos >= 0 && this.round && !this.source?.deleted) {
+    if (this.pos >= 0 && this.round && !this.source?.deleted && !this.source?.set) {
       if (on) this.round.mark(this.queue[this.pos].id);
       this.rebuildRest();
     }
@@ -345,7 +392,7 @@ export class Player {
                         !!this.live && this.live.id === t?.id);
   }
 
-  private async playAt(i: number, autoplay = true): Promise<void> {
+  private async playAt(i: number, autoplay = true, from = 0): Promise<void> {
     this.pos = i;
     const t = this.queue[i];
     if (!t) return;
@@ -356,7 +403,8 @@ export class Player {
     if (this.shuffle) this.round?.mark(t.id);
     const t0 = performance.now();
     this.engine.pause();                                  // the song being left stops now (#53)
-    this.held = {t: 0, d: t.duration_s || 0};
+    this.held = {t: from, d: t.duration_s || 0};
+    if (i > 0 && this.source?.set) { this.source = {...this.source, set: false}; this.setInfo = null; }   // (queued after it)
     this.publish({loading: true});
     this.engine.setGain(t.gain_db || 0, this.headroom);
     this.media(t);
@@ -367,7 +415,7 @@ export class Player {
     // How long it takes to start (logged on the Pi once it plays): the wait for the copy's status, then the engine's.
     this.starting = {pid: this.source?.pid ?? null, track_id: t.id, t0, status_ms: Math.round(performance.now() - t0),
                      copy: src !== t.audio, ahead: !!this.ahead && this.aheadUrl === src};
-    this.engine.load(src, 0, meta(t));
+    this.engine.load(src, from, meta(t));
     this.applyEq();
     this.held = null;
     this.retried = null;
@@ -528,7 +576,7 @@ export class Player {
     if (v !== this.votesShown) { this.votesShown = v; this.engine.setVotes?.(v); }
     if (this.fm) return this.publishFind(extra);
     const t = this.pos >= 0 ? this.queue[this.pos] : null;
-    const f = t ? this.fresh(t) : null;
+    const f = t ? this.inSet(this.fresh(t), extra.t ?? this.held?.t ?? this.engine.time) : null;
     const prev = this.state.get();
     const want = f ? f.rate || 1 : 1;
     const note = f && f.tempo_note
@@ -543,6 +591,18 @@ export class Player {
       prevTrack: this.queue[this.pos - 1] ?? null, nextTrack: this.queue[this.pos + 1] ?? null,
       vote: null, canBack: this.pos > 0,
     });
+  }
+
+  /** The set's file named after the song playing in it (its tracklist line), for the bar and the lock screen. */
+  private inSet(f: Track, at: number): Track {
+    if (!this.source?.set || this.pos !== 0 || !this.setInfo) return f;
+    const line = currentLine(this.setInfo.lines, at);
+    const song = line?.track_id != null ? this.all.find((x) => x.id === line.track_id) : undefined;
+    const shown = line && (line.title || line.artist)
+      ? {...f, title: line.title || "ID", artist: line.artist || "", art: song?.art ?? f.art} : f;
+    const key = line ? line.position : -1;
+    if (key !== this.lineShown) { this.lineShown = key; this.media(shown); }
+    return shown;
   }
 
   private publishFind(extra: Partial<PlayerState>): void {

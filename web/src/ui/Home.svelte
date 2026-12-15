@@ -21,6 +21,33 @@
   let link = $state("");
   let importing = $state(false);
   let main: HTMLElement | undefined = $state();
+  // Two tabs (§20.11): Playlists and DJ Sets, remembered on this device.
+  let tab = $state<"playlists" | "sets">(readTab());
+  let setLink = $state("");
+  let adding = $state(false);
+  function readTab(): "playlists" | "sets" {
+    try { return localStorage.getItem("homeTab") === "sets" ? "sets" : "playlists"; } catch { return "playlists"; }
+  }
+  function pickTab(t: "playlists" | "sets") {
+    tab = t;
+    try { localStorage.setItem("homeTab", t); } catch { /* only a convenience */ }
+  }
+  const sets = $derived(lists.filter((p) => p.kind === "set"));
+  async function addSet(e: SubmitEvent) {
+    e.preventDefault();
+    error = "";
+    adding = true;
+    try {
+      const r = await api<{playlist_id: number}>("/api/sets", {link: setLink.trim()});
+      setLink = "";
+      go(`/playlist/${r.playlist_id}`);
+    } catch (err) {
+      error = `Couldn't add the set: ${(err as Error).message}`;
+    }
+    adding = false;
+  }
+  const setStatus = (j: Job) => j.state === "queued" ? "Waiting…"
+    : j.progress?.total ? `Finding songs ${j.progress.done ?? 0} of ${j.progress.total}` : "Reading the set…";
 
   // Dragging: a playlist to a place (section, index), or onto a section's name row; or a section to a new place.
   let cardDrag = $state<{id: number; section: number; index: number; into: number | null; from: number; fromIndex: number} | null>(null);
@@ -142,7 +169,8 @@
     return folders
       .map((f, i) => ({...f, n: f.builtin ? 1000 : i}))
       .sort((x, y) => (Number(x.position == null) - Number(y.position == null)) || ((x.position ?? 0) - (y.position ?? 0)) || (x.n - y.n))
-      .map((f) => ({...f, lists: lists.filter((p) => (f.builtin ? !mine.has(p.folder_id ?? -1) : p.folder_id === f.id))}));
+      .map((f) => ({...f, lists: lists.filter((p) => p.kind !== "set"
+        && (f.builtin ? !mine.has(p.folder_id ?? -1) : p.folder_id === f.id))}));
   });
   const rest = (sid: number) => (base.find((s) => s.id === sid)?.lists ?? []).filter((p) => p.id !== cardDrag?.id);
   const sections = $derived(base);
@@ -282,6 +310,37 @@
 
 <main bind:this={main} class:dragging-card={!!cardDrag || !!secDrag}>
   <Notices />
+  <div class="tabs" role="tablist">
+    <button role="tab" aria-selected={tab === "playlists"} class:on={tab === "playlists"} onclick={() => pickTab("playlists")}>Playlists</button>
+    <button role="tab" aria-selected={tab === "sets"} class:on={tab === "sets"} onclick={() => pickTab("sets")}>Sets</button>
+  </div>
+  {#if tab === "sets"}
+  <section class="sets" aria-label="DJ sets">
+    <div class="grid">
+      {#each sets as p (p.id)}
+        <a class="card" href={href(`/playlist/${p.id}`)} draggable="false" onclick={(e) => { e.preventDefault(); go(`/playlist/${p.id}`); }}>
+          <div class="cover">{#if p.image}<img src={p.image} alt="" draggable="false">{:else}♪{/if}</div>
+          <b>{p.name}</b>
+          {#if p.description}<div class="desc">{p.description}</div>{/if}
+          {#if p.job && busy(p.job)}
+            <div class="bar live" role="progressbar" aria-valuenow={jobPct(p.job)} aria-valuemin={0} aria-valuemax={100}><i style:width={`${jobPct(p.job)}%`}></i></div>
+            <div class="meta">{setStatus(p.job)}</div>
+          {:else}
+            <div class="meta">{p.tracks} song{p.tracks === 1 ? "" : "s"}</div>
+          {/if}
+        </a>
+      {:else}
+        <div class="empty meta">No sets yet. Paste a YouTube or Mixcloud link below: its tracklist is read from the
+          chapters, description or comments, and each song is found and downloaded.</div>
+      {/each}
+    </div>
+    <form onsubmit={addSet}>
+      <input type="url" bind:value={setLink} placeholder="DJ set — YouTube or Mixcloud link" aria-label="DJ set link" required>
+      <button type="submit" class="btn" disabled={adding}>{adding ? "Adding…" : "Add set"}</button>
+    </form>
+    {#if error}<div class="error">{error}</div>{/if}
+  </section>
+  {:else}
   <section class="home" aria-label="Your playlists and folders">
     {#each sections as f (f.id)}
       <div class="folder" class:closed={closed.has(String(f.id))} class:dragging={secDrag?.id === f.id}
@@ -324,6 +383,7 @@
     <div class="new-row"><button class="btn" onclick={newPlaylist}>New playlist</button><button class="btn" onclick={newFolder}>New folder</button></div>
     {#if error}<div class="error">{error}</div>{/if}
   </section>
+  {/if}
   <Feedback />
 </main>
 
@@ -366,6 +426,15 @@
     .card .meta { font-size: 11px; }
   }
   .home { display: grid; gap: 6px; }
+  .tabs { display: flex; gap: 8px; margin: 4px 0 14px; }
+  .tabs button { border: 0; border-radius: 999px; padding: 7px 16px; font: 600 14px var(--body); cursor: pointer;
+    background: rgba(255, 255, 255, 0.07); color: var(--fg); }
+  .tabs button:hover { background: rgba(255, 255, 255, 0.12); }
+  .tabs button.on { background: var(--fg); color: #111; }
+  .sets { display: grid; gap: 14px; }
+  .sets .grid { grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); }
+  .sets .empty { grid-column: 1 / -1; max-width: 60ch; line-height: 1.5; }
+  @media (max-width: 600px) { .sets .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
   .folder-head { display: flex; align-items: center; gap: 6px; padding: 6px 0; cursor: grab; user-select: none;
     -webkit-user-select: none; -webkit-touch-callout: none; border-radius: 6px; }
   .folder-toggle { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; min-width: 0; }

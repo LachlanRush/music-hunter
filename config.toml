@@ -515,3 +515,20 @@ mid_q = 0.7
 high_hz = 8000
 max_db = 12              # each band from -max_db to +max_db
 step_db = 0.5
+
+[sets]
+# §20.11 (2026-12-14): DJ sets from a YouTube or Mixcloud link, with the tracklist people have written (no paid
+# recognition). The set's audio is one long file; each song in its tracklist is found on YouTube Music and downloaded
+# like a playlist song. Tracklist sources, best first: pasted text, YouTube chapters, the description, the best comment.
+min_lines = 4              # a source needs this many timed songs to be used (else the one with the most)
+max_comments = 300         # comments read from a YouTube set (top first)
+uploader_bonus = 1.5       # the uploader's own comment counts this many times its lines when choosing
+long_minutes = 20          # audio longer than this is a set: no tempo or vocals measured (§20.11)
+overlap_s = 30             # while the set plays, the outgoing song stays lit this long after the next one starts
+default_song_s = 300       # a song's assumed length when nothing follows it (the sound check's window)
+# Sound check: the song's fingerprint sections against the set's 30 s sections in its stretch. At or above this it
+# counts as heard in the set (shown with a tick); untimed songs are placed where they match best between their
+# neighbours if at least this close. Checked 2026-12-14 on Kaytranada's Elevator Music set (24 songs found): right
+# windows 0.81–0.99 (20 of 24 at 0.90+), the same songs against other windows of the set up to 0.87.
+sound_check = 0.90
+suggest_min = 0.93         # a gap (ID or not found) suggests an analysed song that sounds at least this close

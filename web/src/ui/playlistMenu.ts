@@ -2,7 +2,7 @@
 import { api, cached, keep, type Playlist } from "../core/api";
 import { playlistModel, type PlaylistModel } from "../core/library";
 import { go } from "../core/router";
-import { ask, askText, pickPicture } from "./dialogs";
+import { ask, askLong, askText, pickPicture } from "./dialogs";
 import { editing, menu, menuLive, type MenuItem, type MenuSpec } from "./overlay";
 
 /** Playlists being deleted: Home leaves them out even if a view from before the deletion arrives. */
@@ -14,6 +14,7 @@ export function playlistItems(p: Playlist, after: () => void = () => {}, removed
     const at = menu.get();
     if (at) menu.set({...at, items, key: undefined} as MenuSpec);
   };
+  if (p.kind === "set") return setItems(p, m, after, removed);
   const items: MenuItem[] = [
     {label: "Edit details", act: () => editing.set({pid: p.id, name: p.name, description: p.description ?? ""})},
     {label: p.image ? "Change picture" : "Add picture", act: async () => {
@@ -53,6 +54,58 @@ export function playlistItems(p: Playlist, after: () => void = () => {}, removed
     if (!await ask(`Delete "${p.name}"?`, {ok: "Delete", danger: true, detail: "This can't be undone: the playlist, its stars, "
         + "its Find music and its Recently deleted list go, and songs in no other playlist lose their audio."})) return;
     deleting.add(p.id);                              // gone from Home at once (#115: it seemed not to work)
+    removed?.();
+    try { keep("next:playlists", (cached<{id: number}[]>("next:playlists") ?? []).filter((q) => q.id !== p.id)); } catch { /* */ }
+    go("/");
+    await m.remove_playlist();
+    deleting.delete(p.id);
+    after();
+  }});
+  return items;
+}
+
+/** A DJ set's options (§20.11): no folders, Find music, Refresh or Merge. */
+function setItems(p: Playlist, m: PlaylistModel, after: () => void, removed?: () => void): MenuItem[] {
+  const items: MenuItem[] = [
+    {label: "Paste tracklist", act: async () => {
+      const text = await askLong("Paste tracklist", {ok: "Use this tracklist",
+        detail: "Copy it from 1001Tracklists, MixesDB, a comment… One song per line, e.g. “12:34 Artist - Title”. "
+          + "It replaces the tracklist; songs already found are kept.",
+        placeholder: "0:00 Artist - Title\n4:12 Artist - Title\n…"});
+      if (text && await m.pasteTracklist(text)) after();
+    }},
+    {label: "Find songs again", act: async () => { await m.retry(); after(); }},
+    {label: "Edit details", act: () => editing.set({pid: p.id, name: p.name, description: p.description ?? ""})},
+    {label: p.image ? "Change picture" : "Add picture", act: async () => {
+      const f = await pickPicture();
+      if (f) { await m.picture(f); after(); }
+    }},
+  ];
+  const app = typeof window !== "undefined" ? window.MHApp : undefined;
+  if (app) {
+    let st: {on?: boolean; tracks?: number; stored?: number} = {};
+    try { st = JSON.parse(app.offlineState(p.id)); } catch { /* off */ }
+    const label = !st.on ? "Download songs" : (st.stored ?? 0) < (st.tracks ?? 0) ? "Downloading" : "Downloaded";
+    items.push({label, off: !st.on, act: async () => {
+      if (st.on && !await ask("Remove the downloads from this phone?", {detail: "It will still play while you're connected.", ok: "Remove"})) return;
+      app.offlineSet(p.id, !st.on);
+    }});
+  }
+  const syncId = `sync:${p.id}`;
+  let sync = p.sync;
+  showSync(syncId, sync);
+  items.push({label: syncLabel(sync), off: !sync?.on, id: syncId, keep: true, act: async () => {
+    const on = !sync?.on;
+    sync = {...(sync ?? {tracks: 0, ready: 0}), on};
+    showSync(syncId, sync);
+    await m.setSync(on);
+    after();
+    if (on) watchSync(p.id, syncId, (s) => (sync = s));
+  }});
+  items.push("hr", {label: "Delete set", danger: true, act: async () => {
+    if (!await ask(`Delete "${p.name}"?`, {ok: "Delete", danger: true, detail: "This can't be undone: the set's audio, "
+        + "its tracklist and stars go, and its songs in no other playlist lose their audio."})) return;
+    deleting.add(p.id);
     removed?.();
     try { keep("next:playlists", (cached<{id: number}[]>("next:playlists") ?? []).filter((q) => q.id !== p.id)); } catch { /* */ }
     go("/");

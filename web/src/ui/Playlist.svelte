@@ -6,6 +6,7 @@
   import { tint } from "../core/colour";
   import { findSimilar, playlistModel } from "../core/library";
   import { go, route } from "../core/router";
+  import { clock, litLines } from "../core/sets";
   import { player } from "../app";
   import { ask, askText } from "./dialogs";
   import Feedback from "./Feedback.svelte";
@@ -37,6 +38,32 @@
   $effect(() => { if (p) document.title = `${p.name} · Music Hunter`; });
 
   const mine = $derived($s.source?.kind === "playlist" && $s.source.pid === id && !$s.source.deleted);
+  // A DJ set (§20.11): a playlist with the set on top. While its own file plays, the songs playing are lit.
+  const st = $derived(p?.kind === "set" ? p.set ?? null : null);
+  const setOn = $derived(!!st && mine && !!$s.source?.set && $s.pos === 0);
+  const lit = $derived(setOn && st ? litLines(st.lines, $s.t, st.overlap_s) : null);
+  const foundCount = $derived(st ? st.lines.filter((l) => l.status === "found").length : 0);
+  const SOURCE: Record<string, string> = {pasted: "a pasted tracklist", chapters: "YouTube chapters", description: "the description",
+                                          comment: "a comment"};
+  const fromLine = $derived.by(() => {
+    if (!st) return "";
+    if (!st.tracklist || st.tracklist === "none") return st.lines.length ? "" : "No tracklist found: paste one from ⋯";
+    const i = st.info;
+    if (st.tracklist === "comment") return `From a comment${i.author ? ` by ${i.author}` : ""}${i.likes ? ` (${i.likes.toLocaleString()} likes)` : ""}`;
+    return `From ${SOURCE[st.tracklist] ?? st.tracklist}`;
+  });
+  const isId = (x: string | null | undefined) => !x || /^(id|\?+)$/i.test(x.trim());
+  function lineNote(l: NonNullable<typeof st>["lines"][number]): string {
+    if (l.status === "pending") return busy(p?.job) ? "Finding…" : "Not looked for yet";
+    if (l.status === "id") return "Unreleased or unknown";
+    if (l.status === "not_found") return l.reason?.startsWith("not on") ? "Not on YouTube Music" : (l.reason ?? "Not found");
+    return "Removed from the set";
+  }
+  function playSet(at = 0) {
+    if (!p || !st?.track_id) return;
+    if (setOn && at === 0) return player.toggle();
+    player.playSet(p, at);
+  }
   const finding = $derived($s.source?.kind === "find" && $s.source.pid === id);
   const passes = (t: Track) => !p?.min_stars || (t.stars || 0) >= p.min_stars;
   const ready = $derived(p ? p.tracks.filter((t) => t.audio) : []);
@@ -128,11 +155,12 @@
   function playAll() {
     if (!p) return;
     if (mine && $s.track) return player.toggle();
+    if (st?.track_id) return player.playSet(p);       // a set: Play plays the set
     player.play(p, {});
   }
   function shuffleAll() {
     if (!p) return;
-    if (mine && $s.playing) return player.setShuffle(!$s.shuffle);
+    if (mine && $s.playing && !setOn) return player.setShuffle(!$s.shuffle);
     player.play(p, {shuffle: true});
   }
   function playRow(t: Track) {
@@ -142,6 +170,8 @@
   }
   function rowClick(e: MouseEvent) {
     if ((e.target as HTMLElement).closest(".stars, .more")) return;
+    const at = (e.target as HTMLElement).closest("[data-at]") as HTMLElement | null;
+    if (at) { playSet(Number(at.dataset.at)); return; }   // a set's time: the set from there
     const li = (e.target as HTMLElement).closest("li[data-row]") as HTMLElement | null;
     const t = li && byId(Number(li.dataset.row));
     if (t) playRow(t);
@@ -203,7 +233,7 @@
   }
   const job = $derived(p?.job ?? null);
   const fails = $derived(job?.progress?.failures ?? []);
-  const retryable = $derived(!!job && (job.kind === "import" || job.kind === "add") && !busy(job)
+  const retryable = $derived(!!job && (job.kind === "import" || job.kind === "add" || job.kind === "set") && !busy(job)
     && (job.state === "failed" || fails.some((f) => /^(download|analysis) failed/.test(f.reason))));
   async function addSong(e: SubmitEvent) {
     e.preventDefault();
@@ -275,7 +305,11 @@
           <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
           <p class="desc" onclick={() => editing.set({pid: id, name: p.name, description: p.description ?? ""})}>{p.description}</p>
         {/if}
-        <div class="meta">{[plural(p.tracks.length, "track"), length(total), p.tempo?.target ? `${Math.round(p.tempo.target)} BPM` : ""].filter(Boolean).join(" · ")}</div>
+        {#if st}
+          <div class="meta">{["Set", st.duration_s ? length(st.duration_s) : "", st.lines.length ? `${foundCount} of ${plural(st.lines.length, "song")} found` : ""].filter(Boolean).join(" · ")}</div>
+        {:else}
+          <div class="meta">{[plural(p.tracks.length, "track"), length(total), p.tempo?.target ? `${Math.round(p.tempo.target)} BPM` : ""].filter(Boolean).join(" · ")}</div>
+        {/if}
       </div>
     </section>
 
@@ -284,9 +318,11 @@
         <svg viewBox="0 0 24 24"><path d={mine && $s.playing ? PAUSE : PLAY}/></svg></button>
       <button class="icon-btn" class:on={mine && $s.playing && $s.shuffle} aria-label="Shuffle" aria-pressed={mine && $s.shuffle} onclick={shuffleAll}>
         <svg viewBox="0 0 24 24"><path d={SHUFFLE}/></svg></button>
+      {#if !st}
       <button class="find" class:ready={find?.state === "ready"} class:on={finding} disabled={find?.state === "preparing" || (find?.state === "none" && !find.seeds)}
               title={find?.state === "none" && !find.seeds ? "Add a song first" : ""} onclick={findMusic}>
         {find?.state === "preparing" ? "Preparing…" : find?.state === "error" ? "Try again" : "Find music"}</button>
+      {/if}
       <select class="filter" aria-label="Play only tracks with at least" value={String(p.min_stars || 0)}
               onchange={(e) => setFilter(Number(e.currentTarget.value))}>
         <option value="0">All tracks</option><option value="1">★ 1+</option><option value="2">★ 2+</option>
@@ -296,6 +332,7 @@
         <svg viewBox="0 0 24 24"><circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/></svg></button>
     </section>
 
+    {#if !st}
     <section class="tempo" aria-label="Tempo">
       <label><input type="checkbox" checked={p.tempo.on} onchange={(e) => model.saveTempo({on: e.currentTarget.checked})}> Set to</label>
       <!-- (not overwritten while I'm typing in it: a refresh arriving then put the old number back, #122) -->
@@ -307,6 +344,7 @@
              onchange={(e) => { const raw = e.currentTarget.value.trim(), v = Number(raw);
                if (!raw) void model.saveTempo({bpm: null}); else if (v >= 60 && v <= 200) void model.saveTempo({bpm: v}); }}> BPM</label>
     </section>
+    {/if}
 
     {#if find?.state === "preparing"}
       <section class="box">
@@ -322,7 +360,9 @@
       {@const pr = job.progress ?? {}}
       {@const pct = pr.total ? Math.round(100 * (pr.done ?? 0) / pr.total) : 0}
       <section class="box">
-        <div class="label">{job.state === "queued" ? "Waiting to import" : `Importing ${pr.done ?? 0} of ${pr.total || "?"}`}</div>
+        <div class="label">{job.kind === "set"
+          ? (job.state === "queued" ? "Waiting to read the set" : pr.total ? `Finding songs ${pr.done ?? 0} of ${pr.total}` : "Reading the set")
+          : job.state === "queued" ? "Waiting to import" : `Importing ${pr.done ?? 0} of ${pr.total || "?"}`}</div>
         <div class="bar live" role="progressbar" aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100}><i style:width={`${pct}%`}></i></div>
         <div class="meta">{stepLine(pr.message, now)}</div>
       </section>
@@ -332,7 +372,45 @@
 
     <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
     <div class="lists" onclick={rowClick}>
-      {#if sorted}
+      {#if st}
+        <section class="set-row" class:on={setOn}>
+          <button class="play-big set-play" aria-label={setOn && $s.playing ? "Pause the set" : "Play the set"}
+                  disabled={!st.track_id} onclick={() => playSet()}>
+            <svg viewBox="0 0 24 24"><path d={setOn && $s.playing ? PAUSE : PLAY}/></svg></button>
+          <div class="t">
+            <b>{st.title ?? p.name}</b>
+            <span>{[st.channel, st.duration_s ? clock(st.duration_s) : ""].filter(Boolean).join(" · ")}</span>
+            <span class="sub">{#if !st.track_id}{busy(job) ? "Downloading the set…" : "The set's audio isn't here"}{:else if setOn}{clock($s.t)} of {clock(st.duration_s ?? $s.d)}{:else}{fromLine}{/if}</span>
+          </div>
+          <a class="out" href={st.url} target="_blank" rel="noopener">{st.source === "mixcloud" ? "Mixcloud" : "YouTube"} ↗</a>
+        </section>
+        {#if st.lines.length}
+          <section>
+            <h2>Tracklist <span class="meta">{setOn ? fromLine : `${foundCount} of ${plural(st.lines.length, "song")} found`}</span></h2>
+            <ol class="setlist">
+              {#each st.lines as l (l.position)}
+                {@const t = l.track_id != null ? byId(l.track_id) : undefined}
+                {@const time = {at: l.start_s != null && st.track_id ? l.start_s : null, label: l.start_s != null ? clock(l.start_s) : "", estimated: l.estimated}}
+                {#if t}
+                  <TrackRow {t} {time} heard={l.heard} dim={!!lit && !lit.has(l.position)}
+                            playing={(mine && !setOn && $s.track?.id === t.id) || (!!lit && lit.has(l.position))}
+                            filtered={!passes(t)} found={found === t.id}
+                            onstar={(n) => model.setStars(t.id, n)} onmore={(el) => menuAt(el, trackItems(t))} />
+                {:else}
+                  <li class="line" class:dim={!!lit && !lit.has(l.position)} class:lit={!!lit && lit.has(l.position)}>
+                    <span class="time" class:est={l.estimated} data-at={time.at ?? undefined}>{time.label}</span>
+                    <span class="art">{l.status === "id" ? "ID" : "?"}</span>
+                    <div class="t"><b>{isId(l.title) ? (l.status === "id" ? "ID" : l.raw) : l.title}</b><span>{isId(l.artist) ? "" : l.artist}</span>
+                      <span class="sub">{lineNote(l)}{#if l.suggestion} · sounds like {l.suggestion.artist} – {l.suggestion.title}{/if}</span></div>
+                  </li>
+                {/if}
+              {/each}
+            </ol>
+          </section>
+        {:else if !busy(job)}
+          <p class="meta">No tracklist found for this set. Copy one (e.g. from 1001Tracklists) and paste it from ⋯ → Paste tracklist.</p>
+        {/if}
+      {:else if sorted}
         <div class="sortbar"><span>Sorted by sound like <b>{sortOrder?.title}</b></span>
           <button class="link" onclick={clearSort}>Back to normal order</button></div>
         <section>
@@ -381,15 +459,17 @@
       {/if}
     </div>
 
+    {#if !st}
     <form class="add-song" onsubmit={addSong}>
       <input type="url" bind:value={link} placeholder="Add a song — Spotify or YouTube Music link" aria-label="Song link" required>
       <button class="btn" type="submit">Add</button>
     </form>
+    {/if}
 
     {#if fails.length || job?.state === "failed"}
       <section class="job">
-        {#if job?.state === "failed"}<div class="error">Import stopped: {job.error}</div>{/if}
-        {#if fails.length}
+        {#if job?.state === "failed"}<div class="error">{st ? "Reading the set stopped" : "Import stopped"}: {job.error}</div>{/if}
+        {#if fails.length && !st}
           <details class="failures"><summary>{plural(fails.length, "track")} couldn't be imported</summary>
             <ul>{#each fails as f, i (i)}<li>{f.artist} – {f.title}: {f.reason}</li>{/each}</ul></details>
         {/if}
@@ -462,6 +542,31 @@
   ol { list-style: none; margin: 0; padding: 0; display: grid; }
   .empty { display: block; }
   .add-song { display: flex; gap: 8px; }
+  .set-row { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 14px; align-items: center;
+    padding: 12px 14px; border-radius: var(--radius); background: rgba(255, 255, 255, 0.05); }
+  .set-row.on { background: var(--accent-soft); }
+  .set-row .set-play { width: 48px; height: 48px; }
+  .set-row .set-play:disabled { opacity: .4; }
+  .set-row .t { display: grid; min-width: 0; }
+  .set-row .t b { font: 700 16px/1.3 var(--display); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .set-row .t span { color: var(--muted); font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .set-row .t .sub { color: var(--faint); font-size: 12px; }
+  .set-row .out { color: var(--muted); font-size: 13px; text-decoration: none; white-space: nowrap; }
+  .set-row .out:hover { color: var(--fg); }
+  .setlist li.line { display: grid; grid-template-columns: 52px 44px minmax(0, 1fr); gap: 12px; align-items: center;
+    padding: 6px 8px; margin-inline: -8px; color: var(--faint); }
+  .setlist li.line .art { width: 44px; height: 44px; border-radius: 4px; border: 1px dashed rgba(255, 255, 255, 0.18);
+    display: grid; place-items: center; font: 600 12px var(--body); }
+  .setlist li.line .t { display: grid; min-width: 0; }
+  .setlist li.line .t b { color: var(--muted); font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .setlist li.line .t span { font-size: 13px; }
+  .setlist li.line .t .sub { font-size: 12px; }
+  .setlist li.line.dim { opacity: .38; }
+  .setlist li.line.lit .t b { color: var(--fg); }
+  .setlist .time { font: 600 12px var(--body); color: var(--muted); font-variant-numeric: tabular-nums; text-align: right; }
+  .setlist .time[data-at] { cursor: pointer; }
+  .setlist .time.est { font-style: italic; }
+  @media (max-width: 600px) { .setlist li.line { grid-template-columns: 44px 40px minmax(0, 1fr); gap: 10px; } }
   .add-song input { flex: 1 1 auto; min-width: 0; border-radius: 999px; }
   .failures ul { margin: 8px 0 0; padding-left: 18px; }
   .deleted ol { margin-top: 8px; }

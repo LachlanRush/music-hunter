@@ -5,13 +5,15 @@
 
 const esc = (s: unknown) => String(s ?? "").replace(/[&<>"]/g, (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"}[c]!));
 
-function open<T>(html: string, value: (input: HTMLInputElement | null) => T, no: T): Promise<T> {
+type Field = HTMLInputElement | HTMLTextAreaElement;
+
+function open<T>(html: string, value: (input: Field | null) => T, no: T): Promise<T> {
   return new Promise((resolve) => {
     const d = document.createElement("dialog");
     d.className = "ask";
     d.innerHTML = html;
     document.body.appendChild(d);
-    const input = d.querySelector("input");
+    const input = d.querySelector<Field>("input, textarea");
     const done = (v: T) => { d.close(); d.remove(); resolve(v); };
     (d.querySelector("[data-no]") as HTMLElement).onclick = () => done(no);
     d.querySelector("form")!.onsubmit = (e) => { e.preventDefault(); done(value(input)); };
@@ -31,6 +33,14 @@ export function ask(title: string, {detail = "", ok = "OK", cancel = "Cancel", d
 export function askText(title: string, {value = "", placeholder = "", ok = "Save", inputmode = ""} = {}): Promise<string | null> {
   return open(`<form><h3>${esc(title)}</h3>
     <input type="text" value="${esc(value)}" placeholder="${esc(placeholder)}" ${inputmode ? `inputmode="${inputmode}"` : ""} maxlength="200">
+    <div class="row"><button type="button" class="btn" data-no>Cancel</button>
+    <button class="btn primary" data-yes>${esc(ok)}</button></div></form>`, (i) => i?.value.trim() || null, null);
+}
+
+/** Several lines of text (a DJ set's tracklist, §20.11), or null if cancelled. */
+export function askLong(title: string, {detail = "", placeholder = "", ok = "Save"} = {}): Promise<string | null> {
+  return open(`<form class="long"><h3>${esc(title)}</h3>${detail ? `<p>${esc(detail)}</p>` : ""}
+    <textarea rows="12" placeholder="${esc(placeholder)}" spellcheck="false"></textarea>
     <div class="row"><button type="button" class="btn" data-no>Cancel</button>
     <button class="btn primary" data-yes>${esc(ok)}</button></div></form>`, (i) => i?.value.trim() || null, null);
 }

@@ -3,18 +3,25 @@
   import type { Track } from "../core/api";
   import { fmt } from "../app";
 
-  let { t, playing = false, filtered = false, dragging = false, found = false, status = "", onstar, onmore }: {
+  let { t, playing = false, filtered = false, dragging = false, found = false, status = "", time = null, dim = false,
+        heard = false, onstar, onmore }: {
     t: Track; playing?: boolean; filtered?: boolean; dragging?: boolean; found?: boolean; status?: string;
+    time?: {at: number | null; label: string; estimated?: boolean} | null;   // a DJ set's line: its time in the set
+    dim?: boolean;                                    // the set is playing and this song isn't (§20.11)
+    heard?: boolean;                                  // the sound check heard it in the set
     onstar: (n: number) => void; onmore: (el: HTMLElement) => void;
   } = $props();
 </script>
 
-<li data-row={t.id} data-stars={t.stars ?? 0} class:playing class:unavailable={!t.audio} class:filtered class:dragging class:found>
+<li data-row={t.id} data-stars={t.stars ?? 0} class:playing class:unavailable={!t.audio} class:filtered class:dragging class:found
+    class:timed={!!time} class:dim>
+  {#if time}<span class="time" class:est={time.estimated} data-at={time.at ?? undefined}
+                  title={time.at != null ? "Play the set from here" : ""}>{time.label}</span>{/if}
   {#if t.art}<img class="art" src={t.art} alt="" loading="lazy" draggable="false">{:else}<span class="art">♪</span>{/if}
   <div class="t">
     <b>{t.title}</b><span>{t.artist}</span>
     <span class="sub">
-      {#if t.audio}{fmt(t.duration_s)}{#if t.bpm_shown}{" • "}{t.bpm_shown}{/if}{#if t.bpm_override} → {t.bpm_override}{/if} • {(t.quality ?? 0) >= 2 ? "256" : "128"}k{#if t.eq}{" • "}EQ{/if}
+      {#if t.audio}{#if heard}<span class="heard" title="Heard in the set">✓</span>{" "}{/if}{fmt(t.duration_s)}{#if t.bpm_shown}{" • "}{t.bpm_shown}{/if}{#if t.bpm_override} → {t.bpm_override}{/if} • {(t.quality ?? 0) >= 2 ? "256" : "128"}k{#if t.eq}{" • "}EQ{/if}
       {:else if status === "now"}<span class="row-step">Downloading now</span>
       {:else}{status || "No audio"}{/if}
     </span>
@@ -34,6 +41,13 @@
     user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
   @media (hover: hover) { li:not(.unavailable):hover { background: rgba(255, 255, 255, 0.07); } }
   li.playing .t b { color: var(--accent); }
+  li.timed { grid-template-columns: 52px 44px minmax(0, 1fr) auto auto; }
+  li.dim { opacity: .38; }
+  .time { font: 600 12px var(--body); color: var(--muted); font-variant-numeric: tabular-nums; text-align: right; }
+  .time[data-at] { cursor: pointer; }
+  @media (hover: hover) { .time[data-at]:hover { color: var(--fg); text-decoration: underline; } }
+  .time.est { font-style: italic; }
+  .heard { display: inline; color: var(--muted); }
   li.unavailable { opacity: .45; cursor: default; }
   li.filtered { opacity: .4; }
   li.found { animation: found 1.4s ease-out; }
@@ -52,6 +66,7 @@
   .more button:hover { color: var(--fg); }
   @media (max-width: 600px) {
     li { gap: 10px; }
+    li.timed { grid-template-columns: 44px 40px minmax(0, 1fr) auto auto; }
     .stars { margin-left: 2px; }
     .stars button { font-size: 18px; padding: 4px 1px; }
   }

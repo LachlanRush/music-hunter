@@ -90,6 +90,8 @@ def download(video_id: str, folder: Path | None = None, extra: dict | None = Non
     """Full audio with yt-dlp into cache/ (or `folder`), original container (no re-encode)."""
     import yt_dlp
 
+    from .sets import download_url
+
     cache = folder or path("cache")
     cache.mkdir(parents=True, exist_ok=True)
     opts = {
@@ -105,7 +107,7 @@ def download(video_id: str, folder: Path | None = None, extra: dict | None = Non
     if opts.get("proxy"):
         _socks_local_dns()
     with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(f"https://music.youtube.com/watch?v={video_id}", download=True)
+        info = ydl.extract_info(download_url(video_id), download=True)   # (a set's Mixcloud key too, §20.11)
     return Path(info["requested_downloads"][0]["filepath"])
 
 
