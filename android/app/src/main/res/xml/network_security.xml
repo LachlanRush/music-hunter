@@ -1,5 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- The app only talks to the Pi over Tailscale, which is plain http and already encrypted by the tailnet. -->
+<!-- The app talks to the Pi at https://music.lachlanrush.com (Cloudflare, client certificate). Plain http stays allowed
+     for test builds pointed at the Tailscale address (-Pserver=http://…), which the tailnet already encrypts. -->
 <network-security-config>
     <base-config cleartextTrafficPermitted="true" />
+    <!-- Debug builds only: also trust CAs installed on the device, for a local test server with a throwaway CA. -->
+    <debug-overrides>
+        <trust-anchors>
+            <certificates src="system" />
+            <certificates src="user" />
+        </trust-anchors>
+    </debug-overrides>
 </network-security-config>

@@ -22,6 +22,7 @@ class MainActivity : Activity() {
         app.attach(this)
         show(app.page())
         if (intent.getBooleanExtra(SHOW_PLAYING, false)) app.showPlaying()
+        if (app.cert.needed) app.cert.choose(this)          // the public address needs the certificate (#76)
         Updater.check(this)
     }
 

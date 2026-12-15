@@ -22,7 +22,7 @@ import kotlin.concurrent.thread
  * here: from the Pi when it answers (and kept, if it's something offline needs), from what's kept when it doesn't.
  * Audio of downloaded tracks plays from the phone even when the Pi is there (quicker, and no data used).
  */
-class Offline(private val context: Context, private val server: () -> String) {
+class Offline(private val context: Context, private val server: () -> String, private val offlinePage: (String) -> String) {
     private val root = File(context.filesDir, "offline")
     private val audioDir = File(root, "audio")
     private val artDir = File(root, "art")
@@ -35,6 +35,9 @@ class Offline(private val context: Context, private val server: () -> String) {
     private val progress = HashMap<Int, Pair<Int, Int>>()      // playlist -> (done, total) while downloading
 
     init { listOf(audioDir, artDir, webDir).forEach { it.mkdirs() } }
+
+    /** Try the Pi again straight away (a certificate was just chosen). */
+    fun retryNow() { unreachableUntil = 0L }
 
     // --- which playlists are downloaded --------------------------------------------------------------------------
 
@@ -103,7 +106,8 @@ class Offline(private val context: Context, private val server: () -> String) {
         if (!url.startsWith(server()) && !fonts) return null
         val bare = if (fonts) url else request.url.path.orEmpty().ifEmpty { "/" }
         if (!fonts && !keepable(bare)) {
-            return if (SystemClock.elapsedRealtime() < unreachableUntil) unavailable() else null
+            if (SystemClock.elapsedRealtime() >= unreachableUntil) return null
+            return if (request.isForMainFrame) page(offlinePage(url)) else unavailable()
         }
         val file = webFile(if (fonts) url else if (bare.startsWith("/cover/")) bare + "?" + request.url.query else bare)
         // Covers and fonts: what's kept shows at once, and is refreshed behind the scenes for next time (a page has dozens).
@@ -121,6 +125,9 @@ class Offline(private val context: Context, private val server: () -> String) {
                     request.requestHeaders.forEach { (k, v) -> if (k.lowercase() !in listOf("range", "accept-encoding")) setRequestProperty(k, v) }
                 }
                 val code = c.responseCode
+                // 403 is Cloudflare turning the request away (no certificate; the Pi itself never answers 403):
+                // the same as the Pi not answering, not a page to show.
+                if (code == 403) { c.errorStream?.close(); throw IOException("403 from ${c.url.host}") }
                 val type = c.contentType ?: "application/octet-stream"
                 val body = (if (code < 400) c.inputStream else c.errorStream)?.use { it.readBytes() } ?: ByteArray(0)
                 if (code == 200) store(file, type, body)
@@ -130,8 +137,12 @@ class Offline(private val context: Context, private val server: () -> String) {
                 Log.i(TAG, "Pi unreachable (${e.message}); using what's kept")
             }
         }
-        return (if (file.exists()) fromFile(file) else null) ?: unavailable()
+        return (if (file.exists()) fromFile(file) else null)
+            ?: if (request.isForMainFrame) page(offlinePage(url)) else unavailable()
     }
+
+    private fun page(html: String) = WebResourceResponse("text/html", "utf-8", 200, "OK",
+        mapOf("Cache-Control" to "no-store"), ByteArrayInputStream(html.toByteArray()))
 
     private val refreshing = java.util.concurrent.Executors.newFixedThreadPool(2)
     private val refreshedAt = java.util.concurrent.ConcurrentHashMap<String, Long>()

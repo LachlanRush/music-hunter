@@ -294,4 +294,6 @@ class PageBridge(private val app: App) {
     // Download on a playlist's menu.
     @JavascriptInterface fun offlineState(pid: Int): String = app.offline.state(pid).toString()
     @JavascriptInterface fun offlineSet(pid: Int, on: Boolean) = app.offline.set(pid, on)
+    // The offline page's "Choose certificate".
+    @JavascriptInterface fun chooseCertificate() = on { app.chooseCertificate() }
 }

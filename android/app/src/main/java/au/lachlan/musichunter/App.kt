@@ -9,11 +9,13 @@ import android.content.MutableContextWrapper
 import android.net.Uri
 import android.util.Log
 import android.view.ViewGroup
+import android.webkit.ClientCertRequest
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.media3.common.util.UnstableApi
@@ -41,8 +43,9 @@ private class PageView(context: Context) : WebView(context) {
 @UnstableApi
 class App : Application() {
     val audio: AudioBridge by lazy { AudioBridge(this) }
-    val offline: Offline by lazy { Offline(this) { server } }
     var server: String = BuildConfig.SERVER
+    val cert: ClientCert by lazy { ClientCert(this) { server } }
+    val offline: Offline by lazy { Offline(this, { server }) { offlinePage(it) } }
     private val webContext: MutableContextWrapper by lazy { MutableContextWrapper(this) }
     private var activity: MainActivity? = null
     private var controller: ListenableFuture<MediaController>? = null
@@ -74,8 +77,24 @@ class App : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        cert.install()
+        cert.onChanged = { chosen -> certChanged(chosen) }
         syncOffline()
     }
+
+    /** A certificate was chosen (or the saved one stopped working): start afresh with it. */
+    private fun certChanged(chosen: Boolean) {
+        WebView.clearClientCertPreferences(null)       // WebView remembers its last answer per host
+        offline.retryNow()
+        if (chosen) {
+            web?.loadUrl(web?.url?.takeIf { it.startsWith(server) } ?: "$server${BuildConfig.START_PATH}")
+            offline.sync()
+            activity?.let { updateOffered = false; Updater.check(it) }   // the launch check was turned away
+        } else activity?.let { cert.choose(it) }
+    }
+
+    /** Asked at launch if there's no certificate yet, and from the offline page's button. */
+    fun chooseCertificate() { activity?.let { cert.choose(it) } }
 
     /** Downloaded playlists follow changes on the Pi: at launch and every half hour (on Wi-Fi only). */
     private fun syncOffline() {
@@ -115,6 +134,8 @@ class App : Application() {
         }
         web.webViewClient = object : WebViewClient() {
             override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest) = offline.intercept(request)
+            override fun onReceivedClientCertRequest(view: WebView, request: ClientCertRequest) =
+                cert.answer(request) { activity }
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                 if (request.url.toString().startsWith(server)) return false
                 startActivity(Intent(Intent.ACTION_VIEW, request.url).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
@@ -125,6 +146,11 @@ class App : Application() {
             }
             override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
                 if (request.isForMainFrame) view.loadDataWithBaseURL(server, offlinePage(request.url.toString()), "text/html", "utf-8", null)
+            }
+            override fun onReceivedHttpError(view: WebView, request: WebResourceRequest, response: WebResourceResponse) {
+                // Cloudflare's "you have been blocked" page is never shown: the same as the Pi not answering.
+                if (request.isForMainFrame && response.statusCode == 403)
+                    view.loadDataWithBaseURL(server, offlinePage(request.url.toString()), "text/html", "utf-8", null)
             }
             override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
                 Log.e(TAG, "Page process gone (crashed: ${detail.didCrash()})")
@@ -141,15 +167,23 @@ class App : Application() {
         return web
     }
 
-    private fun offlinePage(retry: String) = """
-        <!doctype html><meta name=viewport content="width=device-width,initial-scale=1">
-        <body style="background:#161618;color:#e8eaed;font:16px sans-serif;padding:32px">
-        <h2>Can't reach the Pi</h2><p>Check that Tailscale is on and you have a connection.</p>
-        <button style="padding:10px 18px;font-size:16px" onclick="location.href='$retry'">Try again</button>
-    """.trimIndent()
+    /** Shown when the Pi doesn't answer (or Cloudflare turns the request away) and nothing of the page is kept. */
+    fun offlinePage(retry: String): String {
+        val noCert = cert.needed
+        val text = if (noCert) "Music Hunter needs your certificate (\u201clachlanrush phone\u201d) to reach the Pi."
+            else "Check that you have a connection."
+        val button = if (noCert) "<button style=\"$BTN\" onclick=\"MHApp.chooseCertificate()\">Choose certificate</button> " else ""
+        return """
+            <!doctype html><meta name=viewport content="width=device-width,initial-scale=1">
+            <body style="background:#161618;color:#e8eaed;font:16px sans-serif;padding:32px">
+            <h2>Can't reach the Pi</h2><p>$text</p>
+            $button<button style="$BTN" onclick="location.href='$retry'">Try again</button>
+        """.trimIndent()
+    }
 
     companion object {
         private const val TAG = "MusicHunter"
+        private const val BTN = "padding:10px 18px;font-size:16px;margin:4px 8px 4px 0"
         val PAGE_BG = android.graphics.Color.parseColor("#161618")
         fun of(context: Context) = context.applicationContext as App
     }
