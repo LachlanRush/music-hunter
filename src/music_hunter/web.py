@@ -23,7 +23,7 @@ from pydantic import BaseModel
 
 from fastapi.staticfiles import StaticFiles
 
-from . import analysis, db, find, jobs, library, priority, ratings, reweight, sets, sync, veto
+from . import analysis, db, find, jobs, library, priority, ratings, reweight, set_suggest, sets, sync, veto
 from .config import CONFIG, path, resolve
 from .results import results as results_data
 from .scoring import pool_tracks
@@ -907,6 +907,31 @@ def paste_tracklist(playlist_id: int, body: TracklistBody) -> dict:
     return {"job_id": job_id}
 
 
+@app.get("/api/sets/suggested")
+def suggested_sets() -> dict:
+    """Suggested DJ sets (§20.13): found on YouTube, with a tracklist that fits my folder playlists, best first."""
+    return set_suggest.suggestions(db.connect_library())
+
+
+@app.post("/api/sets/suggested/{video_id}/add")
+def add_suggested_set(video_id: str) -> dict:
+    """Add a suggested set: it becomes a normal set (its tracklist already read); its songs are found in the background."""
+    conn = db.connect_library()
+    try:
+        pid = set_suggest.add(conn, video_id)
+    except KeyError:
+        raise HTTPException(404, "No such suggestion")
+    job_id = jobs.enqueue(conn, "set", pid)
+    job_runner.kick()
+    return {"playlist_id": pid, "job_id": job_id}
+
+
+@app.post("/api/sets/suggested/{video_id}/dismiss")
+def dismiss_suggested_set(video_id: str) -> dict:
+    set_suggest.dismiss(db.connect_library(), video_id)
+    return {"ok": True}
+
+
 @app.post("/api/playlists/{playlist_id}/import")
 def retry_import(playlist_id: int) -> dict:
     """Run the playlist's Spotify import again ("Try again", "Refresh from Spotify"): new tracks on Spotify are added,
@@ -1276,6 +1301,12 @@ def _maintenance() -> None:
             tempo.sync_all()
             sync.request()
             _extended_soon()
+            # Suggested DJ sets (§20.13): the day's searches, done by the PC worker (or here in local mode).
+            if set_suggest.plan_round(lib) and CONFIG["worker"]["mode"] == "remote" \
+                    and not analysis.worker_connected(lib):
+                db.log_event(lib, "pc_wake", reason="sets", problem=analysis.wake())
+            if CONFIG["worker"]["mode"] != "remote" and set_suggest.waiting(lib):
+                set_suggest.run_local()
             # Playlist tracks due for their M4A (SPEC.md §19): the PC only wakes for work.
             if CONFIG["worker"]["mode"] == "remote" and analysis.quality_waiting(lib) \
                     and not analysis.worker_connected(lib):
@@ -1568,6 +1599,25 @@ def vocals_result(body: VocalsBody) -> dict:
             db.log_event(sess, "vocals", generation=row[0], video_id=body.video_id, reason=body.features)
             n += 1
     return {"logged": n}
+
+
+@app.post("/api/worker/setfind/claim", dependencies=[Depends(worker_auth)])
+def setfind_claim():
+    """The next suggested-set search or read for the PC worker (§20.13)."""
+    lib = db.connect_library()
+    db.set_setting(lib, "worker_seen", time.time(), log=False)
+    item = set_suggest.claim(lib)
+    return item if item else Response(status_code=204)
+
+
+@app.post("/api/worker/setfind/done", dependencies=[Depends(worker_auth)])
+def setfind_done(body: dict) -> dict:
+    """What the worker found: a search's results, or a set's tracklist ({"item": …, "result": …})."""
+    item, result = body.get("item") or {}, body.get("result") or {}
+    if item.get("kind") not in ("search", "read"):
+        raise HTTPException(400, "Unknown item")
+    set_suggest.receive(db.connect_library(), item, result)
+    return {"ok": True}
 
 
 @app.post("/api/worker/quality/claim", dependencies=[Depends(worker_auth)])

@@ -10,6 +10,7 @@
   import { askText, ask } from "./dialogs";
   import Feedback from "./Feedback.svelte";
   import Notices from "./Notices.svelte";
+  import SuggestedSets from "./SuggestedSets.svelte";
   import { pressable } from "./gestures";
   import { menuAt, menuPoint, toast } from "./overlay";
   import { deleting, playlistItems } from "./playlistMenu";
@@ -315,7 +316,9 @@
     <button role="tab" aria-selected={tab === "sets"} class:on={tab === "sets"} onclick={() => pickTab("sets")}>Sets</button>
   </div>
   {#if tab === "sets"}
+  <SuggestedSets />
   <section class="sets" aria-label="DJ sets">
+    {#if sets.length}<h2 class="sets-head">Your sets</h2>{/if}
     <div class="grid">
       {#each sets as p (p.id)}
         <a class="card" href={href(`/playlist/${p.id}`)} draggable="false" onclick={(e) => { e.preventDefault(); go(`/playlist/${p.id}`); }}>
@@ -431,7 +434,8 @@
     background: rgba(255, 255, 255, 0.07); color: var(--fg); }
   .tabs button:hover { background: rgba(255, 255, 255, 0.12); }
   .tabs button.on { background: var(--fg); color: #111; }
-  .sets { display: grid; gap: 14px; }
+  .sets { display: grid; gap: 14px; margin-top: 18px; }
+  .sets-head { font: 700 16px/1.3 var(--display); margin: 0; }
   .sets .grid { grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); }
   .sets .empty { grid-column: 1 / -1; max-width: 60ch; line-height: 1.5; }
   @media (max-width: 600px) { .sets .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }

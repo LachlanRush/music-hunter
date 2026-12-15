@@ -263,6 +263,37 @@ CREATE TABLE IF NOT EXISTS set_lines (
     PRIMARY KEY (playlist_id, position)
 );
 
+-- §20.13 (2026-12-15): suggested DJ sets. The day's YouTube searches, and the sets they found (read for a tracklist,
+-- scored against my folder playlists, then shown in the Sets tab until added or dismissed).
+CREATE TABLE IF NOT EXISTS set_searches (
+    query       TEXT PRIMARY KEY,
+    kind        TEXT NOT NULL,          -- 'artist' | 'boiler' | 'song' | 'dj'
+    about       TEXT,                   -- the artist or DJ it's for
+    priority    REAL NOT NULL DEFAULT 0,
+    state       TEXT NOT NULL,          -- queued | claimed | done
+    queued_at   TEXT,
+    claimed_at  TEXT,
+    ran_at      TEXT,
+    results     INTEGER                 -- new sets it found
+);
+
+CREATE TABLE IF NOT EXISTS set_candidates (
+    video_id    TEXT PRIMARY KEY,
+    title       TEXT,
+    channel     TEXT,
+    duration_s  REAL,
+    query       TEXT,                   -- the search that found it
+    state       TEXT NOT NULL,          -- unread | claimed | read | no_tracklist | failed | added | dismissed
+    found_at    TEXT NOT NULL DEFAULT (datetime('now')),
+    claimed_at  TEXT,
+    read_at     TEXT,
+    tracklist   TEXT,                   -- where its tracklist came from (as sets.tracklist)
+    details     TEXT,                   -- JSON: comment author / likes
+    lines       TEXT,                   -- JSON: [{start_s, raw, artist, title, is_id, together}]
+    error       TEXT,
+    playlist_id INTEGER                 -- the set made from it (Add)
+);
+
 -- v5: notes sent from the feedback box at the bottom of every page, for later review.
 CREATE TABLE IF NOT EXISTS feedback (
     id      INTEGER PRIMARY KEY,

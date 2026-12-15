@@ -1,0 +1,205 @@
+"""Suggested DJ sets (SPEC.md §20.13): searches planned from my folder playlists, results filtered, tracklists scored
+against my songs and artists, and the list, Add and Dismiss through the app and the worker API — no network."""
+
+import json
+import sqlite3
+
+import pytest
+
+import music_hunter.config as config
+from music_hunter import db, library, set_suggest
+from music_hunter.config import CONFIG
+
+
+@pytest.fixture
+def lib(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "ROOT", tmp_path)
+    (tmp_path / "library").mkdir()
+    conn = db.connect_library()
+    set_suggest.forget()
+    yield conn
+    set_suggest.forget()
+
+
+def song(conn, pid, artist, title, stars=None):
+    with conn:
+        tid = conn.execute("INSERT INTO tracks (artist, title, origin) VALUES (?, ?, 'library')",
+                           (artist, title)).lastrowid
+    library.add_to_playlist(conn, pid, tid)
+    if stars:
+        library.set_stars(conn, pid, tid, stars)
+    return tid
+
+
+def setup_mine(conn):
+    folder = library.create_folder(conn, "style set")
+    pump = library.create_playlist(conn, "No More")
+    library.move_to_folder(conn, pump, folder)
+    song(conn, pump, "X CLUB.", "At Night (Extended Mix)", 5)
+    song(conn, pump, "Clouds", "Cyan", 4)
+    song(conn, pump, "Sam Alfred & Luuk Van Dijk", "Feel It", 3)
+    loose = library.create_playlist(conn, "Soul")                       # not in a folder: not mine for sets
+    song(conn, loose, "Aretha Franklin", "Respect", 5)
+    return pump
+
+
+def lines(*rows):
+    return [{"start_s": 60.0 * i, "raw": f"{a} - {t}", "artist": a, "title": t, "is_id": a == "ID"}
+            for i, (a, t) in enumerate(rows)]
+
+
+def test_queries_come_from_folder_playlists(lib):
+    setup_mine(lib)
+    qs = set_suggest.queries(lib)
+    texts = [q["text"] for q in qs]
+    assert texts[0] == "X CLUB. dj set"                                   # the most-starred artist first
+    assert "Clouds boiler room" in texts and "Sam Alfred dj set" in texts and "Luuk Van Dijk dj set" in texts
+    assert "X CLUB. At Night set" in texts and "Clouds Cyan set" in texts  # 4–5★ songs, without version labels
+    assert not any("Aretha" in t for t in texts)                         # the loose playlist doesn't count
+    assert set_suggest.dj_names("Benwal b2b Sam Alfred at Intercell x Glitch Festival") == ["Benwal", "Sam Alfred"]
+    assert set_suggest.dj_names("X CLUB. | Boiler Room: Sydney") == ["X CLUB"]
+    assert set_suggest.dj_names("Clouds - Live at Lost Sundays Block Party") == ["Clouds"]
+
+
+def test_round_is_daily_and_skips_recent_searches(lib, monkeypatch):
+    setup_mine(lib)
+    monkeypatch.setitem(CONFIG["set_suggest"], "searches_per_round", 3)
+    assert set_suggest.plan_round(lib) == 3
+    assert set_suggest.plan_round(lib) == 0                              # once a day
+    item = set_suggest.claim(lib)
+    assert item == {"kind": "search", "query": "X CLUB. dj set", "results": CONFIG["set_suggest"]["results_per_search"]}
+    set_suggest.receive(lib, item, {"entries": []})
+    assert set_suggest.plan_round(lib, force=True) == 1                 # two still queued, the one run is skipped
+    assert lib.execute("SELECT count(*) FROM set_searches WHERE state = 'queued'").fetchone()[0] == 3
+    assert "X CLUB. dj set" not in [r[0] for r in lib.execute("SELECT query FROM set_searches WHERE state = 'queued'")]
+
+
+def test_search_results_filtered_then_read_first(lib):
+    setup_mine(lib)
+    set_suggest.plan_round(lib)
+    item = set_suggest.claim(lib)
+    assert item["query"] == "X CLUB. dj set"
+    set_suggest.receive(lib, item, {"entries": [
+        {"id": "full00000001", "title": "X CLUB. | FULL SET | DGTL", "channel": "DGTL", "duration": 5214},
+        {"id": "short0000002", "title": "X CLUB. - At Night", "channel": "X CLUB.", "duration": 240},   # a song
+        {"id": "other0000003", "title": "Some Other DJ | Boiler Room", "channel": "Boiler Room", "duration": 3600},
+        {"id": "wool00000004", "title": "Three hours", "channel": "X CLUB. and Untitled Group", "duration": 10929},
+    ]})
+    assert [r[0] for r in lib.execute("SELECT video_id FROM set_candidates ORDER BY video_id")] == \
+        ["full00000001", "wool00000004"]
+    nxt = set_suggest.claim(lib)                                          # reads before more searches
+    assert nxt["kind"] == "read" and nxt["video_id"] == "full00000001"
+
+
+def test_score_and_list(lib):
+    pid = setup_mine(lib)
+    k = set_suggest.known(lib)
+    mine = lines(("X CLUB.", "At Night"), ("Cyan", "Clouds"), ("ID", "ID"), ("Luuk Van Dijk", "Other Song"),
+                 ("Nobody", "Unknown"))
+    parts = set_suggest.score(k, mine)
+    assert parts["songs"] == 2 + 1.5                                      # 5★ and 4★ ("Title - Artist" too)
+    assert parts["artist_lines"] == 1 and parts["fits"] == "No More"
+    assert [m["kind"] for m in parts["matched"]] == ["song", "song", "artist"]
+
+    # three found sets: one with my songs, one with only artists I know, one with neither
+    for vid, ls in (("a" * 11, mine + lines(*[(f"N{i}", f"T{i}") for i in range(4)])),
+                    ("b" * 11, lines(*[("Sam Alfred", f"Track {i}") for i in range(4)],
+                                     *[(f"N{i}", f"T{i}") for i in range(5)])),
+                    ("c" * 11, lines(*[(f"N{i}", f"T{i}") for i in range(9)])),
+                    ("d" * 11, lines(("X CLUB.", "At Night"), ("A", "B")))):         # too short a tracklist
+        with lib:
+            lib.execute("INSERT INTO set_candidates (video_id, title, state) VALUES (?, ?, 'claimed')", (vid, vid))
+        set_suggest.receive_read(lib, vid, {"title": f"Set {vid[0]}", "channel": "Ch", "duration": 3600,
+                                            "source": "comment", "details": {"likes": 3}, "lines": ls})
+    states = dict(lib.execute("SELECT video_id, state FROM set_candidates"))
+    assert states["d" * 11] == "no_tracklist" and states["a" * 11] == "read"
+    out = set_suggest.suggestions(lib)
+    assert [x["video_id"] for x in out["items"]] == ["a" * 11, "b" * 11]
+    assert out["items"][0]["songs"] == 3.5 and out["items"][1]["artist_lines"] == 4
+
+    # Find music: Offs on an artist turn their songs against a set
+    db.session_path(pid).parent.mkdir(parents=True, exist_ok=True)
+    sess = sqlite3.connect(db.session_path(pid))
+    sess.executescript("CREATE TABLE tracks (id INTEGER PRIMARY KEY, artist TEXT, title TEXT);"
+                       "CREATE TABLE plays (id INTEGER PRIMARY KEY, track_id INTEGER, rating INTEGER);")
+    for i in range(6):
+        sess.execute("INSERT INTO tracks VALUES (?, 'Nobody', ?)", (i + 1, f"Bad {i}"))
+        sess.execute("INSERT INTO plays (track_id, rating) VALUES (?, 1)", (i + 1,))
+    sess.execute("INSERT INTO tracks VALUES (10, 'Fresh', 'Found')")
+    sess.execute("INSERT INTO plays (track_id, rating) VALUES (10, 3)")
+    sess.commit()
+    sess.close()
+    set_suggest.forget()
+    parts = set_suggest.score(set_suggest.known(lib), mine + lines(("Fresh", "Found")))
+    assert parts["disliked"] == 1 and parts["finds"] == 0.5
+    assert {m["kind"] for m in parts["matched"]} == {"song", "artist", "add"}
+
+
+def test_add_and_dismiss_through_the_app(lib, monkeypatch):
+    from fastapi.testclient import TestClient
+    from music_hunter import web
+
+    setup_mine(lib)
+    monkeypatch.setattr(web.job_runner, "kick", lambda: None)
+    monkeypatch.setenv("WORKER_TOKEN", "secret")
+    client = TestClient(web.app)
+    set_suggest.plan_round(lib)
+    auth = {"Authorization": "Bearer secret"}
+    assert client.post("/api/worker/setfind/claim").status_code == 401
+    item = client.post("/api/worker/setfind/claim", headers=auth).json()
+    assert item["kind"] == "search"
+    entries = [{"id": "set00000001", "title": "X CLUB. Boiler Room", "channel": "BR", "duration": 3600},
+               {"id": "set00000002", "title": "X CLUB. at Pitch", "channel": "Pitch", "duration": 7200}]
+    assert client.post("/api/worker/setfind/done", headers=auth, json={"item": item, "result": {"entries": entries}}).status_code == 200
+    ls = lines(("X CLUB.", "At Night"), *[(f"N{i}", f"T{i}") for i in range(8)])
+    for _ in range(2):
+        item = client.post("/api/worker/setfind/claim", headers=auth).json()
+        assert item["kind"] == "read"
+        client.post("/api/worker/setfind/done", headers=auth, json={"item": item, "result": {
+            "title": "X CLUB. Boiler Room", "channel": "BR", "duration": 3600, "source": "comment",
+            "details": {}, "lines": ls}})
+    got = client.get("/api/sets/suggested").json()
+    assert [x["video_id"] for x in got["items"]] == ["set00000001", "set00000002"] and got["searching"]
+    assert got["items"][0]["image"].endswith("/set00000001/mqdefault.jpg")
+
+    assert client.post("/api/sets/suggested/set00000002/dismiss").json() == {"ok": True}
+    r = client.post("/api/sets/suggested/set00000001/add").json()
+    pid = r["playlist_id"]
+    assert lib.execute("SELECT kind FROM jobs WHERE id = ?", (r["job_id"],)).fetchone()[0] == "set"
+    s = lib.execute("SELECT key, tracklist, title FROM sets WHERE playlist_id = ?", (pid,)).fetchone()
+    assert tuple(s) == ("set00000001", "comment", None)                  # the tracklist kept; the set's job reads the rest
+    assert lib.execute("SELECT count(*) FROM set_lines WHERE playlist_id = ?", (pid,)).fetchone()[0] == 9
+    assert client.get("/api/sets/suggested").json()["items"] == []
+    assert client.post("/api/sets/suggested/nope/add").status_code == 404
+    # a found set that's already one of mine isn't read again
+    set_suggest.receive_search(lib, "X CLUB. dj set", [{"id": "set00000001", "title": "X CLUB.", "duration": 3600}])
+    assert lib.execute("SELECT state FROM set_candidates WHERE video_id = 'set00000001'").fetchone()[0] == "added"
+    ev = [json.loads(r[0]) for r in lib.execute("SELECT data FROM events WHERE kind = 'set_suggested'")]
+    assert ev and ev[0]["songs"] == 2.0
+
+
+def test_worker_loop_does_one_item(lib, monkeypatch):
+    from fastapi.testclient import TestClient
+    from music_hunter import analysis, web
+
+    setup_mine(lib)
+    monkeypatch.setenv("WORKER_TOKEN", "secret")
+    client = TestClient(web.app)
+    client.headers["Authorization"] = "Bearer secret"
+
+    class Http:
+        def post(self, url, timeout=None, **kw):
+            return client.post(url, **kw)
+    monkeypatch.setattr(set_suggest, "search", lambda q, n, proxy=None: [
+        {"id": "set00000009", "title": "X CLUB. dj set", "channel": "c", "duration": 4000}])
+    monkeypatch.setitem(CONFIG["worker"], "lane_interval_seconds", 0)
+    monkeypatch.setitem(CONFIG["worker"], "lane_gap_seconds", 0)
+    assert analysis._setfind_one(Http(), "/api/worker", analysis.HOME) == 300       # nothing queued yet
+    set_suggest.plan_round(lib)
+    assert analysis._setfind_one(Http(), "/api/worker", analysis.HOME) == 0
+    assert lib.execute("SELECT state FROM set_candidates WHERE video_id = 'set00000009'").fetchone()[0] == "unread"
+    monkeypatch.setattr(set_suggest, "read", lambda url, proxy=None: (_ for _ in ()).throw(
+        RuntimeError("Sign in to confirm you're not a bot")))
+    pause = analysis._setfind_one(Http(), "/api/worker", analysis.HOME)
+    assert pause == CONFIG["worker"]["blocked_pause_minutes"][0] * 60          # refused: read again later
+    assert lib.execute("SELECT state FROM set_candidates WHERE video_id = 'set00000009'").fetchone()[0] == "unread"

@@ -1,0 +1,483 @@
+"""Suggested DJ sets — SPEC.md §20.13 (2026-12-15, thread #78).
+
+The app looks for DJ sets on YouTube by itself and lists those whose tracklist fits my taste, in the Sets tab
+("Suggested"), with Add (it becomes a normal set, §20.11) and Dismiss.
+
+- **My songs** are the songs in playlists inside a folder on Home (style set, disco set …), not the loose ones in the
+  built-in Playlists section (`[set_suggest] folders` can name the folders). Later: a "use for sets" switch per playlist.
+- **Searching**: a round a day (`round_hours`) of YouTube searches — each folder artist's "<artist> dj set" and
+  "<artist> boiler room", most-starred first; each 4–5★ song's "<artist> <title> set" (YouTube searches descriptions,
+  so it finds sets that list the song); the DJs of sets I've added. A query isn't run again for `requery_days`.
+  Results of 30 min–4 h are kept; an artist search's results must name the artist (title or channel).
+- **Tracklist rule**: each result's tracklist is read as a set's is (chapters, description, best comment:
+  sets.choose); fewer than `min_lines` songs and it's dropped (and never read again).
+- **Score, from the tracklist text** (nothing is downloaded until Add): my songs in it (weighted by stars) first, then
+  songs by artists I know (in those playlists, or liked in Find music; artists I mostly rate Off count against), and
+  Find music + / − on the same songs a little. Shown with at least one of my songs or `min_artist_lines` songs by
+  artists I know.
+- **Where the work runs**: the PC worker (through PIA when it's set up, so my home address isn't spent on it) claims
+  each search or read from the app (`/api/worker/setfind/…`) at the download pace; in local mode the app does it.
+"""
+
+import json
+import re
+import sqlite3
+import threading
+import time
+from collections import Counter
+from dataclasses import dataclass, field
+
+from . import db, names
+from .config import CONFIG
+
+CFG = CONFIG["set_suggest"]
+
+ARTIST_KINDS = ("artist", "boiler", "dj")
+
+
+# --- what I know ----------------------------------------------------------------------------
+
+@dataclass
+class Known:
+    songs: dict = field(default_factory=dict)        # title key -> [(artists, weight, stars, playlist)]
+    artists: dict = field(default_factory=dict)      # folded artist -> Counter(playlist -> songs)
+    value: dict = field(default_factory=dict)        # folded artist -> artist value (−1 … +1), once rated enough
+    rated: dict = field(default_factory=dict)        # title key -> [(artists, value)]: Find music + (1) and − (−1)
+
+
+def _folder_playlists(lib) -> list[sqlite3.Row]:
+    want = {f.lower() for f in CFG.get("folders") or []}
+    rows = lib.execute("SELECT p.id, p.name, f.name AS folder FROM playlists p JOIN folders f ON f.id = p.folder_id"
+                       " WHERE p.kind = 'playlist'").fetchall()
+    return [r for r in rows if not want or r["folder"].lower() in want]
+
+
+def _weight(stars) -> float:
+    w = CFG["star_weight"]
+    return float(w[min(max(int(stars or 0), 0), len(w) - 1)])
+
+
+_CACHE: dict = {}
+_CACHE_LOCK = threading.Lock()
+
+
+def known(lib, max_age: float = 60.0) -> Known:
+    """My songs, artists and Find music ratings, from the folder playlists (kept for a minute: read per page view)."""
+    with _CACHE_LOCK:
+        if _CACHE and time.monotonic() - _CACHE["at"] < max_age:
+            return _CACHE["known"]
+    k = Known()
+    per_artist: dict[str, list[float]] = {}
+    mine: set = set()
+    pls = _folder_playlists(lib)
+    for p in pls:
+        for r in lib.execute("SELECT t.artist, t.title, pt.stars FROM playlist_tracks pt JOIN tracks t"
+                             " ON t.id = pt.track_id WHERE pt.playlist_id = ?", (p["id"],)):
+            s = names.song(r["artist"] or "", r["title"] or "")
+            if not s.artists or not s.title:
+                continue
+            k.songs.setdefault(s.title, []).append((s.artists, _weight(r["stars"]), r["stars"], p["name"]))
+            key = (s.title, s.artists)
+            for a in s.artists:
+                k.artists.setdefault(a, Counter())[p["name"]] += 1
+                if key not in mine:
+                    per_artist.setdefault(a, []).append(1.0)       # a song of mine counts as an Add (as artist.py)
+            mine.add(key)
+    value = {1: -1, 2: 0, 3: 1}                               # Off, Close (heard), Add
+    for p in pls:
+        f = db.session_path(p["id"])
+        if not f.exists():
+            continue
+        c = sqlite3.connect(f, timeout=30)
+        try:
+            if not c.execute("SELECT 1 FROM sqlite_master WHERE name = 'plays'").fetchone():
+                continue
+            latest = {}
+            for artist, title, rating in c.execute("SELECT t.artist, t.title, p.rating FROM plays p JOIN tracks t"
+                                                   " ON t.id = p.track_id WHERE p.rating IS NOT NULL ORDER BY p.id"):
+                s = names.song(artist or "", title or "")
+                if s.artists and s.title and rating in value:
+                    latest[(s.title, s.artists)] = value[rating]
+        finally:
+            c.close()
+        for (title, arts), v in latest.items():
+            if any(a2 & arts for a2, *_ in k.songs.get(title, [])):
+                continue                                          # in my playlists: counted as a song of mine
+            if v:
+                k.rated.setdefault(title, []).append((arts, v))
+            for a in arts:
+                per_artist.setdefault(a, []).append(float(v))
+    n = CFG["artist_min_ratings"]
+    k.value = {a: sum(v) / len(v) for a, v in per_artist.items() if len(v) >= n}
+    with _CACHE_LOCK:
+        _CACHE.update(at=time.monotonic(), known=k)
+    return k
+
+
+def forget() -> None:
+    with _CACHE_LOCK:
+        _CACHE.clear()
+
+
+# --- scoring a tracklist --------------------------------------------------------------------
+
+def _song_hit(k: Known, s: names.Song):
+    best = None
+    for arts, w, stars, pl in k.songs.get(s.title, []):
+        if arts & s.artists and (best is None or w > best[0]):
+            best = (w, stars, pl)
+    return best
+
+
+def score(k: Known, lines: list[dict]) -> dict:
+    """How well a tracklist fits: my songs in it (points by stars), songs by artists I know, Find music + / −."""
+    songs, artist_lines, disliked, finds = 0.0, 0, 0, 0.0
+    matched, seen, known_artists = [], set(), set()
+    fits = Counter()
+    for ln in lines:
+        if ln.get("is_id") or not ln.get("artist") or not ln.get("title"):
+            continue
+        # both ways round, as sets.find_song (some lists are "Title - Artist")
+        cands = [names.song(ln["artist"], ln["title"]), names.song(ln["title"], ln["artist"])]
+        cands = [s for s in cands if s.artists and s.title]
+        if not cands:
+            continue
+        hit = next(((s, h) for s in cands if (h := _song_hit(k, s))), None)
+        if hit:
+            s, (w, stars, pl) = hit
+            if (s.title, s.artists) in seen:
+                continue
+            seen.add((s.title, s.artists))
+            songs += w
+            fits[pl] += 2
+            known_artists |= {a for a in s.artists if a in k.artists}
+            matched.append({"artist": ln["artist"], "title": ln["title"], "kind": "song", "stars": stars,
+                            "playlist": pl, "start_s": ln.get("start_s")})
+            continue
+        s = cands[0]
+        rated = next((v for t in cands for arts, v in k.rated.get(t.title, []) if arts & t.artists), 0)
+        if rated:
+            finds += CFG["find_music_weight"] * rated
+            matched.append({"artist": ln["artist"], "title": ln["title"], "kind": "add" if rated > 0 else "off",
+                            "start_s": ln.get("start_s")})
+        arts = set().union(*(t.artists for t in cands)) if len(cands) > 1 else s.artists
+        mine = [a for a in arts if a in k.artists]
+        values = [k.value[a] for a in arts if a in k.value]
+        if values and min(values) <= CFG["disliked_below"] and not any(v > 0 for v in values):
+            disliked += 1
+        elif mine or any(v > 0 for v in values):
+            artist_lines += 1
+            known_artists |= set(mine) | {a for a in arts if k.value.get(a, 0) > 0}
+            for a in mine:
+                fits[k.artists[a].most_common(1)[0][0]] += 1
+            if not rated:
+                matched.append({"artist": ln["artist"], "title": ln["title"], "kind": "artist",
+                                "start_s": ln.get("start_s")})
+    return {"songs": round(songs, 2), "artist_lines": artist_lines, "disliked": disliked, "finds": round(finds, 2),
+            "rest": round(artist_lines - disliked + finds, 2), "artists": len(known_artists),
+            "fits": fits.most_common(1)[0][0] if fits else None, "matched": matched}
+
+
+def shown(parts: dict) -> bool:
+    return parts["songs"] > 0 or parts["artist_lines"] >= CFG["min_artist_lines"]
+
+
+# --- planning the searches ------------------------------------------------------------------
+
+def _artist_names(artist: str) -> list[str]:
+    """The credited artists, as written (for a search), e.g. 'Sam Alfred & Luuk Van Dijk' -> both."""
+    out = []
+    for part in names._ARTIST_SPLIT.split(names._BRACKETS.sub("", artist or "")):
+        part = part.strip()
+        if part and names.fold(part) and part not in out:
+            out.append(part)
+    return out
+
+
+def dj_names(title: str) -> list[str]:
+    """The DJs named at the start of a set's title ("X CLUB. | Boiler Room: Sydney", "Benwal b2b Sam Alfred at …")."""
+    out = []
+    t = title or ""
+    head = re.split(r"\s*(?:\||@|//|\s[-–—]\s|\bat\b|\blive\b|:|\(|\[)\s*", t, maxsplit=1, flags=re.I)[0]
+    for part in re.split(r"\s+(?:b2b|b3b|&|x|and|vs\.?)\s+", head, flags=re.I):
+        part = part.strip(" .-–—")
+        if 2 <= len(part) <= 40 and not re.search(r"\b(set|mix|boiler room|festival|radio|podcast)\b", part, re.I):
+            out.append(part)
+    return out
+
+
+def queries(lib) -> list[dict]:
+    """Every search the round could run, best first: {text, kind, about, priority}."""
+    stars_by_artist: Counter = Counter()
+    shown_name: dict[str, str] = {}
+    songs = []
+    for p in _folder_playlists(lib):
+        for r in lib.execute("SELECT t.artist, t.title, pt.stars FROM playlist_tracks pt JOIN tracks t"
+                             " ON t.id = pt.track_id WHERE pt.playlist_id = ?", (p["id"],)):
+            arts = _artist_names(r["artist"])
+            for a in arts:
+                stars_by_artist[names.fold(a)] += r["stars"] or 1
+                shown_name.setdefault(names.fold(a), a)
+            if (r["stars"] or 0) >= 4 and arts:
+                title = names.strip_versions(r["title"] or "")[0]
+                if title:
+                    songs.append((r["stars"], arts[0], title))
+    out, seen = [], set()
+
+    def add(text, kind, about, priority):
+        key = text.lower()
+        if key not in seen:
+            seen.add(key)
+            out.append({"text": text, "kind": kind, "about": about, "priority": priority})
+
+    for folded, n in stars_by_artist.most_common():
+        a = shown_name[folded]
+        add(f"{a} dj set", "artist", a, n * 1.0)
+        add(f"{a} boiler room", "boiler", a, n * 0.6)
+    for stars, a, title in sorted(songs, reverse=True):
+        add(f"{a} {title} set", "song", a, stars * 0.8)
+    for (title,) in lib.execute("SELECT s.title FROM sets s WHERE s.title IS NOT NULL"):
+        for dj in dj_names(title):
+            add(f"{dj} dj set", "dj", dj, 8.0)
+    out.sort(key=lambda q: -q["priority"])
+    return out
+
+
+def plan_round(lib, force: bool = False) -> int:
+    """Queue the day's searches (up to `searches_per_round` waiting, none run in the last `requery_days`). Returns how
+    many were queued."""
+    if not CFG["enabled"]:
+        return 0
+    last = float(db.get_setting(lib, "set_suggest_round_at", 0) or 0)
+    if not force and time.time() - last < CFG["round_hours"] * 3600:
+        return 0
+    n = 0                                     # searches still waiting count towards the round (the PC may be off)
+    pending = lib.execute("SELECT count(*) FROM set_searches WHERE state IN ('queued', 'claimed')").fetchone()[0]
+    for q in queries(lib):
+        if pending + n >= CFG["searches_per_round"]:
+            break
+        row = lib.execute("SELECT state, ran_at FROM set_searches WHERE query = ?", (q["text"],)).fetchone()
+        if row and (row["state"] in ("queued", "claimed") or (row["ran_at"] and lib.execute(
+                "SELECT ? > datetime('now', ?)", (row["ran_at"], f"-{CFG['requery_days']} days")).fetchone()[0])):
+            continue
+        with lib:
+            lib.execute("INSERT INTO set_searches (query, kind, about, priority, state, queued_at)"
+                        " VALUES (?, ?, ?, ?, 'queued', datetime('now')) ON CONFLICT(query) DO UPDATE SET"
+                        " state = 'queued', priority = excluded.priority, queued_at = excluded.queued_at",
+                        (q["text"], q["kind"], q["about"], q["priority"]))
+        n += 1
+    db.set_setting(lib, "set_suggest_round_at", time.time(), log=False)
+    db.log_event(lib, "set_search_round", queued=n)
+    return n
+
+
+def waiting(lib) -> bool:
+    return lib.execute("SELECT 1 FROM set_searches WHERE state = 'queued' UNION ALL"
+                       " SELECT 1 FROM set_candidates WHERE state = 'unread' LIMIT 1").fetchone() is not None
+
+
+# --- the work: claimed by the PC worker (or run here in local mode) ---------------------------
+
+def claim(lib) -> dict | None:
+    """The next read (a found set's metadata and comments) or search, for the worker."""
+    stale = f"-{CFG['claim_timeout_minutes']} minutes"
+    with lib:
+        lib.execute("UPDATE set_candidates SET state = 'unread' WHERE state = 'claimed' AND claimed_at < datetime('now', ?)",
+                    (stale,))
+        lib.execute("UPDATE set_searches SET state = 'queued' WHERE state = 'claimed' AND claimed_at < datetime('now', ?)",
+                    (stale,))
+        c = lib.execute("SELECT video_id FROM set_candidates WHERE state = 'unread' ORDER BY found_at, video_id"
+                        " LIMIT 1").fetchone()
+        if c:
+            lib.execute("UPDATE set_candidates SET state = 'claimed', claimed_at = datetime('now') WHERE video_id = ?",
+                        (c[0],))
+            return {"kind": "read", "video_id": c[0], "url": f"https://www.youtube.com/watch?v={c[0]}"}
+        s = lib.execute("SELECT query FROM set_searches WHERE state = 'queued' ORDER BY priority DESC, query"
+                        " LIMIT 1").fetchone()
+        if s:
+            lib.execute("UPDATE set_searches SET state = 'claimed', claimed_at = datetime('now') WHERE query = ?", (s[0],))
+            return {"kind": "search", "query": s[0], "results": CFG["results_per_search"]}
+    return None
+
+
+def search(query: str, n: int, proxy: str | None = None) -> list[dict]:
+    """YouTube search results (flat: no page per video): id, title, channel, duration."""
+    import yt_dlp
+
+    opts = {"quiet": True, "no_warnings": True, "extract_flat": True, "skip_download": True}
+    if proxy:
+        from .pool import _socks_local_dns
+        _socks_local_dns()
+        opts["proxy"] = proxy
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        res = ydl.extract_info(f"ytsearch{int(n)}:{query}", download=False)
+    return [{"id": e.get("id"), "title": e.get("title"), "channel": e.get("channel") or e.get("uploader"),
+             "duration": e.get("duration")} for e in (res or {}).get("entries") or [] if e and e.get("id")]
+
+
+def read(url: str, proxy: str | None = None) -> dict:
+    """A found set's tracklist, chosen as a set's is: what the worker sends back."""
+    from . import sets
+
+    info = sets.read_info("youtube", url, comments=True, proxy=proxy)
+    src, lines, details = sets.choose(info)
+    return {"title": info["title"], "channel": info["channel"], "duration": info["duration"], "source": src,
+            "details": details, "comments": len(info["comments"]),
+            "lines": [{"start_s": ln.start_s, "raw": ln.raw, "artist": ln.artist, "title": ln.title,
+                       "is_id": ln.is_id, "together": ln.together} for ln in lines]}
+
+
+def _whole_word(needle: str, hay: str) -> bool:
+    n = names.fold(needle)
+    return bool(n) and re.search(rf"(?:^| ){re.escape(n)}(?: |$)", names.fold(hay)) is not None
+
+
+def receive_search(lib, query: str, entries: list[dict]) -> int:
+    """A search's results: sets of the right length (naming the artist, for an artist search) wait to be read."""
+    q = lib.execute("SELECT * FROM set_searches WHERE query = ?", (query,)).fetchone()
+    if q is None:
+        return 0
+    taken = {r[0] for r in lib.execute("SELECT key FROM sets")}
+    new = 0
+    with lib:
+        for e in entries:
+            d = e.get("duration") or 0
+            if not (CFG["min_minutes"] * 60 <= d <= CFG["max_minutes"] * 60):
+                continue
+            if q["kind"] in ARTIST_KINDS and not _whole_word(q["about"] or "", f"{e.get('title')} {e.get('channel')}"):
+                continue
+            state = "added" if e["id"] in taken else "unread"
+            new += lib.execute("INSERT OR IGNORE INTO set_candidates (video_id, title, channel, duration_s, query, state)"
+                               " VALUES (?, ?, ?, ?, ?, ?)", (e["id"], e.get("title"), e.get("channel"), d, query,
+                                                             state)).rowcount
+        lib.execute("UPDATE set_searches SET state = 'done', ran_at = datetime('now'), results = ? WHERE query = ?",
+                    (new, query))
+    db.log_event(lib, "set_search", query=query, results=len(entries), new=new)
+    return new
+
+
+def receive_read(lib, video_id: str, body: dict) -> str:
+    """A found set's tracklist: kept if it has enough songs (and scored), else dropped for good."""
+    if body.get("retry"):                                   # YouTube refusing for now: read it later
+        with lib:
+            lib.execute("UPDATE set_candidates SET state = 'unread' WHERE video_id = ?", (video_id,))
+        return "unread"
+    if body.get("error"):
+        state, lines = "failed", []
+    else:
+        lines = body.get("lines") or []
+        songs = sum(1 for ln in lines if not ln.get("is_id") and ln.get("artist") and ln.get("title"))
+        state = "read" if songs >= CFG["min_lines"] else "no_tracklist"
+    with lib:
+        lib.execute("UPDATE set_candidates SET state = ?, read_at = datetime('now'), title = coalesce(?, title),"
+                    " channel = coalesce(?, channel), duration_s = coalesce(?, duration_s), tracklist = ?, details = ?,"
+                    " lines = ?, error = ? WHERE video_id = ?",
+                    (state, body.get("title"), body.get("channel"), body.get("duration"), body.get("source"),
+                     json.dumps(body.get("details") or {}), json.dumps(lines) if state == "read" else None,
+                     (body.get("error") or "")[:300] or None, video_id))
+    if state == "read":
+        parts = score(known(lib), lines)
+        db.log_event(lib, "set_suggested", video_id=video_id, shown=shown(parts),
+                     **{k: parts[k] for k in ("songs", "artist_lines", "disliked", "finds", "artists", "fits")})
+    else:
+        db.log_event(lib, "set_unsuitable", video_id=video_id, state=state, error=(body.get("error") or "")[:200] or None)
+    return state
+
+
+def do(item: dict, proxy: str | None = None) -> dict:
+    """Carry out a claimed item: the body to send back."""
+    if item["kind"] == "search":
+        return {"query": item["query"], "entries": search(item["query"], item["results"], proxy)}
+    try:
+        return read(item["url"], proxy)
+    except Exception as e:  # noqa: BLE001 — yt-dlp raises many kinds
+        from .analysis import refusal
+        return {"error": str(e)[:300], "retry": refusal(str(e)) == "blocked"}
+
+
+def receive(lib, item: dict, body: dict) -> None:
+    if item["kind"] == "search":
+        receive_search(lib, item["query"], body.get("entries") or [])
+    else:
+        receive_read(lib, item["video_id"], body)
+
+
+_LOCAL = {"thread": None}
+
+
+def run_local() -> None:
+    """Local mode (no PC worker): do the waiting work here, paced, in a background thread."""
+    t = _LOCAL["thread"]
+    if t is not None and t.is_alive():
+        return
+
+    def loop():
+        lib = db.connect_library()
+        while (item := claim(lib)) is not None:
+            try:
+                receive(lib, item, do(item))
+            except Exception as e:  # noqa: BLE001
+                db.log_event(lib, "set_search_failed", item=item, error=str(e)[:200])
+                if item["kind"] == "search":
+                    with lib:
+                        lib.execute("UPDATE set_searches SET state = 'done', ran_at = datetime('now') WHERE query = ?",
+                                    (item["query"],))
+            time.sleep(CONFIG["pool"]["download_delay_seconds"])
+    _LOCAL["thread"] = threading.Thread(target=loop, daemon=True, name="set-suggest")
+    _LOCAL["thread"].start()
+
+
+# --- the list in the app --------------------------------------------------------------------
+
+def suggestions(lib, limit: int | None = None) -> dict:
+    """The Suggested list: read sets that fit, best first (my songs, then artists I know)."""
+    k = known(lib)
+    taken = {r[0] for r in lib.execute("SELECT key FROM sets")}
+    items = []
+    for r in lib.execute("SELECT * FROM set_candidates WHERE state = 'read'"):
+        if r["video_id"] in taken:
+            continue
+        parts = score(k, json.loads(r["lines"] or "[]"))
+        if not shown(parts):
+            continue
+        items.append({"video_id": r["video_id"], "title": r["title"], "channel": r["channel"],
+                      "duration_s": r["duration_s"], "url": f"https://www.youtube.com/watch?v={r['video_id']}",
+                      "image": f"https://i.ytimg.com/vi/{r['video_id']}/mqdefault.jpg", "tracklist": r["tracklist"],
+                      "lines": len(json.loads(r["lines"] or "[]")), **parts})
+    items.sort(key=lambda x: (-x["songs"], -x["rest"], -x["artists"], x["video_id"]))
+    counts = dict(lib.execute("SELECT state, count(*) FROM set_candidates GROUP BY state").fetchall())
+    queued = lib.execute("SELECT count(*) FROM set_searches WHERE state IN ('queued', 'claimed')").fetchone()[0]
+    return {"items": items[: limit or CFG["shown"]], "searching": bool(queued or counts.get("unread") or counts.get("claimed")),
+            "read": counts.get("read", 0) + counts.get("added", 0) + counts.get("dismissed", 0)}
+
+
+def add(lib, video_id: str) -> int:
+    """Add a suggested set: a normal set (§20.11) with the tracklist already read; returns its playlist."""
+    from . import sets
+
+    r = lib.execute("SELECT * FROM set_candidates WHERE video_id = ?", (video_id,)).fetchone()
+    if r is None:
+        raise KeyError(video_id)
+    existing = lib.execute("SELECT playlist_id FROM sets WHERE key = ?", (video_id,)).fetchone()
+    if existing:
+        pid = existing[0]
+    else:
+        pid = sets.create(lib, f"https://www.youtube.com/watch?v={video_id}")
+        if r["lines"]:
+            lines = [sets.Line(start_s=ln.get("start_s"), raw=ln.get("raw") or "", artist=ln.get("artist") or "",
+                               title=ln.get("title") or "", is_id=bool(ln.get("is_id")),
+                               together=bool(ln.get("together"))) for ln in json.loads(r["lines"])]
+            sets.save_lines(lib, pid, lines, r["tracklist"] or "comment", json.loads(r["details"] or "{}"))
+    with lib:
+        lib.execute("UPDATE set_candidates SET state = 'added', playlist_id = ? WHERE video_id = ?", (pid, video_id))
+    parts = score(known(lib), json.loads(r["lines"] or "[]"))
+    db.log_event(lib, "set_suggestion_added", video_id=video_id, playlist_id=pid, songs=parts["songs"],
+                 artist_lines=parts["artist_lines"])
+    return pid
+
+
+def dismiss(lib, video_id: str) -> None:
+    with lib:
+        n = lib.execute("UPDATE set_candidates SET state = 'dismissed' WHERE video_id = ?", (video_id,)).rowcount
+    if n:
+        db.log_event(lib, "set_dismissed", video_id=video_id)

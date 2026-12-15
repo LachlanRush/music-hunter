@@ -608,6 +608,9 @@ def run_worker(server: str, once: bool = False, http=None, local=None) -> int:
     if not once:                                     # playlist songs' 256 kbps copies alongside the analysis
         threads.append(threading.Thread(target=_quality_loop, args=(session(), base, local, shared), daemon=True,
                                         name="quality"))
+    if not once and CONFIG.get("set_suggest", {}).get("enabled"):     # suggested DJ sets' searches (§20.13)
+        threads.append(threading.Thread(target=_setfind_loop, args=(session(), base, shared), daemon=True,
+                                        name="setfind"))
     if not once and hasattr(local, "vocals_later") and local.folder:   # vocals measured after each track is sent
         later = VocalsLater(local.folder / "vocals", session(), base)
         local.vocals_later = later.add
@@ -755,6 +758,45 @@ def _grid_one(http, base: str, local) -> float:
         return 30
     finally:
         f.unlink(missing_ok=True)
+
+
+def _setfind_loop(http, base: str, shared: dict) -> None:
+    """Suggested DJ sets (§20.13): the app's searches and reads, through PIA when it's set up (so my home address
+    isn't spent on them), taking turns with that address's downloads at its pace."""
+    lane = next((x for x in lanes() if x["name"] == "pia"), HOME)
+    while True:
+        try:
+            pause = _setfind_one(http, base, lane)
+        except Exception as e:  # noqa: BLE001 — never stops the worker
+            print(f"  set search: {str(e)[:120]}", flush=True)
+            pause = 300
+        if pause == 0:
+            shared["last_work"] = time.monotonic()
+        time.sleep(pause or 1)
+
+
+def _setfind_one(http, base: str, lane: dict) -> float:
+    """One search or read. Returns seconds to wait before asking again (0: straight away)."""
+    from . import set_suggest
+
+    try:
+        r = http.post(f"{base}/setfind/claim", timeout=60)
+    except requests.RequestException:
+        return 60
+    if r.status_code == 404:
+        return 3600                                      # an app that doesn't do this yet
+    if r.status_code == 204:
+        return 300
+    r.raise_for_status()
+    item = r.json()
+    result, _ = Local.paced(lane, lambda: set_suggest.do(item, lane["proxy"]))
+    _post(http, f"{base}/setfind/done", json={"item": item, "result": result})
+    what = (f"search {item['query']!r}: {len(result.get('entries') or [])} results" if item["kind"] == "search" else
+            f"set {item['video_id']}: " + (result.get("error", "")[:80] or f"{len(result.get('lines') or [])} lines"))
+    print(f"  {what} ({lane['name']})", flush=True)
+    if result.get("retry"):
+        return CFG["blocked_pause_minutes"][0] * 60
+    return 0
 
 
 def _quality_loop(http, base: str, local, shared: dict) -> None:

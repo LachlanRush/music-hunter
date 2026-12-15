@@ -230,12 +230,17 @@ def choose(info: dict) -> tuple[str | None, list[Line], dict]:
 
 # --- metadata -------------------------------------------------------------------------------
 
-def read_info(source: str, url: str, comments: bool = True) -> dict:
-    """The set's metadata through yt-dlp: title, channel, duration, thumbnail, chapters, description, comments."""
+def read_info(source: str, url: str, comments: bool = True, proxy: str | None = None) -> dict:
+    """The set's metadata through yt-dlp: title, channel, duration, thumbnail, chapters, description, comments.
+    (`proxy`: the PC worker reads suggested sets through PIA, §20.13.)"""
     import yt_dlp
 
     opts = {"quiet": True, "no_warnings": True, "skip_download": True, "noplaylist": True,
             "js_runtimes": {"node": {}}}
+    if proxy:
+        from .pool import _socks_local_dns
+        _socks_local_dns()
+        opts["proxy"] = proxy
     if source == "youtube" and comments:
         opts["getcomments"] = True
         opts["extractor_args"] = {"youtube": {"max_comments": [str(CFG["max_comments"])], "comment_sort": ["top"]}}
