@@ -117,6 +117,28 @@ esac
 
 CLASSPATH=$APP_HOME/gradle/wrapper/gradle-wrapper.jar
 
+# Music Hunter: the deploy passes JAVA_HOME=~/Android/jdk. If that isn't a JDK (moved, renamed, or removed by an
+# update), use another JDK 17-23 on this machine (Gradle 8.11 runs on up to 23; the Android plugin needs 17+):
+# ~/Android/jdk*, Android Studio's own, or the system's. Without one, the usual error below.
+mh_jdk_ok () {
+    [ -x "$1/bin/java" ] || return 1
+    mh_v=$( sed -n 's/^JAVA_VERSION="\{0,1\}\([0-9]*\).*/\1/p' "$1/release" 2>/dev/null )
+    [ -n "$mh_v" ] && [ "$mh_v" -ge 17 ] && [ "$mh_v" -le 23 ]
+}
+if [ -n "$JAVA_HOME" ] && [ ! -x "$JAVA_HOME/bin/java" ] && [ ! -x "$JAVA_HOME/jre/sh/java" ] ; then
+    for mh_c in "$JAVA_HOME"* "$HOME"/Android/jdk* "$HOME"/Android/*/jbr "$HOME"/Android/*/*/jbr \
+                "$HOME"/android-studio/jbr /opt/android-studio/jbr /opt/android-studio*/jbr \
+                "$HOME"/.local/share/JetBrains/Toolbox/apps/android-studio*/jbr \
+                /usr/lib/jvm/java-21* /usr/lib/jvm/java-17* /usr/lib/jvm/default /usr/lib/jvm/* ; do
+        if mh_jdk_ok "$mh_c" ; then
+            warn "JAVA_HOME $JAVA_HOME isn't a JDK; using $mh_c"
+            JAVA_HOME=$mh_c
+            export JAVA_HOME
+            break
+        fi
+    done
+fi
+
 
 # Determine the Java command to use to start the JVM.
 if [ -n "$JAVA_HOME" ] ; then
