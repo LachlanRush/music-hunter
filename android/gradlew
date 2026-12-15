@@ -118,27 +118,60 @@ esac
 CLASSPATH=$APP_HOME/gradle/wrapper/gradle-wrapper.jar
 
 # Music Hunter: the deploy passes JAVA_HOME=~/Android/jdk. If that isn't a JDK (moved, renamed, or removed by an
-# update), use another JDK 17-23 on this machine (Gradle 8.11 runs on up to 23; the Android plugin needs 17+):
-# ~/Android/jdk*, Android Studio's own, or the system's. Without one, the usual error below.
+# update), use another JDK 17-23 on this machine (Gradle 8.11 runs on up to 23; the Android plugin needs 17+), or,
+# with none, download Eclipse Temurin 17 (checksum checked) into ~/Android/jdk-temurin-17, found by name next time.
 mh_jdk_ok () {
     [ -x "$1/bin/java" ] || return 1
     mh_v=$( sed -n 's/^JAVA_VERSION="\{0,1\}\([0-9]*\).*/\1/p' "$1/release" 2>/dev/null )
-    [ -n "$mh_v" ] && [ "$mh_v" -ge 17 ] && [ "$mh_v" -le 23 ]
+    [ -n "$mh_v" ] || mh_v=$( "$1/bin/java" -version 2>&1 | sed -n '1s/.*version "\{0,1\}\([0-9]*\).*/\1/p' )
+    [ -n "$mh_v" ] && [ "$mh_v" -ge 17 ] 2>/dev/null && [ "$mh_v" -le 23 ]
+}
+mh_fetch_jdk () {
+    case "$( uname -s )/$( uname -m )" in
+        Linux/x86_64 | Linux/amd64 ) mh_arch=x64 ;;
+        Linux/aarch64 | Linux/arm64 ) mh_arch=aarch64 ;;
+        * ) return 1 ;;
+    esac
+    command -v curl >/dev/null 2>&1 || return 1
+    mh_api=$( curl -fsSL "https://api.adoptium.net/v3/assets/latest/17/hotspot?architecture=$mh_arch&image_type=jdk&os=linux&vendor=eclipse" ) || return 1
+    mh_url=$( printf '%s' "$mh_api" | grep -o '"link" *: *"https://[^"]*\.tar\.gz"' | head -n 1 | sed 's/.*"\(https[^"]*\)"$/\1/' )
+    mh_sum=$( printf '%s' "$mh_api" | grep -o '"checksum" *: *"[0-9a-f]\{64\}"' | head -n 1 | grep -o '[0-9a-f]\{64\}' )
+    [ -n "$mh_url" ] && [ -n "$mh_sum" ] || return 1
+    mh_dest=$HOME/Android/jdk-temurin-17
+    mh_tmp=$HOME/Android/.jdk-download.$$
+    rm -rf "$mh_tmp" && mkdir -p "$mh_tmp/jdk" || return 1
+    warn "Downloading Eclipse Temurin 17 into $mh_dest"
+    if curl -fsSL -o "$mh_tmp/jdk.tar.gz" "$mh_url" \
+        && [ "$( sha256sum "$mh_tmp/jdk.tar.gz" | cut -d ' ' -f 1 )" = "$mh_sum" ] \
+        && tar -xzf "$mh_tmp/jdk.tar.gz" -C "$mh_tmp/jdk" --strip-components=1 \
+        && mh_jdk_ok "$mh_tmp/jdk" && rm -rf "$mh_dest" && mv "$mh_tmp/jdk" "$mh_dest" ; then
+        rm -rf "$mh_tmp"
+        return 0
+    fi
+    rm -rf "$mh_tmp"
+    warn "Couldn't download a JDK"
+    return 1
 }
 if [ -n "$JAVA_HOME" ] && [ ! -x "$JAVA_HOME/bin/java" ] && [ ! -x "$JAVA_HOME/jre/sh/java" ] ; then
+    mh_path_java=$( command -v java 2>/dev/null ) && mh_path_java=$( readlink -f "$mh_path_java" 2>/dev/null ) \
+        && mh_path_java=${mh_path_java%/bin/java}
+    mh_found=
     for mh_c in "$JAVA_HOME"* "$HOME"/Android/jdk* "$HOME"/Android/*/jbr "$HOME"/Android/*/*/jbr \
-                "$HOME"/android-studio/jbr /opt/android-studio/jbr /opt/android-studio*/jbr \
-                "$HOME"/.local/share/JetBrains/Toolbox/apps/android-studio*/jbr \
-                /usr/lib/jvm/java-21* /usr/lib/jvm/java-17* /usr/lib/jvm/default /usr/lib/jvm/* ; do
-        if mh_jdk_ok "$mh_c" ; then
-            warn "JAVA_HOME $JAVA_HOME isn't a JDK; using $mh_c"
-            JAVA_HOME=$mh_c
-            export JAVA_HOME
-            break
-        fi
+                "$HOME"/android-studio/jbr /opt/android-studio*/jbr /opt/android-studio/jbr \
+                "$HOME"/.local/share/JetBrains/Toolbox/apps/*/jbr "$HOME"/.local/share/JetBrains/*/jbr \
+                "$HOME"/.jdks/* "$HOME"/.gradle/jdks/* "$HOME"/.gradle/jdks/*/* \
+                "$HOME"/.sdkman/candidates/java/* "$HOME"/.asdf/installs/java/* "$HOME"/.local/share/mise/installs/java/* \
+                ${mh_path_java:+"$mh_path_java"} \
+                /usr/lib/jvm/java-21* /usr/lib/jvm/java-17* /usr/lib/jvm/default /usr/lib/jvm/* /opt/*jdk* /usr/local/*jdk* ; do
+        if mh_jdk_ok "$mh_c" ; then mh_found=$mh_c ; break ; fi
     done
+    if [ -z "$mh_found" ] && mh_fetch_jdk ; then mh_found=$HOME/Android/jdk-temurin-17 ; fi
+    if [ -n "$mh_found" ] ; then
+        warn "JAVA_HOME $JAVA_HOME isn't a JDK; using $mh_found"
+        JAVA_HOME=$mh_found
+        export JAVA_HOME
+    fi
 fi
-
 
 # Determine the Java command to use to start the JVM.
 if [ -n "$JAVA_HOME" ] ; then
