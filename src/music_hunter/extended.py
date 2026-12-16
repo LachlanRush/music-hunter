@@ -30,9 +30,10 @@ OFFICIAL = {"ATV", "OMV"}
 def due_upgrade(lib) -> list[int]:
     """Playlist songs that only got the ~130 kbps file (format 141 isn't offered for their video), not checked yet."""
     return [r[0] for r in lib.execute(
-        "SELECT DISTINCT t.id FROM playlist_tracks pt JOIN tracks t ON t.id = pt.track_id"
+        "SELECT DISTINCT t.id FROM tracks t"
         " JOIN track_embeddings e ON e.track_id = t.id"
-        " WHERE t.file_path IS NOT NULL AND t.video_id IS NOT NULL AND t.quality = 1 AND t.quality_tried_at IS NOT NULL"
+        " WHERE t.id IN " + db.KEEPERS + " AND t.file_path IS NOT NULL AND t.video_id IS NOT NULL AND t.quality = 1"
+        " AND t.quality_tried_at IS NOT NULL"
         " AND t.upgrade_checked_at IS NULL ORDER BY t.id")]
 
 
@@ -55,9 +56,10 @@ def find_official(yt, artist: str, title: str, duration_s: float | None, video_i
 def due(lib) -> list[int]:
     """Playlist songs not checked yet (with audio, a YouTube video and a fingerprint)."""
     return [r[0] for r in lib.execute(
-        "SELECT DISTINCT t.id FROM playlist_tracks pt JOIN tracks t ON t.id = pt.track_id"
+        "SELECT DISTINCT t.id FROM tracks t"
         " JOIN track_embeddings e ON e.track_id = t.id"
-        " WHERE t.file_path IS NOT NULL AND t.video_id IS NOT NULL AND t.extended_checked_at IS NULL ORDER BY t.id")]
+        " WHERE t.id IN " + db.KEEPERS + " AND t.file_path IS NOT NULL AND t.video_id IS NOT NULL"
+        " AND t.extended_checked_at IS NULL ORDER BY t.id")]
 
 
 def find_candidate(yt, artist: str, title: str, duration_s: float | None):

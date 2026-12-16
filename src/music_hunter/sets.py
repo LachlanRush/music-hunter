@@ -148,7 +148,17 @@ def parse_line(text: str) -> Line | None:
         return None
     artist, title = (p.strip(" \"'“”") for p in parts)
     title = _UNRELEASED.sub("", title).strip()
-    return Line(start, raw, artist, title, _is_unknown(artist) or _is_unknown(title), together, extra)
+    is_id = _is_unknown(artist) or _is_unknown(title)
+    # A white label: "Unknown - Untitled A [STE001]" is a real record, found by its catalogue number (thread #91)
+    if _anonymous(artist) and not _is_unknown(title) and names._CATALOGUE.match(extra.get("label", "")):
+        extra["catalogue"] = extra["label"]
+        is_id = False
+    return Line(start, raw, artist, title, is_id, together, extra)
+
+
+def _anonymous(artist: str) -> bool:
+    """An artist line that names nobody: "Unknown", "Unknown Artist", "ID"."""
+    return _is_unknown(artist) or names.fold(artist) in {"unknown artist", "unknown artists", "various", "various artists"}
 
 
 def parse(text: str, need_time: bool = False) -> list[Line]:
@@ -256,10 +266,13 @@ def read_info(source: str, url: str, comments: bool = True, proxy: str | None = 
 
 # --- finding songs --------------------------------------------------------------------------
 
-def find_song(yt, artist: str, title: str):
+def find_song(yt, artist: str, title: str, catalogue: str | None = None):
     """The song on YouTube Music by name, without a length check (songs in a mix are cut short): an extended version
     when there is one. Tries "Artist - Title" and, failing that, the other way round (some lists are "Title - Artist").
+    A white label ("Unknown - Untitled A [STE001]") is looked for among uploads by its title and catalogue number.
     Returns (Item, None) or (None, reason)."""
+    if catalogue and _anonymous(artist or ""):
+        return _find_white_label(yt, title, catalogue)
     for a, t in ((artist, title), (title, artist)):
         target = names.song(a, t)
         if not target.title or not target.artists:
@@ -274,6 +287,21 @@ def find_song(yt, artist: str, title: str):
             ext = [r for r in same if names.song(r.artist, r.title).is_extended]
             return (ext or same)[0], None
     return None, "not on YouTube Music under this artist and title"
+
+
+def _find_white_label(yt, title: str, catalogue: str):
+    """An upload whose video title holds both the title and the catalogue number, as whole words (thread #91:
+    "Unknown ─ Untitled A [STE001]" on soundBots' channel)."""
+    finder = getattr(yt, "search_video_titles", None)
+    if finder is None:
+        return None, "not on YouTube Music under this title and catalogue number"
+    words = lambda text: f" {names.fold(text)} "
+    cat, t = words(catalogue), words(title)
+    for raw, it in finder(f"{title} {catalogue}"):
+        if it.video_id and cat in words(raw) and t in words(raw):
+            from .sources import Item
+            return Item("Unknown", f"{title} [{catalogue}]", it.duration_s, it.video_id, kind=it.kind), None
+    return None, "not on YouTube Music under this title and catalogue number"
 
 
 # --- sound check ----------------------------------------------------------------------------
@@ -467,6 +495,14 @@ def run(conn: sqlite3.Connection, playlist_id: int, progress=None, pasted: str |
                          comments=len(info["comments"]), chapters=len(info["chapters"]))
         s = dict(conn.execute("SELECT * FROM sets WHERE playlist_id = ?", (playlist_id,)).fetchone())
 
+    # Lines read as IDs before the parser knew white labels by catalogue number (thread #91) are looked for now
+    for r in conn.execute("SELECT position, raw FROM set_lines WHERE playlist_id = ? AND status = 'id'",
+                          (playlist_id,)).fetchall():
+        again = parse_line(r["raw"])
+        if again is not None and not again.is_id:
+            with conn:
+                conn.execute("UPDATE set_lines SET status = 'pending', artist = ?, title = ? WHERE playlist_id = ?"
+                             " AND position = ?", (again.artist, again.title, playlist_id, r["position"]))
     pending = [dict(r) for r in conn.execute("SELECT * FROM set_lines WHERE playlist_id = ? AND status = 'pending'"
                                              " ORDER BY position", (playlist_id,))]
     total = len(pending) + 1
@@ -499,11 +535,19 @@ def run(conn: sqlite3.Connection, playlist_id: int, progress=None, pasted: str |
     for i, ln in enumerate(pending, start=1):
         name = f"{ln['artist']} – {ln['title']}"
         report(i, total, name)
-        yt = yt or YouTubeMusic()
-        try:
-            best, reason = find_song(yt, ln["artist"], ln["title"])
-        except Exception as e:
-            best, reason = None, f"search failed ({str(e)[:120]})"
+        parsed = parse_line(ln["raw"])
+        hint = json.loads(ln["hint"]) if ln.get("hint") else None
+        if hint and hint.get("v"):                 # already found on YouTube Music when it was suggested (§20.13)
+            from .sources import Item
+            best, reason = Item(hint.get("a") or ln["artist"] or "", hint.get("t") or ln["title"] or "", None,
+                                hint["v"]), None
+        else:
+            yt = yt or YouTubeMusic()
+            try:
+                best, reason = find_song(yt, ln["artist"], ln["title"],
+                                         parsed.extra.get("catalogue") if parsed else None)
+            except Exception as e:
+                best, reason = None, f"search failed ({str(e)[:120]})"
         if best is None:
             _line(conn, playlist_id, ln["position"], "not_found", reason)
             out["failures"].append({"artist": ln["artist"], "title": ln["title"], "reason": reason})
@@ -544,6 +588,25 @@ def run(conn: sqlite3.Connection, playlist_id: int, progress=None, pasted: str |
     return out
 
 
+def requeue_new_finds(conn: sqlite3.Connection) -> list[int]:
+    """At start-up: a set with lines read as IDs that the parser can now look for (white labels by catalogue number,
+    thread #91) gets its job run again, so those songs are found without a tap on Try again."""
+    from . import jobs
+    queued = []
+    for pid in [r[0] for r in conn.execute("SELECT DISTINCT playlist_id FROM set_lines WHERE status = 'id'")]:
+        raws = [r[0] for r in conn.execute("SELECT raw FROM set_lines WHERE playlist_id = ? AND status = 'id'", (pid,))]
+        if not any((ln := parse_line(raw)) is not None and not ln.is_id for raw in raws):
+            continue
+        if conn.execute("SELECT 1 FROM jobs WHERE playlist_id = ? AND state IN ('queued', 'running')",
+                        (pid,)).fetchone():
+            continue
+        jobs.enqueue(conn, "set", pid)
+        queued.append(pid)
+    if queued:
+        db.log_event(conn, "set_white_labels_requeued", playlists=queued)
+    return queued
+
+
 def _line(conn, playlist_id: int, position: int, status: str, reason: str | None, track_id: int | None = None) -> None:
     with conn:
         conn.execute("UPDATE set_lines SET status = ?, reason = ?, track_id = ? WHERE playlist_id = ? AND position = ?",
@@ -579,6 +642,7 @@ def view(conn: sqlite3.Connection, playlist_id: int) -> dict | None:
                       "raw": r["raw"], "artist": r["artist"], "title": r["title"], "status": r["status"],
                       "reason": r["reason"], "track_id": r["track_id"], "similarity": r["similarity"],
                       "heard": r["similarity"] is not None and r["similarity"] >= CFG["sound_check"],
+                      "unreleased": bool((parse_line(r["raw"]) or Line(None, "")).extra.get("unreleased")),
                       "suggestion": json.loads(r["suggestion"]) if r["suggestion"] else None})
     return {"source": s["source"], "url": s["url"], "title": s["title"], "channel": s["channel"],
             "duration_s": s["duration_s"], "track_id": s["track_id"] if s["file_path"] else None,

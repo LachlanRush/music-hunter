@@ -182,6 +182,110 @@ def shown(parts: dict) -> bool:
     return parts["songs"] > 0 or parts["artist_lines"] >= CFG["min_artist_lines"]
 
 
+# --- on YouTube Music? (thread #91) ---------------------------------------------------------
+# A set whose tracklist is full of IDs, unreleased songs or songs YouTube Music doesn't have isn't worth suggesting
+# (DART & Kyle Starkey at Paradise City: 13 of 20 found). Each line is looked for as a set's song would be
+# (sets.find_song: searches only, nothing downloaded) before the set is shown; it needs `min_found` of its lines.
+
+def _missing_in_text(lines: list[dict]) -> int:
+    """Lines the tracklist itself says won't be found: IDs, and songs marked unreleased / forthcoming / dub plate."""
+    from . import sets
+
+    n = 0
+    for ln in lines:
+        artist, title, is_id, unreleased = _read(ln)
+        if is_id or unreleased or not artist or not title:
+            n += 1
+    return n
+
+
+def _read(ln: dict):
+    """A stored tracklist line read with today's parser (it may know more than when it was stored, e.g. white
+    labels by catalogue number): artist, title, is it an ID, is it marked unreleased."""
+    from . import sets
+
+    parsed = sets.parse_line(ln.get("raw") or "")
+    if parsed is None:
+        return ln.get("artist"), ln.get("title"), bool(ln.get("is_id")), False
+    return parsed.artist, parsed.title, parsed.is_id, bool(parsed.extra.get("unreleased"))
+
+
+def check_one(lib, yt) -> bool:
+    """Look for the songs of the best-fitting suggestion not checked yet. False when there's none."""
+    from . import priority, sets
+
+    k = known(lib)
+    best = None
+    for r in lib.execute("SELECT video_id, lines FROM set_candidates WHERE state = 'read' AND checked_at IS NULL"):
+        ls = json.loads(r["lines"] or "[]")
+        parts = score(k, ls)
+        if shown(parts):
+            key = (parts["songs"], parts["rest"], parts["artists"])
+            if best is None or key > best[0]:
+                best = (key, r["video_id"], ls)
+    if best is None:
+        return False
+    _, video_id, ls = best
+    total = len(ls)
+    gaps = _missing_in_text(ls)
+    if total == 0 or (total - gaps) / total < CFG["min_found"]:   # too many IDs and unreleased songs to bother
+        with lib:
+            lib.execute("UPDATE set_candidates SET found = ?, checked_at = datetime('now') WHERE video_id = ?",
+                        (total - gaps, video_id))
+        db.log_event(lib, "set_checked", video_id=video_id, found=total - gaps, total=total, searched=False)
+        return True
+    checked = []
+    for ln in ls:
+        hit = None
+        artist, title, is_id, unreleased = _read(ln)
+        if not is_id and not unreleased and artist and title:
+            parsed = sets.parse_line(ln.get("raw") or "")
+            priority.yield_to_player()
+            try:
+                item, _ = sets.find_song(yt, artist, title, parsed.extra.get("catalogue") if parsed else None)
+            except Exception as e:  # noqa: BLE001 — a failed search: stop; the next maintenance pass tries again
+                db.log_event(lib, "set_check_failed", video_id=video_id, error=str(e)[:200])
+                return False
+            if item is not None:
+                hit = {"v": item.video_id, "a": item.artist, "t": item.title}
+        checked.append(hit)
+    found = sum(1 for h in checked if h)
+    with lib:
+        lib.execute("UPDATE set_candidates SET checked = ?, found = ?, checked_at = datetime('now') WHERE video_id = ?",
+                    (json.dumps(checked), found, video_id))
+    db.log_event(lib, "set_checked", video_id=video_id, found=found, total=total, searched=True)
+    return True
+
+
+def fits_youtube(found, total) -> bool:
+    return bool(total) and found is not None and found / total >= CFG["min_found"]
+
+
+_CHECKS = {"thread": None}
+
+
+def run_checks() -> None:
+    """Check suggestions waiting for it, here on the Pi (searches, as pulls do), in a background thread."""
+    t = _CHECKS["thread"]
+    if t is not None and t.is_alive() or not CFG["enabled"]:
+        return
+
+    def loop():
+        from .sources import YouTubeMusic
+
+        lib = db.connect_library()
+        yt = None
+        try:
+            while True:
+                yt = yt or YouTubeMusic()
+                if not check_one(lib, yt):
+                    break
+        except Exception as e:  # noqa: BLE001 — the next maintenance pass tries again
+            db.log_event(lib, "set_check_failed", error=str(e)[:200])
+    _CHECKS["thread"] = threading.Thread(target=loop, daemon=True, name="set-check")
+    _CHECKS["thread"].start()
+
+
 # --- planning the searches ------------------------------------------------------------------
 
 def _artist_names(artist: str) -> list[str]:
@@ -423,6 +527,7 @@ def run_local() -> None:
                         lib.execute("UPDATE set_searches SET state = 'done', ran_at = datetime('now') WHERE query = ?",
                                     (item["query"],))
             time.sleep(CONFIG["pool"]["download_delay_seconds"])
+        run_checks()
     _LOCAL["thread"] = threading.Thread(target=loop, daemon=True, name="set-suggest")
     _LOCAL["thread"].start()
 
@@ -437,19 +542,23 @@ def suggestions(lib, limit: int | None = None) -> dict:
     for r in lib.execute("SELECT * FROM set_candidates WHERE state = 'read'"):
         if r["video_id"] in taken:
             continue
-        parts = score(k, json.loads(r["lines"] or "[]"))
+        ls = json.loads(r["lines"] or "[]")
+        parts = score(k, ls)
         if not shown(parts):
+            continue
+        if not fits_youtube(r["found"], len(ls)):         # not checked yet, or too much missing (thread #91)
             continue
         items.append({"video_id": r["video_id"], "title": r["title"], "channel": r["channel"],
                       "duration_s": r["duration_s"], "url": f"https://www.youtube.com/watch?v={r['video_id']}",
                       "image": f"https://i.ytimg.com/vi/{r['video_id']}/mqdefault.jpg", "tracklist": r["tracklist"],
-                      "lines": len(json.loads(r["lines"] or "[]")), **parts})
+                      "lines": len(ls), "found": r["found"], **parts})
     items.sort(key=lambda x: (-x["songs"], -x["rest"], -x["artists"], x["video_id"]))
     counts = dict(lib.execute("SELECT state, count(*) FROM set_candidates GROUP BY state").fetchall())
     queued = lib.execute("SELECT count(*) FROM set_searches WHERE state IN ('queued', 'claimed')").fetchone()[0]
     show = CFG["shown"]
     # A few spares beyond those shown, so a dismissed one is replaced at once (thread #87).
-    return {"items": items[: limit or show + CFG.get("spare", 5)], "show": show, "searching": bool(queued or counts.get("unread") or counts.get("claimed")),
+    return {"items": items[: limit or show + CFG.get("spare", 5)], "show": show, "searching": bool(queued or counts.get("unread") or counts.get("claimed")
+                                            or (_CHECKS["thread"] is not None and _CHECKS["thread"].is_alive())),
             "read": counts.get("read", 0) + counts.get("added", 0) + counts.get("dismissed", 0)}
 
 
@@ -470,6 +579,12 @@ def add(lib, video_id: str) -> int:
                                title=ln.get("title") or "", is_id=bool(ln.get("is_id")),
                                together=bool(ln.get("together"))) for ln in json.loads(r["lines"])]
             sets.save_lines(lib, pid, lines, r["tracklist"] or "comment", json.loads(r["details"] or "{}"))
+            hints = json.loads(r["checked"] or "[]")       # songs already found on YouTube Music: not searched again
+            with lib:
+                for i, h in enumerate(hints):
+                    if h:
+                        lib.execute("UPDATE set_lines SET hint = ? WHERE playlist_id = ? AND position = ?"
+                                    " AND status = 'pending'", (json.dumps(h), pid, i))
     with lib:
         lib.execute("UPDATE set_candidates SET state = 'added', playlist_id = ? WHERE video_id = ?", (pid, video_id))
     parts = score(known(lib), json.loads(r["lines"] or "[]"))

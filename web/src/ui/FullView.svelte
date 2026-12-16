@@ -8,6 +8,7 @@
   import { playlistModel } from "../core/library";
   import { go } from "../core/router";
   import Marquee from "./Marquee.svelte";
+  import Skip from "./Skip.svelte";
   import { CHEVRON, MINUS, NEXT, PAUSE, PLAY, PLUS, PREV, SHUFFLE } from "./icons";
   import { eqEdit, menuAt, sheet } from "./overlay";
 
@@ -194,13 +195,17 @@
         <span>{fmt($s.d)}</span>
       </div>
       <div class="np-controls">
-        {#if finding}<span></span>{:else}
+        {#if finding || $s.skip}<span></span>{:else}
           <button class="round" class:on={$s.shuffle} aria-label="Shuffle" onclick={() => player.setShuffle(!$s.shuffle)}>
             <svg viewBox="0 0 24 24"><path d={SHUFFLE}/></svg></button>{/if}
+        {#if $s.skip}<Skip dir={-1} />{:else}
         <button class="round" aria-label="Previous" onclick={() => step(-1)}><svg viewBox="0 0 24 24"><path d={PREV}/></svg></button>
+        {/if}
         <button class="round primary" class:loading={$s.loading} aria-label={$s.playing ? "Pause" : "Play"}
                 onclick={() => player.toggle()}><svg viewBox="0 0 24 24"><path d={$s.playing ? PAUSE : PLAY}/></svg></button>
+        {#if $s.skip}<Skip dir={1} />{:else}
         <button class="round" aria-label="Next" onclick={() => step(1)}><svg viewBox="0 0 24 24"><path d={NEXT}/></svg></button>
+        {/if}
         <span></span>
       </div>
     </div>

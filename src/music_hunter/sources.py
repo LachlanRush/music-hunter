@@ -116,6 +116,12 @@ class YouTubeMusic:
             out.append(it)
         return out
 
+    def search_video_titles(self, query: str) -> list[tuple[str, Item]]:
+        """Videos with their titles as uploaded (a white label's "Unknown ─ Untitled A [STE001]"; sets.py)."""
+        _pause()
+        results = self.stats.timed(self.api.search, query, filter="videos", limit=CFG["yt_search_limit"])
+        return [(r.get("title") or "", self._item(r)) for r in results[:CFG["yt_search_limit"]] if r.get("videoId")]
+
     def radio(self, video_id: str) -> list[Item]:
         """Radio for a seed, excluding the seed itself, capped at ytmusic_radio_limit."""
         _pause()

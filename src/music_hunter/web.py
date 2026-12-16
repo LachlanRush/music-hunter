@@ -119,6 +119,11 @@ async def lifespan(app):
             session_worker(p["id"]).start_if_needed()
     threading.Thread(target=resume_sessions, daemon=True, name="resume-sessions").start()
     jobs.requeue_interrupted(conn)                  # v5: a job cut off by a restart runs again (jobs are re-runnable)
+    try:
+        from . import sets as sets_mod
+        sets_mod.requeue_new_finds(conn)            # ID lines now readable as white labels (thread #91)
+    except Exception as e:  # noqa: BLE001 — never block start-up
+        db.log_event(conn, "set_requeue_failed", error=str(e)[:200])
     threading.Thread(target=_maintenance, daemon=True, name="maintenance").start()
     from . import rekordbox
     if CONFIG.get("grid", {}).get("enabled", True):
@@ -1307,6 +1312,7 @@ def _maintenance() -> None:
                 db.log_event(lib, "pc_wake", reason="sets", problem=analysis.wake())
             if CONFIG["worker"]["mode"] != "remote" and set_suggest.waiting(lib):
                 set_suggest.run_local()
+            set_suggest.run_checks()
             # Playlist tracks due for their M4A (SPEC.md §19): the PC only wakes for work.
             if CONFIG["worker"]["mode"] == "remote" and analysis.quality_waiting(lib) \
                     and not analysis.worker_connected(lib):
@@ -1617,6 +1623,8 @@ def setfind_done(body: dict) -> dict:
     if item.get("kind") not in ("search", "read"):
         raise HTTPException(400, "Unknown item")
     set_suggest.receive(db.connect_library(), item, result)
+    if item["kind"] == "read":
+        set_suggest.run_checks()                 # its songs looked for on YouTube Music before it's shown (#91)
     return {"ok": True}
 
 

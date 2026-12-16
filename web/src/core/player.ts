@@ -35,6 +35,7 @@ export interface PlayerState {
   nextTrack: Track | null;
   vote: number | null;   // Find music: the − (1) or + (3) lit for the pick on air
   canBack: boolean;
+  skip: boolean;         // a DJ set's own file is playing: back / forward 10 s instead of previous / next (#91)
 }
 
 export interface Hooks {
@@ -50,11 +51,14 @@ const defaultHooks: Hooks = {
   notice: () => {},
 };
 
+/** Back / forward this far in a DJ set (thread #91). */
+export const SKIP_S = 10;
+
 const meta = (t: Track) => ({title: t.title, artist: t.artist, art: t.art});
 
 const EMPTY: PlayerState = {
   source: null, track: null, pos: -1, length: 0, playing: false, loading: false, t: 0, d: 0, rate: 1, note: "",
-  shuffle: false, prevTrack: null, nextTrack: null, vote: null, canBack: false,
+  shuffle: false, prevTrack: null, nextTrack: null, vote: null, canBack: false, skip: false,
 };
 
 export class Player {
@@ -284,6 +288,14 @@ export class Player {
 
   seek(seconds: number): void {
     if (this.pos >= 0 || this.fm) this.engine.seek(seconds);
+  }
+
+  /** Back or forward a few seconds in a DJ set, like a podcast player (thread #91). */
+  skipBy(seconds: number): void {
+    if (!this.inSetFile()) return;
+    const end = this.engine.duration || this.setInfo?.duration_s || Infinity;
+    this.engine.seek(Math.max(0, Math.min(this.engine.time + seconds, end - 1)));
+    this.publish();
   }
 
   /** Shuffle on or off: the song playing stays, the rest is reshuffled (or put back in order). */
@@ -564,6 +576,7 @@ export class Player {
   }
 
   private votesShown: number | null | undefined;
+  private skipShown = false;
 
   /** The song's length as it plays: the engine's once it knows, else the song's own over the copy's rate (a stretched
    *  copy is shorter or longer), so the slider doesn't shift when the engine's figure arrives. */
@@ -574,6 +587,8 @@ export class Player {
   private publish(extra: Partial<PlayerState> = {}): void {
     const v = this.fm ? this.fm.vote() ?? 0 : null;
     if (v !== this.votesShown) { this.votesShown = v; this.engine.setVotes?.(v); }
+    const skip = !this.fm && this.inSetFile();
+    if (skip !== this.skipShown) { this.skipShown = skip; this.engine.setSkip?.(skip ? SKIP_S : 0); this.mediaHandlers(); }
     if (this.fm) return this.publishFind(extra);
     const t = this.pos >= 0 ? this.queue[this.pos] : null;
     const f = t ? this.inSet(this.fresh(t), extra.t ?? this.held?.t ?? this.engine.time) : null;
@@ -589,7 +604,7 @@ export class Player {
       t: extra.t ?? this.held?.t ?? this.engine.time, d: extra.d ?? this.held?.d ?? this.length(f),
       rate: this.tempo.loaded, note, shuffle: this.shuffle,
       prevTrack: this.queue[this.pos - 1] ?? null, nextTrack: this.queue[this.pos + 1] ?? null,
-      vote: null, canBack: this.pos > 0,
+      vote: null, canBack: this.pos > 0, skip: this.inSetFile(),
     });
   }
 
@@ -620,7 +635,7 @@ export class Player {
       t: extra.t ?? this.held?.t ?? this.engine.time, d: extra.d ?? this.held?.d ?? this.length(f),
       rate: this.tempo.loaded, note, shuffle: false,
       prevTrack: older ? asTrack(older) : null, nextTrack: newer ? asTrack(newer) : null,
-      vote: fm.vote(), canBack: fm.canBack(),
+      vote: fm.vote(), canBack: fm.canBack(), skip: false,
     });
   }
 
@@ -637,8 +652,14 @@ export class Player {
     const ms = navigator.mediaSession;
     ms.setActionHandler("play", () => this.toggle());
     ms.setActionHandler("pause", () => this.toggle());
-    ms.setActionHandler("nexttrack", () => this.next());
-    ms.setActionHandler("previoustrack", () => this.prev());
+    // A DJ set: back / forward 10 s on the lock screen, like a podcast (#91); else previous / next
+    const skip = this.skipShown;
+    ms.setActionHandler("nexttrack", skip ? null : () => this.next());
+    ms.setActionHandler("previoustrack", skip ? null : () => this.prev());
+    try {
+      ms.setActionHandler("seekbackward", skip ? (d) => this.skipBy(-(d.seekOffset || SKIP_S)) : null);
+      ms.setActionHandler("seekforward", skip ? (d) => this.skipBy(d.seekOffset || SKIP_S) : null);
+    } catch { /* old browsers */ }
     try { ms.setActionHandler("seekto", (d) => { if (d.seekTime != null) this.seek(d.seekTime); }); } catch { /* old browsers */ }
   }
 }

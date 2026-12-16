@@ -2,6 +2,7 @@
   // The one player bar: on every screen, never replaced, so nothing moves or changes when the screen does.
   import { engine, fmt, player } from "../app";
   import Marquee from "./Marquee.svelte";
+  import Skip from "./Skip.svelte";
   import { NEXT, PAUSE, PLAY, PREV, SHUFFLE } from "./icons";
 
   let { onopen }: { onopen: () => void } = $props();
@@ -36,15 +37,19 @@
       </div>
       <div class="controls">
         <span class="slot">
-          {#if $s.source?.kind !== "find"}
+          {#if $s.source?.kind !== "find" && !$s.skip}
           <button class="round" class:on={$s.shuffle} aria-label="Shuffle" aria-pressed={$s.shuffle}
                   onclick={() => player.setShuffle(!$s.shuffle)}><svg viewBox="0 0 24 24"><path d={SHUFFLE}/></svg></button>
           {/if}
         </span>
+        {#if $s.skip}<Skip dir={-1} />{:else}
         <button class="round" aria-label="Previous" onclick={() => player.prev()}><svg viewBox="0 0 24 24"><path d={PREV}/></svg></button>
+        {/if}
         <button class="round primary" class:loading={$s.loading} aria-label={$s.playing ? "Pause" : "Play"}
                 onclick={() => player.toggle()}><svg viewBox="0 0 24 24"><path d={$s.playing ? PAUSE : PLAY}/></svg></button>
+        {#if $s.skip}<Skip dir={1} />{:else}
         <button class="round" aria-label="Next" onclick={() => player.next()}><svg viewBox="0 0 24 24"><path d={NEXT}/></svg></button>
+        {/if}
       </div>
       <div class="seek">
         <span>{fmt(seeking ? seekValue / 1000 * $s.d : $s.t)}</span>

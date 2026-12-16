@@ -13,6 +13,7 @@ export interface AppBridge {
   seek(ms: number): void;
   setVolume(v: number): void;
   setVotes(v: number): void;
+  setSkip?(seconds: number): void;
   offlineState(pid: number): string;
   offlineSet(pid: number, on: boolean): void;
   /** The live EQ (app 0.5.2+): JSON {low, mid, high, pre (dB, ≤ 0), low_hz, mid_hz, mid_q, high_hz}. */
@@ -160,6 +161,10 @@ export class NativeEngine implements Engine {
   preload(url: string | null, meta?: Meta): void {
     this.trace("next", url?.slice(-50) ?? "");
     this.bridge.setNext(url ? absolute(url) : "", meta?.title ?? "", meta?.artist ?? "", absArt(meta));
+  }
+
+  setSkip(seconds: number): void {
+    if (typeof this.bridge.setSkip === "function") this.bridge.setSkip(seconds);   // app 0.5.4 and later
   }
 
   setVotes(v: number | null): void {

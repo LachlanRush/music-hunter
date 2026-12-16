@@ -96,6 +96,21 @@ class AudioBridge(private val app: App) {
         onVotes()
     }
 
+    /** A DJ set's own file is playing: the notification shows back / forward this many seconds (0: none; #91). */
+    var skip: Int = 0
+        private set
+    fun setSkip(seconds: Int) {
+        if (skip == seconds) return
+        skip = seconds
+        onVotes()
+    }
+    /** Back or forward in the song playing, done here so it works with the screen off. */
+    fun skipBy(ms: Long) {
+        if (onSilence() || exo.mediaItemCount == 0) return
+        val end = exo.duration.takeIf { it > 0 } ?: Long.MAX_VALUE
+        seek((exo.currentPosition + ms).coerceIn(0, (end - 1000).coerceAtLeast(0)))
+    }
+
     val hasTrack get() = exo.mediaItemCount > 0
 
     /** What the notification and lock screen control: next, previous and − / + go to the page. */
@@ -291,6 +306,8 @@ class PageBridge(private val app: App) {
     @JavascriptInterface fun setEq(json: String) = on { audio.setEq(json) }
     // Find music's − / + in the notification: -1 = not Find music, 0 = neither chosen, 1 = −, 3 = +.
     @JavascriptInterface fun setVotes(v: Int) = on { audio.setVotes(if (v < 0) null else v) }
+    // A DJ set playing: back / forward this many seconds in the notification (0: none; app 0.5.4, thread #91).
+    @JavascriptInterface fun setSkip(seconds: Int) = on { audio.setSkip(seconds) }
     // Download on a playlist's menu.
     @JavascriptInterface fun offlineState(pid: Int): String = app.offline.state(pid).toString()
     @JavascriptInterface fun offlineSet(pid: Int, on: Boolean) = app.offline.set(pid, on)

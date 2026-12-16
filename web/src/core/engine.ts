@@ -42,6 +42,8 @@ export interface Engine {
   setEq?(eq: Eq, cfg: EqConfig, live: boolean): void;
   /** Find music's − / + in the phone's notification: null = not Find music, 0 = neither chosen, 1 = −, 3 = +. */
   setVotes?(v: number | null): void;
+  /** The phone app's notification: back / forward this many seconds (0: none), while a DJ set plays (#91). */
+  setSkip?(seconds: number): void;
   on(listener: (e: EngineEvent) => void): () => void;
 }
 

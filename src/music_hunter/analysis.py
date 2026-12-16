@@ -932,7 +932,7 @@ def quality_claim(lib) -> dict | None:
     with lib:
         w = lib.execute(
             "SELECT t.id, t.video_id FROM tracks t WHERE t.video_id IS NOT NULL AND t.file_path IS NOT NULL"
-            " AND t.id IN (SELECT track_id FROM playlist_tracks) AND coalesce(t.quality, 0) < 2"
+            " AND t.id IN " + db.KEEPERS + " AND coalesce(t.quality, 0) < 2"
             " AND (t.quality_tried_at IS NULL OR t.quality_tried_at < datetime('now', ?))"
             " ORDER BY t.id LIMIT 1", (f"-{CONFIG['quality']['retry_hours']} hours",)).fetchone()
         if w is None:
@@ -981,7 +981,7 @@ def notices(lib) -> list[dict]:
     s = db.get_setting(lib, "youtube_signin") or {}
     if CONFIG["quality"]["enabled"] and s.get("state") in SIGNIN_STATES[1:]:
         n = lib.execute("SELECT count(*) FROM tracks WHERE file_path IS NOT NULL AND coalesce(quality, 0) < 2"
-                        " AND id IN (SELECT track_id FROM playlist_tracks)").fetchone()[0]
+                        " AND id IN " + db.KEEPERS).fetchone()[0]
         what = {"signed_out": "YouTube cookies expired", "no_cookies": "YouTube cookies missing",
                 "no_token": "YouTube token tool not running"}[s["state"]]
         out.append({"id": "youtube_signin", "title": what,
@@ -1071,7 +1071,7 @@ def quality_waiting(lib) -> bool:
     """Whether a playlist track is due for its M4A (the app wakes the PC for it)."""
     return lib.execute(
         "SELECT 1 FROM tracks t WHERE t.video_id IS NOT NULL AND t.file_path IS NOT NULL"
-        " AND t.id IN (SELECT track_id FROM playlist_tracks) AND coalesce(t.quality, 0) < 2"
+        " AND t.id IN " + db.KEEPERS + " AND coalesce(t.quality, 0) < 2"
         " AND (t.quality_tried_at IS NULL OR t.quality_tried_at < datetime('now', ?)) LIMIT 1",
         (f"-{CONFIG['quality']['retry_hours']} hours",)).fetchone() is not None
 

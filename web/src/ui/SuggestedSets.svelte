@@ -13,7 +13,7 @@
     playlist?: string; start_s?: number | null};
   type Suggestion = {video_id: string; title: string | null; channel: string | null; duration_s: number | null;
     url: string; image: string; songs: number; artist_lines: number; artists: number; fits: string | null;
-    matched: Match[]; lines: number};
+    matched: Match[]; lines: number; found?: number | null};
   type Answer = {items: Suggestion[]; show?: number; searching: boolean; read: number};
 
   let data = $state<Answer | null>(cached<Answer>("next:suggested-sets"));
@@ -45,6 +45,7 @@
     if (n) out.push(`${n} of your songs`);
     if (s.artist_lines) out.push(`${s.artist_lines} by artists you know`);
     if (s.fits) out.push(`fits ${s.fits}`);
+    if (s.found != null) out.push(`${s.found} of ${s.lines} on YouTube Music`);
     return out.join(" · ");
   }
   const length = (s: Suggestion) => s.duration_s ? (s.duration_s >= 3600

@@ -48,6 +48,25 @@ def lines(*rows):
             for i, (a, t) in enumerate(rows)]
 
 
+def find_all(monkeypatch, missing=()):
+    """YouTube Music stand-in for the availability check: every named song is there except titles in `missing`."""
+    from music_hunter import sets
+    from music_hunter.sources import Item
+
+    def find(yt, artist, title, catalogue=None):
+        if title in missing:
+            return None, "not on YouTube Music under this artist and title"
+        return Item(artist, title, None, f"v-{artist}-{title}"[:40]), None
+    monkeypatch.setattr(sets, "find_song", find)
+
+
+def check_all(lib):
+    n = 0
+    while set_suggest.check_one(lib, yt=None):
+        n += 1
+    return n
+
+
 def test_queries_come_from_folder_playlists(lib):
     setup_mine(lib)
     qs = set_suggest.queries(lib)
@@ -91,8 +110,9 @@ def test_search_results_filtered_then_read_first(lib):
     assert nxt["kind"] == "read" and nxt["video_id"] == "full00000001"
 
 
-def test_score_and_list(lib):
+def test_score_and_list(lib, monkeypatch):
     pid = setup_mine(lib)
+    find_all(monkeypatch)
     k = set_suggest.known(lib)
     mine = lines(("X CLUB.", "At Night"), ("Cyan", "Clouds"), ("ID", "ID"), ("Luuk Van Dijk", "Other Song"),
                  ("Nobody", "Unknown"))
@@ -102,7 +122,7 @@ def test_score_and_list(lib):
     assert [m["kind"] for m in parts["matched"]] == ["song", "song", "artist"]
 
     # three found sets: one with my songs, one with only artists I know, one with neither
-    for vid, ls in (("a" * 11, mine + lines(*[(f"N{i}", f"T{i}") for i in range(4)])),
+    for vid, ls in (("a" * 11, mine + lines(*[(f"N{i}", f"T{i}") for i in range(6)])),
                     ("b" * 11, lines(*[("Sam Alfred", f"Track {i}") for i in range(4)],
                                      *[(f"N{i}", f"T{i}") for i in range(5)])),
                     ("c" * 11, lines(*[(f"N{i}", f"T{i}") for i in range(9)])),
@@ -113,7 +133,10 @@ def test_score_and_list(lib):
                                             "source": "comment", "details": {"likes": 3}, "lines": ls})
     states = dict(lib.execute("SELECT video_id, state FROM set_candidates"))
     assert states["d" * 11] == "no_tracklist" and states["a" * 11] == "read"
+    assert set_suggest.suggestions(lib)["items"] == []                   # not until its songs are looked for (#91)
+    assert check_all(lib) == 2                                             # only the ones that would be shown
     out = set_suggest.suggestions(lib)
+    assert out["items"][0]["found"] == 9 and out["items"][0]["lines"] == 11  # the ID lines count as missing
     assert [x["video_id"] for x in out["items"]] == ["a" * 11, "b" * 11]
     assert out["items"][0]["songs"] == 3.5 and out["items"][1]["artist_lines"] == 4
     assert out["show"] == CONFIG["set_suggest"]["shown"]
@@ -124,7 +147,8 @@ def test_score_and_list(lib):
         with lib:
             lib.execute("INSERT INTO set_candidates (video_id, title, state) VALUES (?, ?, 'claimed')", (vid, vid))
         set_suggest.receive_read(lib, vid, {"title": vid, "channel": "Ch", "duration": 3600, "source": "comment",
-                                            "details": {}, "lines": mine + lines(*[(f"N{j}", f"T{j}") for j in range(4)])})
+                                            "details": {}, "lines": mine + lines(*[(f"N{j}", f"T{j}") for j in range(6)])})
+    check_all(lib)
     cfg = CONFIG["set_suggest"]
     assert len(set_suggest.suggestions(lib)["items"]) == cfg["shown"] + cfg["spare"]
     with lib:
@@ -153,6 +177,8 @@ def test_add_and_dismiss_through_the_app(lib, monkeypatch):
     from music_hunter import web
 
     setup_mine(lib)
+    find_all(monkeypatch)
+    monkeypatch.setattr(set_suggest, "run_checks", lambda: None)        # checked by hand below, no thread
     monkeypatch.setattr(web.job_runner, "kick", lambda: None)
     monkeypatch.setenv("WORKER_TOKEN", "secret")
     client = TestClient(web.app)
@@ -171,6 +197,7 @@ def test_add_and_dismiss_through_the_app(lib, monkeypatch):
         client.post("/api/worker/setfind/done", headers=auth, json={"item": item, "result": {
             "title": "X CLUB. Boiler Room", "channel": "BR", "duration": 3600, "source": "comment",
             "details": {}, "lines": ls}})
+    check_all(lib)
     got = client.get("/api/sets/suggested").json()
     assert [x["video_id"] for x in got["items"]] == ["set00000001", "set00000002"] and got["searching"]
     assert got["items"][0]["image"].endswith("/set00000001/mqdefault.jpg")
@@ -182,6 +209,8 @@ def test_add_and_dismiss_through_the_app(lib, monkeypatch):
     s = lib.execute("SELECT key, tracklist, title FROM sets WHERE playlist_id = ?", (pid,)).fetchone()
     assert tuple(s) == ("set00000001", "comment", None)                  # the tracklist kept; the set's job reads the rest
     assert lib.execute("SELECT count(*) FROM set_lines WHERE playlist_id = ?", (pid,)).fetchone()[0] == 9
+    hint = lib.execute("SELECT hint FROM set_lines WHERE playlist_id = ? AND position = 0", (pid,)).fetchone()[0]
+    assert json.loads(hint) == {"v": "v-X CLUB.-At Night", "a": "X CLUB.", "t": "At Night"}   # not searched again
     assert client.get("/api/sets/suggested").json()["items"] == []
     assert client.post("/api/sets/suggested/nope/add").status_code == 404
     # a found set that's already one of mine isn't read again
@@ -216,3 +245,34 @@ def test_worker_loop_does_one_item(lib, monkeypatch):
     pause = analysis._setfind_one(Http(), "/api/worker", analysis.HOME)
     assert pause == CONFIG["worker"]["blocked_pause_minutes"][0] * 60          # refused: read again later
     assert lib.execute("SELECT state FROM set_candidates WHERE video_id = 'set00000009'").fetchone()[0] == "unread"
+
+
+def test_sets_with_too_many_missing_songs_are_not_suggested(lib, monkeypatch):
+    """Thread #91: Paradise City Festival had 13 of 20 songs on YouTube Music (3 IDs, 4 unreleased)."""
+    setup_mine(lib)
+    monkeypatch.setitem(CONFIG["set_suggest"], "min_found", 0.8)
+    named = [("X CLUB.", "At Night")] + [(f"N{i}", f"T{i}") for i in range(9)]
+    unreleased = [{"start_s": 0.0, "raw": f"Someone - Song {i} [unreleased]", "artist": "Someone",
+                   "title": f"Song {i}", "is_id": False} for i in range(4)]
+    cases = {
+        "gappy000001": lines(*named) + unreleased + lines(("ID", "ID"), ("ID", "ID")),   # 10 of 16: not searched
+        "search00002": lines(*named),                                     # 10 named, 3 not on YouTube Music
+        "good0000003": lines(("X CLUB.", "At Night"), *[(f"G{i}", f"S{i}") for i in range(9)], ("Late", "One")),
+                                                                           # 11 named, 1 not on YouTube Music
+    }
+    for vid, ls in cases.items():
+        with lib:
+            lib.execute("INSERT INTO set_candidates (video_id, title, state) VALUES (?, ?, 'claimed')", (vid, vid))
+        set_suggest.receive_read(lib, vid, {"title": vid, "channel": "Ch", "duration": 3600, "source": "comment",
+                                            "details": {}, "lines": ls})
+    calls = []
+    find_all(monkeypatch, missing={"T0", "T1", "T2"} | {"One"})
+    from music_hunter import sets
+    real = sets.find_song
+    monkeypatch.setattr(sets, "find_song", lambda *a, **k: calls.append(a[1:3]) or real(*a, **k))
+    monkeypatch.setitem(CONFIG["set_suggest"], "min_found", 0.8)
+    check_all(lib)
+    found = dict(lib.execute("SELECT video_id, found FROM set_candidates"))
+    assert found == {"gappy000001": 10, "search00002": 7, "good0000003": 10}
+    assert not any(t.startswith("Song ") for _, t in calls)              # the gappy one was judged by its text
+    assert [x["video_id"] for x in set_suggest.suggestions(lib)["items"]] == ["good0000003"]

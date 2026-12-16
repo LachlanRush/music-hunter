@@ -555,3 +555,5 @@ disliked_below = -0.5        # … and at or below this, their songs count again
 claim_timeout_minutes = 15
 shown = 3                    # suggestions listed at a time (thread #87, was 30); a dismissed or added one is replaced
 spare = 5                    # … from this many more sent with them
+min_found = 0.8              # shown only if this share of its tracklist is on YouTube Music (IDs and unreleased count
+                             # as missing; each song searched on the Pi first, nothing downloaded; thread #91)

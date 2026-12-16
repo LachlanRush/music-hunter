@@ -446,6 +446,11 @@ MIGRATIONS = [
     ("plays", "veto", "TEXT"),                         # v4: the track's veto details at the moment it was shown
     ("plays", "settings_version", "INTEGER"),          # v4: which settings the play ran under (settings_versions)
     ("plays", "tags", "TEXT"),                         # v4: optional reason tags (JSON list)
+    # §20.13 (thread #91): a suggested set is shown only if most of its tracklist is on YouTube Music
+    ("set_candidates", "checked", "TEXT"),             # JSON per line: {"v", "a", "t"} found, or null
+    ("set_candidates", "found", "INTEGER"),            # lines found on YouTube Music (an upper bound if not searched)
+    ("set_candidates", "checked_at", "TEXT"),
+    ("set_lines", "hint", "TEXT"),                     # JSON {"v", "a", "t"}: found when the set was suggested
 ]
 
 
@@ -560,6 +565,14 @@ def setup_logging() -> None:
     file = RotatingFileHandler(path("data") / "music-hunter.log", maxBytes=5_000_000, backupCount=5)
     file.setFormatter(fmt)
     root.addHandler(file)
+
+
+# Songs worth their 256 kbps file (and an extended-mix check): in a playlist, or starred in a DJ set, or in a set that
+# syncs to the laptop. A set's other songs are for listening along with the set, so ~130 kbps does (thread #91); one I
+# star, add to a playlist or + in Find music gets its 256 kbps file then.
+KEEPERS = ("(SELECT pt.track_id FROM playlist_tracks pt JOIN playlists p ON p.id = pt.playlist_id"
+           " WHERE p.kind != 'set' OR coalesce(pt.stars, 0) > 0"
+           " OR EXISTS (SELECT 1 FROM settings s WHERE s.key = 'sync:' || p.id AND s.value = 'true'))")
 
 
 def get_setting(conn: sqlite3.Connection, key: str, default=None):

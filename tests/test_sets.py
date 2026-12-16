@@ -200,3 +200,66 @@ def test_set_api(scratch, monkeypatch):
     assert json.loads(conn.execute("SELECT payload FROM jobs WHERE id = ?", (j["job_id"],)).fetchone()[0])["pasted"]
     assert client.post(f"/api/playlists/{pid}/find").status_code == 400
     assert client.delete(f"/api/playlists/{pid}").status_code == 200
+
+
+class WhiteLabelYT(FakeYT):
+    """Uploads found by their video title, as YouTube Music's video search gives them (thread #91)."""
+
+    def __init__(self, catalogue, uploads):
+        super().__init__(catalogue)
+        self.uploads, self.queries = uploads, []
+
+    def search_songs(self, q):
+        self.queries.append(q)
+        return super().search_songs(q)
+
+    def search_video_titles(self, q):
+        self.queries.append(q)
+        return [(raw, Item("soundBots", raw, vid)) for raw, vid in self.uploads]
+
+
+def test_white_labels_unreleased_and_hints(scratch, monkeypatch):
+    root, conn = scratch
+    wl = sets.parse_line("12:30 Unknown - Untitled A [STE001]")
+    assert not wl.is_id and wl.extra["catalogue"] == "STE001" and wl.title == "Untitled A"
+    assert sets.parse_line("12:30 Unknown - Untitled [Some Label]").is_id       # a label isn't a catalogue number
+    assert sets.parse_line("1:00 Someone - Thing [unreleased]").extra["unreleased"]
+
+    meta = {"title": "Paradise", "channel": "Radio", "duration": 600, "thumbnail": None, "chapters": [],
+            "description": "", "comments": [{"text": "0:00 Alpha - One\n2:00 Unknown - Untitled A [STE001]\n"
+                                                     "4:00 Beta - Two [unreleased]\n6:00 Gamma - Three", "like_count": 1}]}
+    monkeypatch.setattr(sets, "read_info", lambda source, url, comments=True: meta)
+    backend = FakeBackend(root, {"vidSET00000": [vec(0)] * 20, "alpha000001": [vec(0)] * 6,
+                                 "wl000000001": [vec(1)] * 6, "hint0000003": [vec(2)] * 6})
+    monkeypatch.setattr(analysis, "backend", lambda: backend)
+    yt = WhiteLabelYT([Item("Alpha", "One", "alpha000001")],
+                      [("Unknown ─ Untitled B [STE001]", "wrong000001"), ("Unknown ─ Untitled A [STE001]", "wl000000001")])
+    monkeypatch.setattr("music_hunter.sources.YouTubeMusic", lambda *a, **k: yt)
+
+    pid = sets.create(conn, "https://www.youtube.com/watch?v=vidSET00000")
+    # Gamma was found when the set was suggested: its video is used without searching (§20.13)
+    sets.save_lines(conn, pid, sets.parse(meta["comments"][0]["text"]), "comment", {})
+    with conn:
+        conn.execute("UPDATE sets SET tracklist = 'comment' WHERE playlist_id = ?", (pid,))
+        conn.execute("UPDATE set_lines SET hint = ? WHERE playlist_id = ? AND title = 'Three'",
+                     (json.dumps({"v": "hint0000003", "a": "Gamma", "t": "Three"}), pid))
+    sets.run(conn, pid)
+    assert "wl000000001" in backend.calls and "hint0000003" in backend.calls and "wrong000001" not in backend.calls
+    assert not any("Three" in q for q in yt.queries)
+    st = {ln["position"]: ln for ln in sets.view(conn, pid)["lines"]}
+    assert st[1]["status"] == "found" and st[2]["status"] == "not_found" and st[2]["unreleased"]
+    assert not st[0]["unreleased"] and st[3]["status"] == "found"
+    assert "Untitled A [STE001]" in [t["title"] for t in library.playlist_tracks(conn, pid)]
+
+    # a set saved before the parser knew white labels: its job runs again at start-up and finds it
+    with conn:
+        conn.execute("UPDATE set_lines SET status = 'id', artist = '', title = '', track_id = NULL"
+                     " WHERE playlist_id = ? AND position = 1", (pid,))
+        conn.execute("UPDATE jobs SET state = 'done'")
+    assert sets.requeue_new_finds(conn) == [pid]
+    assert sets.requeue_new_finds(conn) == []                              # already queued
+    sets.run(conn, pid)
+    assert sets.view(conn, pid)["lines"][1]["status"] == "found"
+    with conn:
+        conn.execute("UPDATE jobs SET state = 'done'")
+    assert sets.requeue_new_finds(conn) == []

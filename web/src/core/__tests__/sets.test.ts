@@ -82,11 +82,23 @@ describe("playing a set", () => {
     expect(engine.time).toBe(10);
     engine.emit({type: "time"});
     expect(player.state.get().track?.title).toBe("T0");
+    expect(player.state.get().skip).toBe(true);                          // ±10 s in place of previous / next (#91)
+    player.skipBy(10);
+    expect(engine.time).toBe(20);
+    player.skipBy(-30);                                                  // not before the start
+    expect(engine.time).toBe(0);
+    engine.time = 3595;
+    player.skipBy(10);                                                   // nor past the end
+    expect(engine.time).toBe(3599);
+    player.playSet(p, 10);
     player.play(p, {first: 101});
     await new Promise((r) => setTimeout(r, 0));
     s = player.state.get();
     expect(engine.loaded.at(-1)?.url).toBe("/audio/101");
     expect(s.source?.set).toBeFalsy();
+    expect(s.skip).toBe(false);                                          // a song from the set: previous / next again
+    player.skipBy(10);
+    expect(engine.time).toBe(0);
     expect(player.isCurrent(9, 101)).toBe(true);
   });
 });

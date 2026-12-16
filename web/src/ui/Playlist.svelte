@@ -56,6 +56,7 @@
   function lineNote(l: NonNullable<typeof st>["lines"][number]): string {
     if (l.status === "pending") return busy(p?.job) ? "Finding…" : "Not looked for yet";
     if (l.status === "id") return "Unreleased or unknown";
+    if (l.status === "not_found" && l.unreleased) return "Unreleased";
     if (l.status === "not_found") return l.reason?.startsWith("not on") ? "Not on YouTube Music" : (l.reason ?? "Not found");
     return "Removed from the set";
   }

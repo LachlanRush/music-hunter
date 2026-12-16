@@ -115,6 +115,7 @@ export interface SetLine {
   track_id: number | null;
   similarity: number | null;
   heard: boolean;            // the sound check heard it in the set
+  unreleased?: boolean;      // the tracklist says it is unreleased (thread #91)
   suggestion: {track_id: number; artist: string; title: string; similarity: number} | null;
 }
 
