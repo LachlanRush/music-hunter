@@ -553,4 +553,5 @@ find_music_weight = 0.5      # a song I gave + (or −) in Find music
 artist_min_ratings = 5       # an artist's value (Off −1 · heard 0 · + / my songs +1) once rated this often …
 disliked_below = -0.5        # … and at or below this, their songs count against a set
 claim_timeout_minutes = 15
-shown = 30                   # suggestions listed
+shown = 3                    # suggestions listed at a time (thread #87, was 30); a dismissed or added one is replaced
+spare = 5                    # … from this many more sent with them

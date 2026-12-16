@@ -316,7 +316,6 @@
     <button role="tab" aria-selected={tab === "sets"} class:on={tab === "sets"} onclick={() => pickTab("sets")}>Sets</button>
   </div>
   {#if tab === "sets"}
-  <SuggestedSets />
   <section class="sets" aria-label="DJ sets">
     {#if sets.length}<h2 class="sets-head">Your sets</h2>{/if}
     <div class="grid">
@@ -343,6 +342,7 @@
     </form>
     {#if error}<div class="error">{error}</div>{/if}
   </section>
+  <SuggestedSets />
   {:else}
   <section class="home" aria-label="Your playlists and folders">
     {#each sections as f (f.id)}

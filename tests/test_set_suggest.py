@@ -116,6 +116,19 @@ def test_score_and_list(lib):
     out = set_suggest.suggestions(lib)
     assert [x["video_id"] for x in out["items"]] == ["a" * 11, "b" * 11]
     assert out["items"][0]["songs"] == 3.5 and out["items"][1]["artist_lines"] == 4
+    assert out["show"] == CONFIG["set_suggest"]["shown"]
+
+    # at most `shown` at a time, with `spare` more sent so a dismissed one is replaced at once (thread #87)
+    for i in range(12):
+        vid = f"{i:02d}" + "e" * 9
+        with lib:
+            lib.execute("INSERT INTO set_candidates (video_id, title, state) VALUES (?, ?, 'claimed')", (vid, vid))
+        set_suggest.receive_read(lib, vid, {"title": vid, "channel": "Ch", "duration": 3600, "source": "comment",
+                                            "details": {}, "lines": mine + lines(*[(f"N{j}", f"T{j}") for j in range(4)])})
+    cfg = CONFIG["set_suggest"]
+    assert len(set_suggest.suggestions(lib)["items"]) == cfg["shown"] + cfg["spare"]
+    with lib:
+        lib.execute("UPDATE set_candidates SET state = 'dismissed' WHERE video_id LIKE '%e'")
 
     # Find music: Offs on an artist turn their songs against a set
     db.session_path(pid).parent.mkdir(parents=True, exist_ok=True)

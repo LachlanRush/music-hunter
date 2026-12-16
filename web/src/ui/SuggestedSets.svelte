@@ -1,6 +1,8 @@
 <script lang="ts">
   // Suggested DJ sets (SPEC.md §20.13): sets the app found on YouTube whose tracklist plays my songs or songs by
   // artists I know (from my folder playlists), best first. Add makes it a normal set; ✕ dismisses it.
+  // Thread #87: at most `show` (3) at a time, below my own sets; a dismissed one is replaced from the spares sent
+  // with them; the section folds away (remembered on this device).
   import { onMount } from "svelte";
   import { api, cached, keep } from "../core/api";
   import { go } from "../core/router";
@@ -12,11 +14,21 @@
   type Suggestion = {video_id: string; title: string | null; channel: string | null; duration_s: number | null;
     url: string; image: string; songs: number; artist_lines: number; artists: number; fits: string | null;
     matched: Match[]; lines: number};
-  type Answer = {items: Suggestion[]; searching: boolean; read: number};
+  type Answer = {items: Suggestion[]; show?: number; searching: boolean; read: number};
 
   let data = $state<Answer | null>(cached<Answer>("next:suggested-sets"));
   let open = $state<string | null>(null);
   let busy = $state<string | null>(null);
+  let hidden = $state(readHidden());
+  const visible = $derived(data ? data.items.slice(0, data.show ?? 3) : []);
+
+  function readHidden(): boolean {
+    try { return localStorage.getItem("suggestedHidden") === "1"; } catch { return false; }
+  }
+  function toggle() {
+    hidden = !hidden;
+    try { localStorage.setItem("suggestedHidden", hidden ? "1" : "0"); } catch { /* only a convenience */ }
+  }
 
   async function load() {
     try {
@@ -54,16 +66,19 @@
   }
   async function dismiss(s: Suggestion) {
     if (data) data = {...data, items: data.items.filter((x) => x.video_id !== s.video_id)};   // gone at once
-    try { await api(`/api/sets/suggested/${s.video_id}/dismiss`, {}); } catch { void load(); }
+    try { await api(`/api/sets/suggested/${s.video_id}/dismiss`, {}); } catch { /* reloaded below */ }
+    void load();   // spares topped up
   }
 </script>
 
 {#if data && (data.items.length || data.searching)}
-<section class="suggested" aria-label="Suggested sets">
-  <h2>Suggested</h2>
+<section class="suggested" class:hidden aria-label="Suggested sets">
+  <h2><button type="button" class="head" aria-expanded={!hidden} onclick={toggle}>
+    <svg class="chev" viewBox="0 0 24 24"><path d="M7 9.5l5 5 5-5z"/></svg>Suggested</button></h2>
+  {#if !hidden}
   {#if !data.items.length}<div class="meta">Looking for sets with your songs…</div>{/if}
   <div class="list">
-    {#each data.items as s (s.video_id)}
+    {#each visible as s (s.video_id)}
       <article class="sug">
         <a class="thumb" href={s.url} target="_blank" rel="noopener" aria-label="Open on YouTube"><img src={s.image} alt="" loading="lazy"></a>
         <div class="text">
@@ -89,12 +104,18 @@
       </article>
     {/each}
   </div>
+  {/if}
 </section>
 {/if}
 
 <style>
   .suggested { display: grid; gap: 10px; }
   h2 { font: 700 16px/1.3 var(--display); margin: 0; }
+  .head { display: inline-flex; align-items: center; gap: 6px; border: 0; background: none; padding: 6px 0; color: var(--fg);
+    font: inherit; cursor: pointer; }
+  .head:hover { text-decoration: underline; text-underline-offset: 3px; }
+  .chev { width: 20px; height: 20px; fill: var(--muted); transition: transform .2s; flex: none; }
+  .hidden .chev { transform: rotate(-90deg); }
   .list { display: grid; gap: 10px; }
   .sug { display: grid; grid-template-columns: 160px minmax(0, 1fr) auto; gap: 14px; align-items: start; }
   .thumb { display: block; aspect-ratio: 16 / 9; border-radius: 6px; overflow: hidden; background: var(--raised); }

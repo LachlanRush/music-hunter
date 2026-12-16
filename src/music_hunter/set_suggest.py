@@ -447,7 +447,9 @@ def suggestions(lib, limit: int | None = None) -> dict:
     items.sort(key=lambda x: (-x["songs"], -x["rest"], -x["artists"], x["video_id"]))
     counts = dict(lib.execute("SELECT state, count(*) FROM set_candidates GROUP BY state").fetchall())
     queued = lib.execute("SELECT count(*) FROM set_searches WHERE state IN ('queued', 'claimed')").fetchone()[0]
-    return {"items": items[: limit or CFG["shown"]], "searching": bool(queued or counts.get("unread") or counts.get("claimed")),
+    show = CFG["shown"]
+    # A few spares beyond those shown, so a dismissed one is replaced at once (thread #87).
+    return {"items": items[: limit or show + CFG.get("spare", 5)], "show": show, "searching": bool(queued or counts.get("unread") or counts.get("claimed")),
             "read": counts.get("read", 0) + counts.get("added", 0) + counts.get("dismissed", 0)}
 
 
