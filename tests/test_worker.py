@@ -23,6 +23,12 @@ class Http:
             kw["content"] = data.read() if hasattr(data, "read") else data
         return self.client.post(url, **kw)
 
+    def get(self, url, timeout=None, **kw):
+        return self.client.get(url, **kw)
+
+    def delete(self, url, timeout=None, **kw):
+        return self.client.delete(url, **kw)
+
 
 class FakePC:
     """Stands in for analysis.Local on the PC: writes a small 'download' outside the app's folders."""
@@ -346,3 +352,55 @@ def test_vocals_measured_after_the_track_is_sent(remote, monkeypatch):
     ev = sess.execute("SELECT data FROM events WHERE kind = 'vocals'").fetchone()
     assert ev and json.loads(ev[0])["reason"] == {"vocal_share_mean": 0.1} and json.loads(ev[0])["generation"] == 4
     assert not copy.exists()                                             # the copy goes once measured
+
+
+GOOD_COOKIES = ("# Netscape HTTP Cookie File\r\n"
+                ".youtube.com\tTRUE\t/\tTRUE\t1999999999\tSID\tabc123\r\n"
+                "#HttpOnly_.youtube.com\tTRUE\t/\tTRUE\t1999999999\tLOGIN_INFO\txyz\r\n"
+                ".google.com\tTRUE\t/\tTRUE\t1999999999\tNID\tn\r\n"
+                ".example.com\tTRUE\t/\tFALSE\t1999999999\tother\tsecret\r\n")
+
+
+def test_cookies_uploaded_in_the_app_reach_the_pc_and_leave_the_pi(remote, tmp_path, monkeypatch):
+    """Thread #79: the notice uploads a cookies file; the PC worker collects it, then the Pi's copy goes."""
+    from music_hunter import cookies
+
+    http, wakes, _ = remote
+    pc_file = tmp_path / "pc" / "youtube-cookies.txt"
+    monkeypatch.setitem(CONFIG["quality"], "cookies_file", str(pc_file))
+    lib = db.connect_library()
+    analysis.signin_report(lib, "signed_out")
+    assert analysis.notices(lib)[0]["upload"] is True
+
+    for bad, why in (("not a cookies file", "isn't a cookies.txt"),
+                     (GOOD_COOKIES.replace("\tSID\t", "\tPREF\t").replace("LOGIN_INFO", "VISITOR"), "aren't signed in"),
+                     ("x" * 1_000_001, "too big")):
+        r = http.client.post("/api/youtube-cookies", json={"text": bad})
+        assert r.status_code == 400 and why in r.json()["detail"]
+    r = http.client.post("/api/youtube-cookies", json={"text": GOOD_COOKIES})
+    assert r.json() == {"state": "waiting"}
+    kept = cookies.pending_file().read_text()
+    assert "example.com" not in kept and "LOGIN_INFO" in kept and "\r" not in kept
+    assert oct(cookies.pending_file().stat().st_mode & 0o777) == "0o600"
+    assert analysis.notices(lib)[0]["title"] == "YouTube cookies waiting for the PC"
+    for _ in range(100):                                              # the PC is woken (in the background)
+        if wakes:
+            break
+        time.sleep(0.01)
+    assert wakes
+
+    assert http.client.get("/api/worker/cookies").status_code == 401  # the worker's token only
+    http.headers["Authorization"] = "Bearer secret"
+    analysis._COOKIES_ASKED[0] = 0
+    analysis.Quality.signed_in_at = (time.time(), False)
+    assert analysis._collect_cookies(http, "/api/worker")
+    assert pc_file.read_text() == kept and oct(pc_file.stat().st_mode & 0o777) == "0o600"
+    assert analysis.Quality.signed_in_at is None                     # checked again straight away
+    assert not cookies.pending_file().exists()
+    assert db.get_setting(lib, "youtube_cookies_pending") is None
+    assert http.client.get("/api/worker/cookies").status_code == 204
+    analysis._COOKIES_ASKED[0] = 0
+    assert not analysis._collect_cookies(http, "/api/worker")         # nothing more waiting
+    assert analysis.notices(lib)[0]["title"] == "YouTube cookies expired"   # until the PC says it works
+    analysis.signin_report(lib, "ok")
+    assert analysis.notices(lib) == []

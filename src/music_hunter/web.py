@@ -1652,6 +1652,40 @@ def get_notices() -> list[dict]:
     return analysis.notices(db.connect_library())
 
 
+class CookiesBody(BaseModel):
+    text: str
+
+
+@app.post("/api/youtube-cookies")
+def upload_cookies(body: CookiesBody) -> dict:
+    """A new YouTube cookies file from the "cookies expired" notice (thread #79): kept for the PC to collect."""
+    from . import cookies
+    lib = db.connect_library()
+    try:
+        state = cookies.upload(lib, body.text)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    if state == "waiting" and not analysis.worker_connected(lib):
+        threading.Thread(target=lambda: db.log_event(db.connect_library(), "pc_wake", reason="cookies",
+                                                     problem=analysis.wake()), daemon=True).start()
+    return {"state": state}
+
+
+@app.get("/api/worker/cookies", dependencies=[Depends(worker_auth)])
+def worker_cookies():
+    """An uploaded cookies file waiting for the PC (204 if none)."""
+    from . import cookies
+    p = cookies.pending(db.connect_library())
+    return {"text": p[0], "hash": p[1]} if p else Response(status_code=204)
+
+
+@app.delete("/api/worker/cookies", dependencies=[Depends(worker_auth)])
+def worker_cookies_saved(hash: str):
+    """The PC has saved the uploaded cookies file: the Pi's copy goes."""
+    from . import cookies
+    return {"deleted": cookies.collected(db.connect_library(), hash)}
+
+
 @app.post("/api/worker/quality/{track_id}", dependencies=[Depends(worker_auth)])
 async def quality_file(track_id: int, request: Request, ext: str, quality: int, lufs: float, peak: float, gain: float,
                        why: str = ""):

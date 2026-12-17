@@ -816,12 +816,44 @@ def _quality_loop(http, base: str, local, shared: dict) -> None:
         time.sleep(pause or 1)
 
 
+_COOKIES_ASKED = [0.0]
+
+
+def _collect_cookies(http, base: str) -> bool:
+    """A cookies file uploaded in the app (thread #79), waiting on the Pi: saved over the PC's, the Pi told to delete
+    its copy, and the sign-in checked again straight away. Asked at most every 30 s."""
+    if time.monotonic() - _COOKIES_ASKED[0] < 30:
+        return False
+    _COOKIES_ASKED[0] = time.monotonic()
+    try:
+        r = http.get(f"{base}/cookies", timeout=60)
+        if r.status_code != 200:
+            return False                                 # 204: none waiting (404: an older app)
+        got = r.json()
+        file = Quality.cookies()
+        file.parent.mkdir(parents=True, exist_ok=True)
+        tmp = file.with_name(file.name + ".tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(got["text"])
+        os.replace(tmp, file)
+        Quality.signed_in_at = None                      # check the new sign-in now
+        Quality.announced = False                        # and retry the ~130 kbps songs once it works
+        http.delete(f"{base}/cookies", params={"hash": got["hash"]}, timeout=60)
+        print("  New YouTube cookies from the app", flush=True)
+        return True
+    except (requests.RequestException, OSError, ValueError, KeyError) as e:
+        print(f"  Cookies from the app: {str(e)[:120]}", flush=True)
+        return False
+
+
 def _quality_one(http, base: str, local) -> float:
     """Fetch one playlist track's M4A and send it. Returns seconds to wait before asking again (0: ask straight away)."""
     from .pool import loudness
 
     if not CONFIG["quality"]["enabled"]:
         return 3600
+    _collect_cookies(http, base)
     state = Quality.state()
     if state != Quality.reported:                        # the app shows it until it's fixed
         try:
@@ -984,8 +1016,11 @@ def notices(lib) -> list[dict]:
                         " AND id IN " + db.KEEPERS).fetchone()[0]
         what = {"signed_out": "YouTube cookies expired", "no_cookies": "YouTube cookies missing",
                 "no_token": "YouTube token tool not running"}[s["state"]]
+        if s["state"] != "no_token" and db.get_setting(lib, "youtube_cookies_pending"):
+            what = "YouTube cookies waiting for the PC"      # uploaded in the app (thread #79), not collected yet
         out.append({"id": "youtube_signin", "title": what,
-                    "text": f"{n} playlist songs at ~130 kbps instead of 256"})
+                    "text": f"{n} playlist songs at ~130 kbps instead of 256",
+                    "upload": s["state"] != "no_token"})             # tap: upload a new cookies file
     return out
 
 
