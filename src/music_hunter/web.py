@@ -18,7 +18,7 @@ from pathlib import Path
 
 from fastapi import APIRouter, Body, Depends, FastAPI, HTTPException, Request, Response
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from pydantic import BaseModel
 
 from fastapi.staticfiles import StaticFiles
@@ -1534,12 +1534,19 @@ def _app_dir() -> Path:
     return path("data") / "app"
 
 
+# Never cached on the way (Cloudflare caches .apk files by default): a cached older build failed the app's SHA-256
+# check. The APK's address also changes with every build, so a copy cached anyway can't stand in for a new one.
+_NO_STORE = {"Cache-Control": "no-store"}
+
+
 @app.get("/app/latest.json")
-def app_latest() -> dict:
+def app_latest() -> JSONResponse:
     f = _app_dir() / "latest.json"
     if not f.exists():
         raise HTTPException(404, "No app published yet")
-    return {**json.loads(f.read_text()), "url": "/app/music-hunter.apk"}
+    info = json.loads(f.read_text())
+    build = f"{info.get('version_code', 0)}-{str(info.get('sha256', ''))[:12]}"
+    return JSONResponse({**info, "url": f"/app/music-hunter.apk?v={build}"}, headers=_NO_STORE)
 
 
 @app.get("/app/music-hunter.apk")
@@ -1547,7 +1554,8 @@ def app_apk() -> FileResponse:
     f = _app_dir() / "music-hunter.apk"
     if not f.exists():
         raise HTTPException(404, "No app published yet")
-    return FileResponse(f, media_type="application/vnd.android.package-archive", filename="music-hunter.apk")
+    return FileResponse(f, media_type="application/vnd.android.package-archive", filename="music-hunter.apk",
+                        headers=_NO_STORE)
 
 
 @app.post("/api/admin/app", dependencies=[Depends(worker_auth)])

@@ -416,9 +416,16 @@ def test_app_updates_are_published_and_offered(tmp_path, monkeypatch):
         assert client.post("/api/admin/app?version_code=2&version_name=0.2.0", content=b"PK fake").status_code == 401
         r = client.post("/api/admin/app?version_code=2&version_name=0.2.0", content=b"PK fake", headers=auth)
         assert r.status_code == 200
-        latest = client.get("/app/latest.json").json()
-        assert latest["version_code"] == 2 and latest["url"] == "/app/music-hunter.apk" and latest["size"] == 7
-        assert client.get("/app/music-hunter.apk").content == b"PK fake"
+        r = client.get("/app/latest.json")
+        latest = r.json()
+        assert r.headers["cache-control"] == "no-store"
+        assert latest["version_code"] == 2 and latest["size"] == 7
+        assert latest["url"] == f"/app/music-hunter.apk?v=2-{latest['sha256'][:12]}"
+        r = client.get(latest["url"])
+        assert r.content == b"PK fake" and r.headers["cache-control"] == "no-store"
+        # A new build gets a new address, so a copy of the old one cached on the way can't be served for it
+        client.post("/api/admin/app?version_code=3&version_name=0.3.0", content=b"PK newer", headers=auth)
+        assert client.get("/app/latest.json").json()["url"] != latest["url"]
 
 
 def _sync_setup(tmp_path, monkeypatch):
