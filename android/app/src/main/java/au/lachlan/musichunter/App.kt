@@ -79,7 +79,36 @@ class App : Application() {
         super.onCreate()
         cert.install()
         cert.onChanged = { chosen -> certChanged(chosen) }
+        if (cert.alias != null) kotlin.concurrent.thread(isDaemon = true) { cert.keyAndChain() }  // KeyChain is slow cold
         syncOffline()
+        watchStale()
+    }
+
+    /** A page or script shown from what's kept because the Pi didn't answer (a slow start, no network): once the Pi
+     *  answers again and nothing is playing, the page is reloaded, so an old version never stays on screen (#97). */
+    @Volatile private var probing = false
+    private fun watchStale() {
+        main.postDelayed({ watchStale() }, 5_000L)
+        val w = web ?: return
+        if (!offline.stale || probing || cert.needed) return
+        probing = true
+        kotlin.concurrent.thread(isDaemon = true, name = "stale-probe") {
+            val back = offline.probe()
+            main.post {
+                probing = false
+                if (back && offline.stale && web === w && !audio.exo.isPlaying) {
+                    Log.i(TAG, "Pi answers again: reloading the page shown from what's kept")
+                    offline.stale = false
+                    w.loadUrl(w.url?.takeIf { it.startsWith(server) } ?: "$server${BuildConfig.START_PATH}")
+                }
+            }
+        }
+    }
+
+    /** The app came to the front: the page's own check for a newer build (it runs when the page comes into view, but
+     *  the page never counts as hidden in the app, so it never ran there). Only while nothing is playing. */
+    fun checkForNewerPage() {
+        if (!audio.exo.isPlaying) web?.evaluateJavascript("document.dispatchEvent(new Event('visibilitychange'))", null)
     }
 
     /** A certificate was chosen (or the saved one stopped working): start afresh with it. */
@@ -145,12 +174,18 @@ class App : Application() {
                 if (view.alpha < 1f) view.animate().alpha(1f).setDuration(120).start()
             }
             override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
-                if (request.isForMainFrame) view.loadDataWithBaseURL(server, offlinePage(request.url.toString()), "text/html", "utf-8", null)
+                if (request.isForMainFrame) {
+                    offline.stale = true
+                    view.loadDataWithBaseURL(server, offlinePage(request.url.toString()), "text/html", "utf-8", null)
+                }
             }
             override fun onReceivedHttpError(view: WebView, request: WebResourceRequest, response: WebResourceResponse) {
-                // Cloudflare's "you have been blocked" page is never shown: the same as the Pi not answering.
-                if (request.isForMainFrame && response.statusCode == 403)
+                // Cloudflare's "sign-in required" (401) or "you have been blocked" (403) page is never shown: the same
+                // as the Pi not answering.
+                if (request.isForMainFrame && (response.statusCode == 401 || response.statusCode == 403)) {
+                    offline.stale = true
                     view.loadDataWithBaseURL(server, offlinePage(request.url.toString()), "text/html", "utf-8", null)
+                }
             }
             override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
                 Log.e(TAG, "Page process gone (crashed: ${detail.didCrash()})")

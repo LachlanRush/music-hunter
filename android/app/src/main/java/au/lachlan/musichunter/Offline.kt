@@ -36,8 +36,34 @@ class Offline(private val context: Context, private val server: () -> String, pr
 
     init { listOf(audioDir, artDir, webDir).forEach { it.mkdirs() } }
 
+    /** Set when a page or script was shown from what's kept (or the offline page shown) because the Pi didn't answer:
+     *  the app reloads the page once the Pi answers again ([App]), so a slow start never leaves an old version up. */
+    @Volatile var stale = false
+
     /** Try the Pi again straight away (a certificate was just chosen). */
     fun retryNow() { unreachableUntil = 0L }
+
+    /** Whether the phone has any network at all. Without one, what's kept is used straight away (no waiting). */
+    fun hasNetwork(): Boolean {
+        val cm = context.getSystemService(ConnectivityManager::class.java)
+        val caps = cm.getNetworkCapabilities(cm.activeNetwork) ?: return false
+        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+    }
+
+    /** Does the Pi answer now (for reloading a page shown from what's kept)? Keeps the fresh home page while at it. */
+    fun probe(): Boolean {
+        if (!hasNetwork()) return false
+        return try {
+            val c = (URL(server() + "/").openConnection() as HttpURLConnection).apply {
+                connectTimeout = CONNECT_MS; readTimeout = READ_MS
+            }
+            val code = c.responseCode
+            if (code != 200) { c.errorStream?.close(); return false }
+            store(webFile("/"), c.contentType ?: "text/html", c.inputStream.use { it.readBytes() })
+            unreachableUntil = 0L
+            true
+        } catch (e: IOException) { false }
+    }
 
     // --- which playlists are downloaded --------------------------------------------------------------------------
 
@@ -105,38 +131,43 @@ class Offline(private val context: Context, private val server: () -> String, pr
         val fonts = url.startsWith("https://fonts.googleapis.com/") || url.startsWith("https://fonts.gstatic.com/")
         if (!url.startsWith(server()) && !fonts) return null
         val bare = if (fonts) url else request.url.path.orEmpty().ifEmpty { "/" }
+        val online = hasNetwork()
         if (!fonts && !keepable(bare)) {
-            if (SystemClock.elapsedRealtime() >= unreachableUntil) return null
+            if (online && SystemClock.elapsedRealtime() >= unreachableUntil) return null
+            if (request.isForMainFrame) stale = true
             return if (request.isForMainFrame) page(offlinePage(url)) else unavailable()
         }
         val file = webFile(if (fonts) url else if (bare.startsWith("/cover/")) bare + "?" + request.url.query else bare)
+        val asset = fonts || bare.startsWith("/art/") || bare.startsWith("/cover/")
         // Covers and fonts: what's kept shows at once, and is refreshed behind the scenes for next time (a page has dozens).
-        // Pages and scripts come from the Pi (~10 ms each), or an old copy would hide an update, one page at a time; what's
-        // kept is for when the Pi doesn't answer quickly.
-        if ((fonts || bare.startsWith("/art/") || bare.startsWith("/cover/")) && file.exists()) {
+        if (asset && file.exists()) {
             if (!fonts) refresh(url, file)
             fromFile(file)?.let { return it }                 // (a damaged copy: fetched afresh below)
         }
-        val quick = file.exists() && !bare.startsWith("/api/")
-        if (SystemClock.elapsedRealtime() >= unreachableUntil) {
+        // Pages and scripts always come from the Pi while the phone has a network, given as long as any other request
+        // (thread #97: over mobile data, Cloudflare and the certificate handshake, the old 0.8 s / 2 s limits ran out on
+        // every launch, so the kept old version was shown and never replaced). Without a network, what's kept at once.
+        if (online && SystemClock.elapsedRealtime() >= unreachableUntil) {
             try {
                 val c = (URL(url).openConnection() as HttpURLConnection).apply {
-                    connectTimeout = if (quick) 800 else 3000; readTimeout = if (quick) 2000 else 15000
+                    connectTimeout = CONNECT_MS; readTimeout = READ_MS
                     request.requestHeaders.forEach { (k, v) -> if (k.lowercase() !in listOf("range", "accept-encoding")) setRequestProperty(k, v) }
                 }
                 val code = c.responseCode
-                // 403 is Cloudflare turning the request away (no certificate; the Pi itself never answers 403):
+                // 401 / 403 is Cloudflare turning the request away (no certificate; the Pi itself never answers either):
                 // the same as the Pi not answering, not a page to show.
-                if (code == 403) { c.errorStream?.close(); throw IOException("403 from ${c.url.host}") }
+                if (code == 401 || code == 403) { c.errorStream?.close(); throw IOException("$code from ${c.url.host}") }
                 val type = c.contentType ?: "application/octet-stream"
                 val body = (if (code < 400) c.inputStream else c.errorStream)?.use { it.readBytes() } ?: ByteArray(0)
                 if (code == 200) store(file, type, body)
+                if (request.isForMainFrame && code == 200) stale = false
                 return response(code, type, body)
             } catch (e: IOException) {
                 unreachableUntil = SystemClock.elapsedRealtime() + 20_000       // don't wait on every request
                 Log.i(TAG, "Pi unreachable (${e.message}); using what's kept")
             }
         }
+        if (!asset && !bare.startsWith("/api/")) stale = true       // a page or script not from the Pi: reload later
         return (if (file.exists()) fromFile(file) else null)
             ?: if (request.isForMainFrame) page(offlinePage(url)) else unavailable()
     }
@@ -308,5 +339,7 @@ class Offline(private val context: Context, private val server: () -> String, pr
 
     companion object {
         private const val TAG = "MusicHunter"
+        private const val CONNECT_MS = 5000
+        private const val READ_MS = 15000
     }
 }

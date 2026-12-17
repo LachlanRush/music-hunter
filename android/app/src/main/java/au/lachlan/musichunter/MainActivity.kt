@@ -55,7 +55,7 @@ class MainActivity : Activity() {
         }
     }
 
-    override fun onStart() { super.onStart(); app.audio.pageVisible = true }
+    override fun onStart() { super.onStart(); app.audio.pageVisible = true; app.checkForNewerPage() }
     override fun onResume() { super.onResume(); Updater.resume(this) }
     override fun onStop() { app.audio.pageVisible = false; super.onStop() }
 
