@@ -294,7 +294,9 @@ cookies_file = "secrets/youtube-cookies.txt"   # in the project, git-ignored
 # (thread #79; it waits on the Pi until the worker collects it), or save over this file by hand; either is picked up at once.
 # If 256 kbps fails with "Requested format is not available" while signed in, update yt-dlp
 # (uv lock --upgrade-package yt-dlp --upgrade-package yt-dlp-ejs && uv sync; restart the worker).
-token_provider = "http://127.0.0.1:4416"
+# The token tool: the bgutil-provider container on this PC, joined to music-hunter's container network, where the PC
+# worker runs (2026-12-17; before that it ran outside a container and used http://127.0.0.1:4416).
+token_provider = "http://bgutil-provider:4416"
 retry_hours = 24
 
 [extended]

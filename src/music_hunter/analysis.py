@@ -283,7 +283,10 @@ class Quality:
                 try:
                     return download(video_id, folder, {
                         "format": q["format"], "cookiefile": str(Quality.cookies()),
-                        "extractor_args": {"youtube": {"player_client": ["web_music"]}},
+                        "extractor_args": {"youtube": {"player_client": ["web_music"]},
+                                           # the token tool's address (its yt-dlp plugin otherwise assumes
+                                           # 127.0.0.1, which in the worker's container is the container)
+                                           "youtubepot-bgutilhttp": {"base_url": [q["token_provider"]]}},
                         # YouTube's web player needs its JavaScript challenge solved; yt-dlp only tries Deno by
                         # default, which this PC hasn't got (2026-11-11: every premium fetch failed on it).
                         "js_runtimes": {"node": {}, "deno": {}},
