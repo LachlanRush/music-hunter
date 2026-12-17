@@ -1511,6 +1511,25 @@ def worker_auth(request: Request) -> None:
         raise HTTPException(401, "Wrong worker token")
 
 
+def read_token() -> str:
+    """A token that can only read the log and which code runs, for Claude's chats about this project (they never see
+    WORKER_TOKEN). Derived from WORKER_TOKEN, so the add-on needs no new setting and it changes when that does;
+    idle-code works it out the same way on the PC and gives it to the chats as PI_READ_TOKEN."""
+    import hashlib
+    import hmac
+
+    token = analysis.worker_token()
+    return hmac.new(token.encode(), b"music-hunter: read the log", hashlib.sha256).hexdigest() if token else ""
+
+
+def read_auth(request: Request) -> None:
+    """The worker token, or the read-only one."""
+    read = read_token()
+    if read and request.headers.get("authorization") == f"Bearer {read}":
+        return
+    worker_auth(request)
+
+
 @app.post("/api/worker/claim", dependencies=[Depends(worker_auth)])
 def worker_claim():
     priority.yield_to_player(max_wait=5)              # the PC's next track waits while the player is busy
@@ -1839,7 +1858,7 @@ def _code_status() -> dict:
             "failed": None if pushed else label(config.ROOT / "code.failed")}
 
 
-@app.get("/api/admin/code", dependencies=[Depends(worker_auth)])
+@app.get("/api/admin/code", dependencies=[Depends(read_auth)])
 def admin_code() -> dict:
     return _code_status()
 
@@ -1881,7 +1900,7 @@ def admin_restart():
     return {"ok": True}
 
 
-@app.get("/api/admin/log", dependencies=[Depends(worker_auth)])
+@app.get("/api/admin/log", dependencies=[Depends(read_auth)])
 def admin_log(lines: int = 200):
     from fastapi.responses import PlainTextResponse
 

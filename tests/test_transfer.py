@@ -49,3 +49,25 @@ def test_admin_api(tmp_path, monkeypatch):
     assert client.post("/api/admin/restore", headers=auth, content=b"tar").status_code == 409   # has playlists
     r = client.post("/api/admin/restore", params={"force": 1}, headers=auth, content=b"tar")
     assert r.status_code == 200 and (tmp_path / "incoming.tar").read_bytes() == b"tar"
+
+
+def test_read_token_only_reads(tmp_path, monkeypatch):
+    """Claude's chats get a token that reads the log and which code runs, and nothing else."""
+    import hashlib
+    import hmac
+
+    from fastapi.testclient import TestClient
+    from music_hunter import web
+
+    monkeypatch.setattr(config, "ROOT", tmp_path)
+    monkeypatch.setenv("WORKER_TOKEN", "secret")
+    monkeypatch.setattr(web, "_restart_soon", lambda: None)
+    read = hmac.new(b"secret", b"music-hunter: read the log", hashlib.sha256).hexdigest()   # as idle-code works it out
+    assert web.read_token() == read
+    client, auth = TestClient(web.app), {"Authorization": f"Bearer {read}"}
+    assert client.get("/api/admin/log", headers=auth).status_code == 200
+    assert client.get("/api/admin/code", headers=auth).status_code == 200
+    assert client.get("/api/admin/log", headers={"Authorization": "Bearer wrong"}).status_code == 401
+    for method, url in (("get", "/api/admin/snapshot"), ("post", "/api/admin/code"), ("delete", "/api/admin/code"),
+                        ("post", "/api/admin/restart"), ("get", "/api/admin/feedback"), ("post", "/api/worker/claim")):
+        assert getattr(client, method)(url, headers=auth).status_code == 401, url
