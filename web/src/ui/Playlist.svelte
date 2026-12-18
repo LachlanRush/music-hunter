@@ -250,9 +250,13 @@
     if (t.art) items.push({label: "Use as playlist cover", act: () => model.coverFrom(t.id)});
     items.push({label: "EQ…", act: () => eqEdit.set({pid: id, trackId: t.id})});
     items.push({label: "Play at … BPM", act: async () => {
-      const v = await askText(`Play "${t.title}" at`, {value: String(t.bpm_override || t.bpm_shown || ""),
-                                                      placeholder: "BPM", ok: "Set", inputmode: "decimal"});
-      if (v) await model.ownBpm(t.id, Number(v));
+      // (filled in with the tempo it plays at now: Set to BPM's, if that's on. Set left as it was changes nothing, and
+      // Set to BPM's own number just follows Set to BPM: a song set to its own 132 stayed there under Set to 141.)
+      const target = p?.tempo.on && p.tempo.target ? Math.round(p.tempo.target * 10) / 10 : null;
+      const was = String(t.bpm_override || target || t.bpm_shown || "");
+      const v = await askText(`Play "${t.title}" at`, {value: was, placeholder: "BPM", ok: "Set", inputmode: "decimal"});
+      if (!v || v === was) return;
+      await model.ownBpm(t.id, target != null && Number(v) === target ? null : Number(v));
     }});
     if (t.bpm_override) items.push({label: p?.tempo.on && p.tempo.target ? `Reset BPM (back to ${Math.round(p.tempo.target)})` : "Reset BPM",
                                     act: () => model.ownBpm(t.id, null)});
