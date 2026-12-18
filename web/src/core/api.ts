@@ -98,9 +98,31 @@ export interface Playlist {
   job?: Job | null;
   can_refresh?: boolean;
   sync?: {on: boolean; tracks: number; ready: number; laptop?: {done: number; connected: boolean} | null};
-  kind?: "playlist" | "set" | "mix";
+  kind?: Kind;
   set?: SetInfo | null;      // a DJ set (§20.11): the set on top, its tracklist
   mix?: MixInfo | null;      // one of my own sets (§20.15): the transitions between its songs
+  // §21: set folders
+  locked?: boolean;          // my set is complete: no adding, removing or reordering
+  set_folder?: {id: number; name: string; liked: number | null; likedsets: number | null};
+  up?: number;               // a saved DJ set: its Liked sets (back goes there)
+  liked_pool?: Track[];      // my unlocked set: the folder's Liked songs not in it
+  djsets?: DjSetSummary[];   // Liked sets: the folder's saved DJ sets
+  find_sets?: boolean;       // Liked sets: Find sets started for the folder
+  folder_songs?: number;     // Liked sets: songs in the folder's sets and Liked songs (Find sets needs one)
+}
+
+/** playlist · DJ set · my own set · a set folder's Liked songs · its Liked sets (§21) */
+export type Kind = "playlist" | "set" | "mix" | "liked" | "likedsets";
+
+export interface DjSetSummary {
+  id: number;
+  name: string;
+  image: string | null;
+  channel: string | null;
+  duration_s: number | null;
+  source: string;
+  lines: number;
+  found: number;
 }
 
 // §20.15: one of my own sets. Each song mixes into the next; the transition is counted in each song's bars.
@@ -193,7 +215,7 @@ export interface PlaylistSummary {
   position: number | null;
   tracks: number;
   job?: Job | null;
-  kind?: "playlist" | "set" | "mix";
+  kind?: Kind;
 }
 
 export interface Folder {

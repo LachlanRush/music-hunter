@@ -15,6 +15,8 @@
   let was = new Set<number>();
   let error = $state("");
   let done = false;
+  // Playlist folders and the built-in Playlists; and set folders, for their Liked songs (§21).
+  const pickable = (x: Folder) => (x.tab ?? "playlists") === "playlists" || !x.builtin;
 
   $effect(() => {
     const s = $sheet;
@@ -32,10 +34,10 @@
     const l = cached<PlaylistSummary[]>("next:playlists"), f = cached<Folder[]>("next:folders");
     if (!l || !f) return false;
     const has = (pid: number) => !!cached<Playlist>(`next:playlist:${pid}`)?.tracks.some((t) => t.id === trackId);
-    const picks = l.filter((p) => !p.kind || p.kind === "playlist").map((p) => ({id: p.id, name: p.name, image: p.image, folder_id: p.folder_id, has: has(p.id)}));
+    const picks = l.filter((p) => !p.kind || p.kind === "playlist" || p.kind === "liked").map((p) => ({id: p.id, name: p.name, image: p.image, folder_id: p.folder_id, has: has(p.id)}));
     was = new Set(picks.filter((p) => p.has).map((p) => p.id));
     ticked = new Set(was);
-    folders = f.filter((x) => (x.tab ?? "playlists") === "playlists");
+    folders = f.filter(pickable);
     lists = picks;
     return true;
   }
@@ -50,7 +52,7 @@
       touched = shown && ticked !== before;            // (toggled while the Pi answered: keep my ticks)
       was = new Set(l.filter((p) => p.has).map((p) => p.id));
       if (!touched) ticked = new Set(was);
-      folders = f.filter((x) => (x.tab ?? "playlists") === "playlists");
+      folders = f.filter(pickable);
       lists = l;
     } catch (e) {
       if (!shown) error = `Couldn't load the playlists: ${(e as Error).message}`;

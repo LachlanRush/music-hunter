@@ -1,4 +1,4 @@
-"""Suggested DJ sets (SPEC.md §20.13): searches planned from my folder playlists, results filtered, tracklists scored
+"""Suggested DJ sets (SPEC.md §20.13, per set folder §21): searches planned from a set folder's sets and Liked songs, results filtered, tracklists scored
 against my songs and artists, and the list, Add and Dismiss through the app and the worker API — no network."""
 
 import json
@@ -25,22 +25,35 @@ def song(conn, pid, artist, title, stars=None):
     with conn:
         tid = conn.execute("INSERT INTO tracks (artist, title, origin) VALUES (?, ?, 'library')",
                            (artist, title)).lastrowid
-    library.add_to_playlist(conn, pid, tid)
+    if conn.execute("SELECT kind FROM playlists WHERE id = ?", (pid,)).fetchone()[0] == "mix":
+        library.add_to_mix(conn, pid, tid)
+    else:
+        library.add_to_playlist(conn, pid, tid)
     if stars:
         library.set_stars(conn, pid, tid, stars)
     return tid
 
 
-def setup_mine(conn):
-    folder = library.create_folder(conn, "style set")
-    pump = library.create_playlist(conn, "No More")
-    library.move_to_folder(conn, pump, folder)
-    song(conn, pump, "X CLUB.", "At Night (Extended Mix)", 5)
-    song(conn, pump, "Clouds", "Cyan", 4)
-    song(conn, pump, "Sam Alfred & Luuk Van Dijk", "Feel It", 3)
-    loose = library.create_playlist(conn, "Soul")                       # not in a folder: not mine for sets
+FOLDER = {}
+
+
+def setup_mine(conn, started=True):
+    """A set folder with a set "No More" (songs) and its Liked songs (one); returns its Liked songs' playlist id."""
+    folder = library.create_folder(conn, "style set", "sets")
+    FOLDER["id"] = folder
+    mine = library.folder_part(conn, folder, "liked")
+    the_set = conn.execute("SELECT id FROM playlists WHERE folder_id = ? AND kind = 'mix'", (folder,)).fetchone()[0]
+    library.rename_playlist(conn, the_set, "No More")
+    song(conn, the_set, "X CLUB.", "At Night (Extended Mix)", 5)
+    song(conn, the_set, "Clouds", "Cyan", 4)
+    song(conn, mine, "Sam Alfred & Luuk Van Dijk", "Feel It", 3)
+    other = library.create_folder(conn, "soul folder")                   # a playlist folder: not mine for sets
+    loose = library.create_playlist(conn, "Soul")
+    library.move_to_folder(conn, loose, other)
     song(conn, loose, "Aretha Franklin", "Respect", 5)
-    return pump
+    if started:
+        db.set_setting(conn, f"findsets:{folder}", True)
+    return mine
 
 
 def lines(*rows):
@@ -68,13 +81,15 @@ def check_all(lib):
 
 
 def test_queries_come_from_folder_playlists(lib):
-    setup_mine(lib)
+    setup_mine(lib, started=False)
+    assert set_suggest.queries(lib) == []                                # nothing until Find sets starts
+    db.set_setting(lib, f"findsets:{FOLDER['id']}", True)
     qs = set_suggest.queries(lib)
     texts = [q["text"] for q in qs]
     assert texts[0] == "X CLUB. dj set"                                   # the most-starred artist first
     assert "Clouds boiler room" in texts and "Sam Alfred dj set" in texts and "Luuk Van Dijk dj set" in texts
     assert "X CLUB. At Night set" in texts and "Clouds Cyan set" in texts  # 4–5★ songs, without version labels
-    assert not any("Aretha" in t for t in texts)                         # the loose playlist doesn't count
+    assert not any("Aretha" in t for t in texts)                         # a playlist folder doesn't count
     assert set_suggest.dj_names("Benwal b2b Sam Alfred at Intercell x Glitch Festival") == ["Benwal", "Sam Alfred"]
     assert set_suggest.dj_names("X CLUB. | Boiler Room: Sydney") == ["X CLUB"]
     assert set_suggest.dj_names("Clouds - Live at Lost Sundays Block Party") == ["Clouds"]
@@ -133,9 +148,9 @@ def test_score_and_list(lib, monkeypatch):
                                             "source": "comment", "details": {"likes": 3}, "lines": ls})
     states = dict(lib.execute("SELECT video_id, state FROM set_candidates"))
     assert states["d" * 11] == "no_tracklist" and states["a" * 11] == "read"
-    assert set_suggest.suggestions(lib)["items"] == []                   # not until its songs are looked for (#91)
+    assert set_suggest.suggestions(lib, FOLDER['id'])["items"] == []                   # not until its songs are looked for (#91)
     assert check_all(lib) == 2                                             # only the ones that would be shown
-    out = set_suggest.suggestions(lib)
+    out = set_suggest.suggestions(lib, FOLDER['id'])
     assert out["items"][0]["found"] == 9 and out["items"][0]["lines"] == 11  # the ID lines count as missing
     assert [x["video_id"] for x in out["items"]] == ["a" * 11, "b" * 11]
     assert out["items"][0]["songs"] == 3.5 and out["items"][1]["artist_lines"] == 4
@@ -150,7 +165,7 @@ def test_score_and_list(lib, monkeypatch):
                                             "details": {}, "lines": mine + lines(*[(f"N{j}", f"T{j}") for j in range(6)])})
     check_all(lib)
     cfg = CONFIG["set_suggest"]
-    assert len(set_suggest.suggestions(lib)["items"]) == cfg["shown"] + cfg["spare"]
+    assert len(set_suggest.suggestions(lib, FOLDER['id'])["items"]) == cfg["shown"] + cfg["spare"]
     with lib:
         lib.execute("UPDATE set_candidates SET state = 'dismissed' WHERE video_id LIKE '%e'")
 
@@ -198,21 +213,22 @@ def test_add_and_dismiss_through_the_app(lib, monkeypatch):
             "title": "X CLUB. Boiler Room", "channel": "BR", "duration": 3600, "source": "comment",
             "details": {}, "lines": ls}})
     check_all(lib)
-    got = client.get("/api/sets/suggested").json()
+    got = client.get(f"/api/folders/{FOLDER['id']}/suggested-sets").json()
     assert [x["video_id"] for x in got["items"]] == ["set00000001", "set00000002"] and got["searching"]
     assert got["items"][0]["image"].endswith("/set00000001/mqdefault.jpg")
 
     assert client.post("/api/sets/suggested/set00000002/dismiss").json() == {"ok": True}
-    r = client.post("/api/sets/suggested/set00000001/add").json()
+    r = client.post(f"/api/folders/{FOLDER['id']}/suggested-sets/set00000001/add").json()
     pid = r["playlist_id"]
+    assert lib.execute("SELECT folder_id FROM playlists WHERE id = ?", (pid,)).fetchone()[0] == FOLDER["id"]  # Liked sets
     assert lib.execute("SELECT kind FROM jobs WHERE id = ?", (r["job_id"],)).fetchone()[0] == "set"
     s = lib.execute("SELECT key, tracklist, title FROM sets WHERE playlist_id = ?", (pid,)).fetchone()
     assert tuple(s) == ("set00000001", "comment", None)                  # the tracklist kept; the set's job reads the rest
     assert lib.execute("SELECT count(*) FROM set_lines WHERE playlist_id = ?", (pid,)).fetchone()[0] == 9
     hint = lib.execute("SELECT hint FROM set_lines WHERE playlist_id = ? AND position = 0", (pid,)).fetchone()[0]
     assert json.loads(hint) == {"v": "v-X CLUB.-At Night", "a": "X CLUB.", "t": "At Night"}   # not searched again
-    assert client.get("/api/sets/suggested").json()["items"] == []
-    assert client.post("/api/sets/suggested/nope/add").status_code == 404
+    assert client.get(f"/api/folders/{FOLDER['id']}/suggested-sets").json()["items"] == []
+    assert client.post(f"/api/folders/{FOLDER['id']}/suggested-sets/nope/add").status_code == 404
     # a found set that's already one of mine isn't read again
     set_suggest.receive_search(lib, "X CLUB. dj set", [{"id": "set00000001", "title": "X CLUB.", "duration": 3600}])
     assert lib.execute("SELECT state FROM set_candidates WHERE video_id = 'set00000001'").fetchone()[0] == "added"
@@ -275,4 +291,4 @@ def test_sets_with_too_many_missing_songs_are_not_suggested(lib, monkeypatch):
     found = dict(lib.execute("SELECT video_id, found FROM set_candidates"))
     assert found == {"gappy000001": 10, "search00002": 7, "good0000003": 10}
     assert not any(t.startswith("Song ") for _, t in calls)              # the gappy one was judged by its text
-    assert [x["video_id"] for x in set_suggest.suggestions(lib)["items"]] == ["good0000003"]
+    assert [x["video_id"] for x in set_suggest.suggestions(lib, FOLDER['id'])["items"]] == ["good0000003"]

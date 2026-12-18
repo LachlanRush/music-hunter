@@ -4,7 +4,7 @@ import { BrowserEngine } from "./core/engine";
 import { playlistModel } from "./core/library";
 import { NativeEngine } from "./core/native";
 import { Player } from "./core/player";
-import { go, route } from "./core/router";
+import { go, route, upPath } from "./core/router";
 import { fullView, menu, toast } from "./ui/overlay";
 
 export const inApp = typeof window !== "undefined" && !!window.MHApp;
@@ -70,7 +70,7 @@ if (inApp) {
     if (fullView.get()) { fullView.set(false); return true; }
     const r = route.get();
     if (r.name === "results") { go(`/playlist/${r.id}`); return true; }
-    if (r.name !== "home") { go("/"); return true; }
+    if (r.name !== "home") { go(r.name === "playlist" ? upPath.get() : "/"); return true; }
     return false;
   };
   window.__mhShowPlaying = () => { if (player.state.get().track) fullView.set(true); };   // the notification was tapped

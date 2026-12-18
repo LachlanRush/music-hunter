@@ -35,11 +35,7 @@ def _copy_embedding(src: sqlite3.Connection, src_id: int, dst: sqlite3.Connectio
 def sync_seeds(lib: sqlite3.Connection, sess: sqlite3.Connection, playlist_id: int) -> dict:
     """Make the session's seeds match the playlist's starred tracks — or, while none is starred, all its tracks (each
     as [find] add_seed_stars; no minimum, 2026-11-11). Returns {'seeds', 'added', 'unstarred'}."""
-    starred = lib.execute("SELECT t.*, pt.stars AS playlist_stars FROM playlist_tracks pt JOIN tracks t ON t.id = pt.track_id"
-                          " WHERE pt.playlist_id = ? AND pt.stars IS NOT NULL", (playlist_id,)).fetchall()
-    if not starred:
-        starred = lib.execute("SELECT t.*, ? AS playlist_stars FROM playlist_tracks pt JOIN tracks t ON t.id = pt.track_id"
-                              " WHERE pt.playlist_id = ?", (CONFIG["find"]["add_seed_stars"], playlist_id)).fetchall()
+    starred = seed_rows(lib, playlist_id)
     by_lib = {r["library_id"]: r for r in sess.execute("SELECT id, library_id, stars FROM tracks WHERE library_id IS NOT NULL")}
     added = 0
     with sess:
@@ -64,6 +60,62 @@ def sync_seeds(lib: sqlite3.Connection, sess: sqlite3.Connection, playlist_id: i
     follow_removed_adds(lib, sess, playlist_id)
     mark_owned(lib, sess, playlist_id)
     return {"seeds": len(starred), "added": added, "unstarred": unstarred}
+
+
+def _kind(lib: sqlite3.Connection, playlist_id: int) -> tuple[str | None, int | None]:
+    r = lib.execute("SELECT kind, folder_id FROM playlists WHERE id = ?", (playlist_id,)).fetchone()
+    return (r[0], r[1]) if r else (None, None)
+
+
+def seed_rows(lib: sqlite3.Connection, playlist_id: int) -> list:
+    """The seeds' library rows, each with `playlist_stars`.
+
+    A playlist: its starred tracks — or, while none is starred, all its tracks (each as [find] add_seed_stars).
+    A set folder's Liked songs (§21): its songs (To rate only once starred) and every song in the folder's sets,
+    locked or not; a song's stars are its own (in Liked songs, or in the set), unstarred as add_seed_stars, the
+    highest where it's in several."""
+    default = CONFIG["find"]["add_seed_stars"]
+    kind, folder = _kind(lib, playlist_id)
+    if kind == "liked":
+        rows = lib.execute(
+            "SELECT t.*, pt.stars AS own FROM playlist_tracks pt JOIN tracks t ON t.id = pt.track_id"
+            " WHERE (pt.playlist_id = ? AND (pt.status != 'added' OR pt.stars IS NOT NULL))"
+            " OR pt.playlist_id IN (SELECT id FROM playlists WHERE folder_id = ? AND kind = 'mix')",
+            (playlist_id, folder if folder is not None else -1)).fetchall()
+        best: dict[int, dict] = {}
+        for r in rows:
+            d = dict(r)
+            d["playlist_stars"] = d.pop("own") or default
+            if r["id"] not in best or d["playlist_stars"] > best[r["id"]]["playlist_stars"]:
+                best[r["id"]] = d
+        return list(best.values())
+    starred = lib.execute("SELECT t.*, pt.stars AS playlist_stars FROM playlist_tracks pt JOIN tracks t ON t.id = pt.track_id"
+                          " WHERE pt.playlist_id = ? AND pt.stars IS NOT NULL", (playlist_id,)).fetchall()
+    if not starred:
+        starred = lib.execute("SELECT t.*, ? AS playlist_stars FROM playlist_tracks pt JOIN tracks t ON t.id = pt.track_id"
+                              " WHERE pt.playlist_id = ?", (default, playlist_id)).fetchall()
+    return starred
+
+
+def seed_members(lib: sqlite3.Connection, playlist_id: int) -> set[int]:
+    """Library tracks whose finds stay in the pool: the playlist's songs (and, for Liked songs, its folder's sets')."""
+    kind, folder = _kind(lib, playlist_id)
+    q = "SELECT track_id FROM playlist_tracks WHERE playlist_id = ?"
+    args: tuple = (playlist_id,)
+    if kind == "liked" and folder is not None:
+        q += " OR playlist_id IN (SELECT id FROM playlists WHERE folder_id = ? AND kind = 'mix')"
+        args += (folder,)
+    return {r[0] for r in lib.execute(q, args)}
+
+
+def seed_count(lib: sqlite3.Connection, playlist_id: int) -> tuple[int, int]:
+    """(seeds, starred seeds), for the Find music button."""
+    rows = seed_rows(lib, playlist_id)
+    kind, _ = _kind(lib, playlist_id)
+    if kind == "liked":
+        return len(rows), 0
+    starred = lib.execute("SELECT count(stars) FROM playlist_tracks WHERE playlist_id = ?", (playlist_id,)).fetchone()[0]
+    return len(rows), starred
 
 
 def playlist_songs(lib: sqlite3.Connection, playlist_id: int) -> tuple[set, list]:
@@ -99,7 +151,8 @@ def folder_offs(lib: sqlite3.Connection, playlist_id: int) -> tuple[set, list]:
 
     for r in lib.execute("SELECT t.video_id, t.artist, t.title FROM playlist_tracks pt JOIN playlists p"
                          " ON p.id = pt.playlist_id JOIN tracks t ON t.id = pt.track_id"
-                         " WHERE p.folder_id = ? AND p.id != ?", (row[0], playlist_id)):
+                         " WHERE p.folder_id = ? AND p.id != ? AND p.kind != 'set'",   # (a saved DJ set's songs
+                         (row[0], playlist_id)):                                         # are a source, §21)
         add(r)
     # (Offs in the folder's other playlists no longer count here: 2026-11-24, my note #128 — I want to teach this
     # playlist an Off of its own, e.g. a song better suited to another playlist in the folder.)
@@ -172,8 +225,7 @@ def drop_orphans(lib: sqlite3.Connection, sess: sqlite3.Connection, playlist_id:
     deleted, fingerprint and history kept). Unstarring doesn't count — the track is still in the playlist. A dropped
     track comes back if a seed still in the playlist suggests it (a later pull, or the seed added back).
     Returns {'dropped', 'returned'}."""
-    in_playlist = {r[0] for r in lib.execute("SELECT track_id FROM playlist_tracks WHERE playlist_id = ?",
-                                             (playlist_id,))}
+    in_playlist = seed_members(lib, playlist_id)
     refs = {r["id"] for r in sess.execute("SELECT id, library_id FROM tracks WHERE library_id IS NOT NULL")
             if r["library_id"] in in_playlist}
     rows = sess.execute(

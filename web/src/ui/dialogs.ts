@@ -30,8 +30,9 @@ export function ask(title: string, {detail = "", ok = "OK", cancel = "Cancel", d
     <button class="btn ${danger ? "danger-fill" : "primary"}" data-yes>${esc(ok)}</button></div></form>`, () => true, false);
 }
 
-export function askText(title: string, {value = "", placeholder = "", ok = "Save", inputmode = ""} = {}): Promise<string | null> {
-  return open(`<form><h3>${esc(title)}</h3>
+export function askText(title: string, {value = "", placeholder = "", ok = "Save", inputmode = "", detail = ""}:
+    {value?: string; placeholder?: string; ok?: string; inputmode?: string; detail?: string} = {}): Promise<string | null> {
+  return open(`<form><h3>${esc(title)}</h3>${detail ? `<p>${esc(detail)}</p>` : ""}
     <input type="text" value="${esc(value)}" placeholder="${esc(placeholder)}" ${inputmode ? `inputmode="${inputmode}"` : ""} maxlength="200">
     <div class="row"><button type="button" class="btn" data-no>Cancel</button>
     <button class="btn primary" data-yes>${esc(ok)}</button></div></form>`, (i) => i?.value.trim() || null, null);

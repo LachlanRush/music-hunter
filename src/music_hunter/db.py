@@ -441,7 +441,8 @@ MIGRATIONS = [
     ("playlist_tracks", "starred_at", "TEXT"),
     ("playlists", "folder_id", "INTEGER REFERENCES folders(id) ON DELETE SET NULL"),   # its folder on the home page
     ("playlists", "position", "INTEGER"),            # its place on the home page (dragged); NULL: after, oldest first
-    ("playlists", "kind", "TEXT NOT NULL DEFAULT 'playlist'"),   # §20.11: 'playlist' | 'set'; §20.15: 'mix' (my own set)
+    ("playlists", "kind", "TEXT NOT NULL DEFAULT 'playlist'"),   # §20.11: 'playlist' | 'set'; §20.15: 'mix' (my own set);
+                                                     # §21: 'liked' (a set folder's Liked songs), 'likedsets' (its Liked sets)
     ("folders", "position", "INTEGER"),
     ("playlists", "played_at", "TEXT"),
     ("tracks", "grid", "TEXT"),                      # beat grid and phrase marks for Rekordbox (grid.py, JSON; 2026-11-13)
@@ -467,6 +468,7 @@ MIGRATIONS = [
     ("set_lines", "hint", "TEXT"),                     # JSON {"v", "a", "t"}: found when the set was suggested
     ("folders", "tab", "TEXT NOT NULL DEFAULT 'playlists'"),   # §20.15: the Home tab it's on: 'playlists' | 'sets'
     ("tracks", "grid_fix", "TEXT"),                    # §20.15: my fix to its beat grid, JSON {"beats": ±1–3, "ms": ±}
+    ("playlists", "locked", "INTEGER NOT NULL DEFAULT 0"),   # §21: my set is complete (no adding, removing, reordering)
 ]
 
 

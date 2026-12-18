@@ -15,6 +15,7 @@ export function playlistItems(p: Playlist, after: () => void = () => {}, removed
     if (at) menu.set({...at, items, key: undefined} as MenuSpec);
   };
   if (p.kind === "set" || p.kind === "mix") return setItems(p, m, after, removed);
+  if (p.kind === "liked" || p.kind === "likedsets") return likedItems(p, m, after);
   const items: MenuItem[] = [
     {label: "Edit details", act: () => editing.set({pid: p.id, name: p.name, description: p.description ?? ""})},
     {label: p.image ? "Change picture" : "Add picture", act: async () => {
@@ -64,6 +65,40 @@ export function playlistItems(p: Playlist, after: () => void = () => {}, removed
   return items;
 }
 
+/** A set folder's Liked songs and Liked sets (§21): made with the folder and going with it, so no rename, move or
+ * delete; Liked songs keeps a playlist's picture, Download, Sync and Results. */
+function likedItems(p: Playlist, m: PlaylistModel, after: () => void): MenuItem[] {
+  const items: MenuItem[] = [{label: p.image ? "Change picture" : "Add picture", act: async () => {
+    const f = await pickPicture();
+    if (f) { await m.picture(f); after(); }
+  }}];
+  if (p.kind === "likedsets") return items;
+  const app = typeof window !== "undefined" ? window.MHApp : undefined;
+  if (app) {
+    let st: {on?: boolean; tracks?: number; stored?: number} = {};
+    try { st = JSON.parse(app.offlineState(p.id)); } catch { /* off */ }
+    const label = !st.on ? "Download" : (st.stored ?? 0) < (st.tracks ?? 0) ? "Downloading" : "Downloaded";
+    items.push({label, off: !st.on, act: async () => {
+      if (st.on && !await ask("Remove the downloads from this phone?", {detail: "It will still play while you're connected.", ok: "Remove"})) return;
+      app.offlineSet(p.id, !st.on);
+    }});
+  }
+  const syncId = `sync:${p.id}`;
+  let sync = p.sync;
+  showSync(syncId, sync);
+  items.push({label: syncLabel(sync), off: !sync?.on, id: syncId, keep: true, act: async () => {
+    const on = !sync?.on;
+    sync = {...(sync ?? {tracks: 0, ready: 0}), on};
+    showSync(syncId, sync);
+    await m.setSync(on);
+    after();
+    if (on) watchSync(p.id, syncId, (s) => (sync = s));
+  }});
+  if (sync?.on) watchSync(p.id, syncId, (s) => (sync = s));
+  items.push({label: "Results", act: () => go(`/playlist/${p.id}/results`)});
+  return items;
+}
+
 /** A DJ set's options (§20.11), and my own set's (§20.15): no Find music, Refresh or Merge; folders on the Sets tab. */
 function setItems(p: Playlist, m: PlaylistModel, after: () => void, removed?: () => void): MenuItem[] {
   const sub = (items: MenuItem[]) => {
@@ -81,6 +116,11 @@ function setItems(p: Playlist, m: PlaylistModel, after: () => void, removed?: ()
     }},
     {label: "Find songs again", act: async () => { await m.retry(); after(); }},
   ];
+  if (!dj) items.push({label: p.locked ? "Unlock set" : "Lock set (complete)", act: async () => {   // §21
+    try { await api(`/api/playlists/${p.id}/lock`, {locked: !p.locked}, "PUT"); } catch (e) { toast((e as Error).message); }
+    await m.load(true);
+    after();
+  }});
   items.push(
     {label: "Edit details", act: () => editing.set({pid: p.id, name: p.name, description: p.description ?? ""})},
     {label: p.image ? "Change picture" : "Add picture", act: async () => {
@@ -128,11 +168,12 @@ function setItems(p: Playlist, m: PlaylistModel, after: () => void, removed?: ()
 function folderItems(p: Playlist, m: PlaylistModel, after: () => void): MenuItem[] {
   const move = (id: number | null) => async () => { await m.setFolder(id); after(); };
   const tab = p.kind === "set" || p.kind === "mix" ? "sets" : "playlists";
+  const sets = tab === "sets";
   return [
     {heading: "Move to folder"},
     ...(p.folders ?? []).map((f): MenuItem => ({label: `${f.id === p.folder_id ? "✓ " : ""}${f.name}`, act: move(f.id)})),
-    {label: "New folder…", act: async () => {
-      const name = await askText("New folder", {placeholder: "Folder name", ok: "Create"});
+    {label: sets ? "New set folder…" : "New folder…", act: async () => {
+      const name = await askText(sets ? "New set folder" : "New folder", {placeholder: "Folder name", ok: "Create"});
       if (!name) return;
       const r = await api<{folder_id: number}>("/api/folders", {name, tab});
       await move(r.folder_id)();
@@ -184,8 +225,10 @@ function watchSync(pid: number, id: string, seen: (s: Playlist["sync"]) => void)
 export function addToSetItem(t: {id: number; title: string}): MenuItem {
   return {label: "Add to set…", keep: true, act: async () => {
     const at = menu.get();
-    let mixes = (cached<{id: number; name: string; kind?: string}[]>("next:playlists") ?? []).filter((q) => q.kind === "mix");
-    try { mixes = (await api<{id: number; name: string; kind?: string}[]>("/api/playlists")).filter((q) => q.kind === "mix"); }
+    type Summary = {id: number; name: string; kind?: string; locked?: number | boolean};
+    const open = (q: Summary) => q.kind === "mix" && !q.locked;           // (a locked set takes no more songs, §21)
+    let mixes = (cached<Summary[]>("next:playlists") ?? []).filter(open);
+    try { mixes = (await api<Summary[]>("/api/playlists")).filter(open); }
     catch { /* what's kept */ }
     const add = (pid: number, name: string) => async () => {
       try {

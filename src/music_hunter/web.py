@@ -96,6 +96,7 @@ async def lifespan(app):
     analysis.drop_unfinished(conn)                  # v5: nobody waits for tracks queued for the PC before a restart
     library.fix_quality_marks(conn)                 # an M4A mark on a file that isn't one: fetch it again
     library.clean_descriptions(conn)                # Spotify's "Playlist · <owner> · N items" isn't a description
+    library.ensure_set_folders(conn)                # §21: every set folder has its Liked songs and Liked sets
     worker.start_if_needed()
 
     def resume_sessions():
@@ -679,7 +680,10 @@ def order_tracks(playlist_id: int, body: OrderBody) -> dict:
     """My own order of tracks with the same stars, after a drag."""
     conn = db.connect()
     if _playlist_or_404(conn, playlist_id)["kind"] == "mix":     # my own set: any order (§20.15)
-        library.order_mix(conn, playlist_id, body.ids)
+        try:
+            library.order_mix(conn, playlist_id, body.ids)
+        except ValueError as e:
+            raise HTTPException(400, str(e))
         sync.request()
         return {"ok": True}
     try:
@@ -809,7 +813,9 @@ def rename_folder(folder_id: int, body: FolderBody) -> dict:
 
 @app.delete("/api/folders/{folder_id}")
 def delete_folder(folder_id: int) -> dict:
-    library.delete_folder(db.connect(), folder_id)
+    conn = db.connect()
+    for pid in library.delete_folder(conn, folder_id):   # a set folder's Liked songs (and its Find music), Liked sets
+        _delete_playlist_now(conn, pid)
     sync.request()                                # the laptop folders follow
     return {"ok": True}
 
@@ -822,7 +828,7 @@ def move_playlist(playlist_id: int, body: MoveBody) -> dict:
     try:
         library.move_to_folder(conn, playlist_id, body.folder_id if body.folder_id and body.folder_id > 0 else None)
     except ValueError as e:
-        raise HTTPException(404, str(e))
+        raise HTTPException(400, str(e))
     _after_membership_change(conn, playlist_id)    # its folder's Offs (#49) now count, or stop counting (and the laptop
                                                    # copy moves into the folder: _after_membership_change requests sync)
     if was is not None and was != body.folder_id:   # the folder it left offers its songs again (#50)
@@ -888,12 +894,18 @@ def new_playlist(body: NewPlaylist) -> dict:
 
 class SetBody(BaseModel):
     link: str
+    folder_id: int | None = None      # §21: saved in this set folder's Liked sets
 
 
 # --- my own sets (§20.15, thread #105): songs in my order, mixed one into the next --------------------------------------
 
 class MixBody(BaseModel):
     name: str | None = None
+    folder_id: int | None = None      # §21: in a set folder
+
+
+class LockBody(BaseModel):
+    locked: bool
 
 
 class MixSongBody(BaseModel):
@@ -916,8 +928,24 @@ class GridFixBody(BaseModel):
 
 @app.post("/api/mixes")
 def new_mix(body: MixBody) -> dict:
-    """A new set of my own (the Sets tab's New set)."""
-    return {"playlist_id": library.create_mix(db.connect(), body.name or "")}
+    """A new set of my own (the Sets tab's New set, or a set folder's + New set)."""
+    try:
+        return {"playlist_id": library.create_mix(db.connect(), body.name or "",
+                                                  body.folder_id if body.folder_id and body.folder_id > 0 else None)}
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@app.put("/api/playlists/{playlist_id}/lock")
+def lock_mix(playlist_id: int, body: LockBody) -> dict:
+    """Lock my set once it's complete (§21): no adding, removing or reordering; stars still change."""
+    conn = db.connect()
+    _playlist_or_404(conn, playlist_id)
+    try:
+        library.set_locked(conn, playlist_id, body.locked)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return {"locked": body.locked}
 
 
 @app.post("/api/playlists/{playlist_id}/mix-songs")
@@ -930,6 +958,8 @@ def add_mix_song(playlist_id: int, body: MixSongBody) -> dict:
     except ValueError as e:
         raise HTTPException(400, str(e))
     analysis.wake_for_grids(conn)                    # its beat grid, if it hasn't one yet
+    if added:
+        _after_membership_change(conn, playlist_id)  # its folder's Liked songs' Find music: a new seed (§21)
     return {"added": added}
 
 
@@ -990,6 +1020,8 @@ def new_set(body: SetBody) -> dict:
     conn = db.connect()
     try:
         pid = sets.create(conn, body.link)
+        if body.folder_id and body.folder_id > 0:
+            library.move_to_folder(conn, pid, body.folder_id)
     except ValueError as e:
         raise HTTPException(400, str(e))
     job_id = jobs.enqueue(conn, "set", pid)
@@ -1014,18 +1046,47 @@ def paste_tracklist(playlist_id: int, body: TracklistBody) -> dict:
     return {"job_id": job_id}
 
 
-@app.get("/api/sets/suggested")
-def suggested_sets() -> dict:
-    """Suggested DJ sets (§20.13): found on YouTube, with a tracklist that fits my folder playlists, best first."""
-    return set_suggest.suggestions(db.connect_library())
+def _set_folder_or_404(conn, folder_id: int) -> None:
+    if not conn.execute("SELECT 1 FROM folders WHERE id = ? AND tab = 'sets'", (folder_id,)).fetchone():
+        raise HTTPException(404, "No such set folder")
 
 
-@app.post("/api/sets/suggested/{video_id}/add")
-def add_suggested_set(video_id: str) -> dict:
-    """Add a suggested set: it becomes a normal set (its tracklist already read); its songs are found in the background."""
+@app.get("/api/folders/{folder_id}/suggested-sets")
+def suggested_sets(folder_id: int) -> dict:
+    """A set folder's suggested DJ sets (§20.13, §21): found on YouTube, with a tracklist that fits its sets and Liked
+    songs, best first."""
     conn = db.connect_library()
+    _set_folder_or_404(conn, folder_id)
+    return set_suggest.suggestions(conn, folder_id)
+
+
+@app.post("/api/folders/{folder_id}/find-sets")
+def start_find_sets(folder_id: int) -> dict:
+    """Find sets for a set folder (its Liked sets' button): searches planned at once, the PC woken for them."""
+    conn = db.connect_library()
+    _set_folder_or_404(conn, folder_id)
+    if not conn.execute("SELECT 1 FROM playlist_tracks pt JOIN playlists p ON p.id = pt.playlist_id"
+                        " WHERE p.folder_id = ? AND p.kind IN ('liked', 'mix')", (folder_id,)).fetchone():
+        raise HTTPException(400, "Add a song to a set or Liked songs first")
+    queued = set_suggest.start(conn, folder_id)
+    db.log_event(conn, "find_sets_started", folder_id=folder_id, queued=queued)
+    if CONFIG["worker"]["mode"] == "remote":
+        if not analysis.worker_connected(conn):
+            db.log_event(conn, "pc_wake", reason="find_sets", problem=analysis.wake())
+    else:
+        set_suggest.run_local()
+    set_suggest.run_checks()
+    return set_suggest.suggestions(conn, folder_id)
+
+
+@app.post("/api/folders/{folder_id}/suggested-sets/{video_id}/add")
+def add_suggested_set(folder_id: int, video_id: str) -> dict:
+    """Add a suggested set to the folder's Liked sets: it becomes a normal set (its tracklist already read); its songs
+    are found in the background."""
+    conn = db.connect_library()
+    _set_folder_or_404(conn, folder_id)
     try:
-        pid = set_suggest.add(conn, video_id)
+        pid = set_suggest.add(conn, video_id, folder_id)
     except KeyError:
         raise HTTPException(404, "No such suggestion")
     job_id = jobs.enqueue(conn, "set", pid)
@@ -1096,7 +1157,8 @@ def get_playlist(playlist_id: int) -> dict:
                 "art": f"/art/{t['id']}" if t["has_art"] else None,
                 "bpm_shown": tempo.shown_bpm(t["bpm"], around), "rate": rate, "tempo_note": note,
                 "copy": _ready_copy(scope, playlist_id, t, rate, eq.tag(e))}
-    return {"id": p["id"], "name": p["name"], "description": p["description"],
+    return {**_set_folder_view(conn, p, tracks, view),
+            "id": p["id"], "name": p["name"], "description": p["description"],
             "image": library.cover_url(p["id"], p["image_path"]),
             "job": _job_view(jobs.latest_for(conn, playlist_id)),
             "deleted": [{**d, "eq": eq.load(d["eq"]), "art": f"/art/{d['id']}" if d["has_art"] else None,
@@ -1113,6 +1175,39 @@ def get_playlist(playlist_id: int) -> dict:
             "folder_id": p["folder_id"],
             "folders": [f for f in library.list_folders(conn) if f["tab"] == library.tab_of(p["kind"])],
             "min_stars": db.get_setting(conn, f"min_stars:{playlist_id}", 0)}
+
+
+def _set_folder_view(conn, p, tracks: list[dict], view) -> dict:
+    """§21: what a set folder's pages need beyond a playlist's. My set: locked, and (while unlocked) the folder's Liked
+    songs not in it, to add from. Liked sets: the folder's saved DJ sets. A saved DJ set: its Liked sets (back goes
+    there). Liked songs and Liked sets: their folder's name."""
+    out: dict = {"locked": bool(p["locked"]) if "locked" in p.keys() else False}
+    folder = p["folder_id"]
+    if folder is not None and p["kind"] in library.FIXED_KINDS + ("mix", "set"):
+        f = conn.execute("SELECT name, tab FROM folders WHERE id = ?", (folder,)).fetchone()
+        if f and f["tab"] == "sets":
+            out["set_folder"] = {"id": folder, "name": f["name"],
+                                 "liked": library.folder_part(conn, folder, "liked"),
+                                 "likedsets": library.folder_part(conn, folder, "likedsets")}
+            if p["kind"] == "set":
+                out["up"] = out["set_folder"]["likedsets"]
+    if p["kind"] == "mix" and out.get("set_folder") and not out["locked"]:
+        lid = out["set_folder"]["liked"]
+        have = {t["id"] for t in tracks}
+        if lid:
+            out["liked_pool"] = [view(t) for t in library.playlist_tracks(conn, lid) if t["id"] not in have]
+    if p["kind"] == "likedsets":
+        out["djsets"] = [{**dict(r), "image": library.cover_url(r["id"], r["image_path"])} for r in conn.execute(
+            "SELECT p.id, p.name, p.image_path, s.channel, s.duration_s, s.source,"
+            " (SELECT count(*) FROM set_lines l WHERE l.playlist_id = p.id) AS lines,"
+            " (SELECT count(*) FROM set_lines l WHERE l.playlist_id = p.id AND l.status = 'found') AS found"
+            " FROM playlists p JOIN sets s ON s.playlist_id = p.id WHERE p.folder_id = ? AND p.kind = 'set'"
+            " ORDER BY s.added_at DESC, p.id DESC", (folder,))]
+        out["find_sets"] = set_suggest.started(conn, folder) if folder is not None else False
+        out["folder_songs"] = conn.execute(
+            "SELECT count(DISTINCT pt.track_id) FROM playlist_tracks pt JOIN playlists q ON q.id = pt.playlist_id"
+            " WHERE q.folder_id = ? AND q.kind IN ('liked', 'mix')", (folder,)).fetchone()[0]
+    return out
 
 
 class SyncBody(BaseModel):
@@ -1268,7 +1363,10 @@ def rename_playlist(playlist_id: int, body: RenameBody) -> dict:
     conn = db.connect()
     _playlist_or_404(conn, playlist_id)
     if body.name is not None:
-        library.rename_playlist(conn, playlist_id, body.name)
+        try:
+            library.rename_playlist(conn, playlist_id, body.name)
+        except ValueError as e:
+            raise HTTPException(400, str(e))
     if "description" in body.model_fields_set:
         library.set_description(conn, playlist_id, body.description)
     sync.request()
@@ -1292,7 +1390,8 @@ class MergeBody(BaseModel):
 def merge_playlist(playlist_id: int, body: MergeBody) -> dict:
     """Merge this playlist into another, then delete it (feedback #44)."""
     conn = db.connect()
-    _playlist_or_404(conn, playlist_id)
+    if _playlist_or_404(conn, playlist_id)["kind"] != "playlist" or _playlist_or_404(conn, body.into)["kind"] != "playlist":
+        raise HTTPException(400, "Only playlists merge")
     try:
         new = library.merge_into(conn, playlist_id, body.into)
     except ValueError as e:
@@ -1305,7 +1404,13 @@ def merge_playlist(playlist_id: int, body: MergeBody) -> dict:
 @app.delete("/api/playlists/{playlist_id}")
 def delete_playlist(playlist_id: int) -> dict:
     conn = db.connect()
-    _playlist_or_404(conn, playlist_id)
+    if _playlist_or_404(conn, playlist_id)["kind"] in library.FIXED_KINDS:
+        raise HTTPException(400, "Liked songs and Liked sets go only with their folder")
+    _delete_playlist_now(conn, playlist_id)
+    return {"ok": True}
+
+
+def _delete_playlist_now(conn, playlist_id: int) -> None:
     name, kind = conn.execute("SELECT name, kind FROM playlists WHERE id = ?", (playlist_id,)).fetchone()
     if kind == "set":
         sets.delete(conn, playlist_id)                 # its lines and its audio too (§20.11)
@@ -1314,7 +1419,6 @@ def delete_playlist(playlist_id: int) -> dict:
     db.log_event(conn, "playlist_deleted", playlist_id=playlist_id, name=name)
     wait_follow_ups()                                  # its Find music may still be catching up with a change
     _delete_session(playlist_id)
-    return {"ok": True}
 
 
 def _delete_session(playlist_id: int) -> None:
@@ -1587,19 +1691,19 @@ def find_state(playlist_id: int) -> dict:
     """Find music for this playlist: none (not started) / preparing (progress) / ready / error."""
     conn = db.connect()
     _playlist_or_404(conn, playlist_id)
-    starred, tracks = conn.execute("SELECT count(stars), count(*) FROM playlist_tracks WHERE playlist_id = ?",
-                                   (playlist_id,)).fetchone()
-    # No minimum of starred tracks: while none is starred, every track is a seed.
-    return {**find.state(playlist_id, workers.get(playlist_id)), "seeds": starred or tracks, "starred": starred}
+    seeds, starred = find.seed_count(conn, playlist_id)
+    # No minimum of starred tracks: while none is starred, every track is a seed. (Liked songs, §21: its songs and
+    # its folder's sets'.)
+    return {**find.state(playlist_id, workers.get(playlist_id)), "seeds": seeds, "starred": starred}
 
 
 @app.post("/api/playlists/{playlist_id}/find")
 def start_find(playlist_id: int) -> dict:
     """First time: create the playlist's session, copy its starred tracks in as seeds, start pulling and filling."""
     conn = db.connect()
-    if _playlist_or_404(conn, playlist_id)["kind"] != "playlist":
+    if _playlist_or_404(conn, playlist_id)["kind"] not in ("playlist", "liked"):
         raise HTTPException(400, "Find music isn't for sets")
-    if not conn.execute("SELECT 1 FROM playlist_tracks WHERE playlist_id = ?", (playlist_id,)).fetchone():
+    if not find.seed_count(conn, playlist_id)[0]:
         raise HTTPException(400, "Add a song first — Find music searches from the playlist's tracks")
     find.sync_seeds(conn, db.connect(playlist_id), playlist_id)
     session_worker(playlist_id).start_if_needed()

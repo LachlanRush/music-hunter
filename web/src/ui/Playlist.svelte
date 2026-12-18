@@ -5,7 +5,7 @@
   import { api, busy, cached, keep, type Playlist, type Track } from "../core/api";
   import { tint } from "../core/colour";
   import { findSimilar, playlistModel } from "../core/library";
-  import { go, route } from "../core/router";
+  import { go, route, upPath } from "../core/router";
   import { clock, litLines } from "../core/sets";
   import { player } from "../app";
   import { ask, askText } from "./dialogs";
@@ -16,6 +16,7 @@
   import { editing, eqEdit, menuAt, menuPoint, sheet, toast, transitionEdit, type MenuItem } from "./overlay";
   import { addToSetItem, playlistItems } from "./playlistMenu";
   import TrackRow from "./TrackRow.svelte";
+  import LikedSets from "./LikedSets.svelte";
 
   let { id }: { id: number } = $props();
   // svelte-ignore state_referenced_locally
@@ -34,6 +35,20 @@
 
   const p = $derived($data);
   $effect(() => { if (p) player.update(p); });
+  // Back (the arrow and the phone's button): a saved DJ set to its folder's Liked sets (§21), the rest to Home.
+  const up = $derived(p?.up ? `/playlist/${p.up}` : "/");
+  $effect(() => { upPath.set(up); });
+  onDestroy(() => upPath.set("/"));
+  // §21: a set folder's Liked sets (its saved DJ sets and suggestions), and my set's Liked songs to add from.
+  const likedSets = $derived(p?.kind === "likedsets");
+  const locked = $derived(!!p?.locked);
+  let adding = $state<number | null>(null);
+  async function addFromLiked(t: Track) {
+    adding = t.id;
+    try { await api(`/api/playlists/${id}/mix-songs`, {track_id: t.id}); await model.load(true); }
+    catch (e) { toast(`Couldn't add it: ${(e as Error).message}`); }
+    adding = null;
+  }
   $effect.pre(() => { void tint(p?.image ?? null); });   // (before drawing, so a known colour is there at once)
   $effect(() => { if (p) document.title = `${p.name} · Music Hunter`; });
 
@@ -114,7 +129,7 @@
     stopWatch = model.watch();
     const stop = pressable(main!, {
       pick: (el) => (el.closest(".stars, .more, .menu") ? null : el.closest("li[data-row]")),
-      canDrag: (li) => !!li.closest("ol.tracks") && !sortOrder && !!li.dataset.row,
+      canDrag: (li) => !!li.closest("ol.tracks") && !sortOrder && !!li.dataset.row && !p?.locked,
       menu: (li, x, y) => { const t = byId(Number(li.dataset.row)); if (t) menuPoint(x, y, trackItems(t)); },
       start: (li) => {
         const sid = Number(li.dataset.row), stars = Number(li.dataset.stars);
@@ -230,8 +245,8 @@
                                                       placeholder: "BPM", ok: "Set", inputmode: "decimal"});
       if (v) await model.ownBpm(t.id, Number(v));
     }});
-    items.push("hr", {label: mixed ? "Remove from this set" : "Remove from this playlist", danger: true,
-                      act: () => keepView(null, () => model.remove(t.id))});
+    if (!(mixed && locked)) items.push("hr", {label: mixed ? "Remove from this set" : "Remove from this playlist", danger: true,
+                                              act: () => keepView(null, () => model.remove(t.id))});
     return items;
   }
   function clearSort() {
@@ -319,17 +334,20 @@
   <Notices />
   {#if p}
     <section class="head">
-      <button class="backlink" aria-label="Back to the playlists" onclick={() => go("/")}>‹</button>
-      <div class="cover">{#if p.image}<img src={p.image} alt="">{:else}{p.name.slice(0, 1).toUpperCase()}{/if}</div>
+      <button class="backlink" aria-label="Back" onclick={() => go(up)}>‹</button>
+      <div class="cover" class:liked={p.kind === "liked" || likedSets}>{#if p.image}<img src={p.image} alt="">{:else if p.kind === "liked"}♥{:else if likedSets}♪{:else}{p.name.slice(0, 1).toUpperCase()}{/if}</div>
       <div class="head-text">
+        {#if p.set_folder}<div class="kicker">{p.set_folder.name}</div>{/if}
         <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
-        <h1 onclick={() => editing.set({pid: id, name: p.name, description: p.description ?? ""})}>{p.name}</h1>
+        <h1 onclick={() => { if (p.kind !== "liked" && !likedSets) editing.set({pid: id, name: p.name, description: p.description ?? ""}); }}>{p.name}</h1>
         {#if p.description}
           <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
           <p class="desc" onclick={() => editing.set({pid: id, name: p.name, description: p.description ?? ""})}>{p.description}</p>
         {/if}
         {#if mixed}
-          <div class="meta">{["My set", plural(p.tracks.length, "song"), length(total), p.tempo?.on && p.tempo.target ? `${Math.round(p.tempo.target)} BPM` : ""].filter(Boolean).join(" · ")}</div>
+          <div class="meta">{[p.set_folder ? "" : "My set", plural(p.tracks.length, "song"), length(total), p.tempo?.on && p.tempo.target ? `${Math.round(p.tempo.target)} BPM` : "", locked ? "🔒 Locked" : ""].filter(Boolean).join(" · ")}</div>
+        {:else if likedSets}
+          <div class="meta">{plural(p.djsets?.length ?? 0, "set")}</div>
         {:else if st}
           <div class="meta">{["Set", st.duration_s ? length(st.duration_s) : "", st.lines.length ? `${foundCount} of ${plural(st.lines.length, "song")} found` : ""].filter(Boolean).join(" · ")}</div>
         {:else}
@@ -338,6 +356,9 @@
       </div>
     </section>
 
+    {#if likedSets}
+      <LikedSets {p} onchange={() => model.load(true)} />
+    {:else}
     <section class="actions">
       <button class="play-big" aria-label={mine && $s.playing ? "Pause" : "Play"} onclick={playAll}>
         <svg viewBox="0 0 24 24"><path d={mine && $s.playing ? PAUSE : PLAY}/></svg></button>
@@ -374,6 +395,7 @@
                if (!raw) void model.saveTempo({bpm: null}); else if (v >= 60 && v <= 200) void model.saveTempo({bpm: v}); }}> BPM</label>
     </section>
     {/if}
+    {/if}
 
     {#if find?.state === "preparing"}
       <section class="box">
@@ -400,6 +422,7 @@
     {#if $error}<div class="error">{$error}</div>{/if}
 
     <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+    {#if !likedSets}
     <div class="lists" onclick={rowClick}>
       {#if st}
         <section class="set-row" class:on={setOn}>
@@ -455,10 +478,26 @@
                 </li>
               {/if}
             {:else}
-              <li class="empty meta">No songs yet. Add them from any playlist: a song's ⋯ → Add to set…</li>
+              <li class="empty meta">No songs yet. {p.liked_pool?.length ? "Add them from Liked songs below, or" : "Add them"} from any playlist: a song's ⋯ → Add to set…</li>
             {/each}
           </ol>
         </section>
+        {#if p.liked_pool?.length}
+          <section class="from-liked">
+            <h2>From Liked songs <span class="meta">{plural(p.liked_pool.length, "song")}</span></h2>
+            <ol>
+              {#each p.liked_pool as t (t.id)}
+                <li class="pool-row" class:unavailable={!t.audio}>
+                  {#if t.art}<img class="art" src={t.art} alt="" loading="lazy">{:else}<span class="art">♪</span>{/if}
+                  <div class="t"><b>{t.title}</b><span>{t.artist}</span>
+                    <span class="sub">{t.stars ? "★".repeat(t.stars) + " • " : ""}{t.bpm_shown ? `${t.bpm_shown} BPM` : ""}</span></div>
+                  <button class="add-one" aria-label={`Add ${t.title} to this set`} disabled={adding === t.id}
+                          onclick={() => addFromLiked(t)}>+</button>
+                </li>
+              {/each}
+            </ol>
+          </section>
+        {/if}
       {:else if sorted}
         <div class="sortbar"><span>Sorted by sound like <b>{sortOrder?.title}</b></span>
           <button class="link" onclick={clearSort}>Back to normal order</button></div>
@@ -507,8 +546,9 @@
         {/if}
       {/if}
     </div>
+    {/if}
 
-    {#if !st && !mixed}
+    {#if !st && !mixed && !likedSets}
     <form class="add-song" onsubmit={addSong}>
       <input type="url" bind:value={link} placeholder="Add a song — Spotify or YouTube Music link" aria-label="Song link" required>
       <button class="btn" type="submit">Add</button>
@@ -566,6 +606,22 @@
   h1 { font: 800 clamp(30px, 6vw, 56px)/1.05 var(--display); letter-spacing: -0.03em; margin: 0 0 8px; overflow-wrap: anywhere; cursor: text; }
   .desc { margin: 0 0 8px; color: var(--muted); font-size: 14px; line-height: 1.45; max-width: 60ch; white-space: pre-line; cursor: text; }
   .head .meta { font-size: 14px; color: var(--fg); opacity: .85; }
+  .kicker { font: 600 12px var(--body); text-transform: uppercase; letter-spacing: .08em; color: var(--muted); margin-bottom: 4px; }
+  .cover.liked { background: linear-gradient(135deg, #3b2a6b, #1f5d64); color: rgba(255, 255, 255, 0.85); }
+  .from-liked .pool-row { display: grid; grid-template-columns: 44px minmax(0, 1fr) auto; gap: 12px; align-items: center;
+    padding: 6px 8px; margin-inline: -8px; border-radius: 6px; }
+  @media (hover: hover) { .from-liked .pool-row:hover { background: rgba(255, 255, 255, 0.07); } }
+  .from-liked .art { width: 44px; height: 44px; border-radius: 4px; background: var(--raised); object-fit: cover; display: grid;
+    place-items: center; color: var(--faint); }
+  .from-liked .t { display: grid; min-width: 0; }
+  .from-liked .t b { font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .from-liked .t span { color: var(--muted); font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .from-liked .t .sub { color: var(--faint); font-size: 12px; }
+  .from-liked .unavailable { opacity: .45; }
+  .add-one { width: 34px; height: 34px; border-radius: 50%; border: 1px solid rgba(255, 255, 255, 0.35); background: none;
+    color: var(--fg); font: 400 22px/1 var(--body); cursor: pointer; }
+  .add-one:hover:not(:disabled) { border-color: var(--fg); }
+  .add-one:disabled { opacity: .4; }
   .actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
   .actions .play-big { width: 44px; height: 44px; }
   .actions .play-big svg { width: 20px; height: 20px; }

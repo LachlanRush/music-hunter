@@ -3,8 +3,9 @@
 The app looks for DJ sets on YouTube by itself and lists those whose tracklist fits my taste, in the Sets tab
 ("Suggested"), with Add (it becomes a normal set, §20.11) and Dismiss.
 
-- **My songs** are the songs in playlists inside a folder on Home (style set, disco set …), not the loose ones in the
-  built-in Playlists section (`[set_suggest] folders` can name the folders). Later: a "use for sets" switch per playlist.
+- **My songs** are, per set folder (§21, 2026-12-18), the songs in its sets and its Liked songs; a folder's searches
+  start with its Liked sets' Find sets button. Suggestions are scored per folder and shown on its Liked sets page.
+  (Until §21: the songs in every playlist folder, shown on the Sets tab.)
 - **Searching**: a round a day (`round_hours`) of YouTube searches — each folder artist's "<artist> dj set" and
   "<artist> boiler room", most-starred first; each 4–5★ song's "<artist> <title> set" (YouTube searches descriptions,
   so it finds sets that list the song); the DJs of sets I've added. A query isn't run again for `requery_days`.
@@ -45,10 +46,32 @@ class Known:
     rated: dict = field(default_factory=dict)        # title key -> [(artists, value)]: Find music + (1) and − (−1)
 
 
-def _folder_playlists(lib) -> list[sqlite3.Row]:
+def started(lib, folder_id: int) -> bool:
+    """Find sets started for this set folder (its Liked sets' button)."""
+    return bool(db.get_setting(lib, f"findsets:{folder_id}"))
+
+
+def start(lib, folder_id: int) -> int:
+    """Start (or run again) a set folder's Find sets: its searches are planned at once. Returns how many queued."""
+    db.set_setting(lib, f"findsets:{folder_id}", True)
+    forget()
+    return plan_round(lib, force=True)
+
+
+def started_folders(lib) -> list[int]:
+    return [r[0] for r in lib.execute("SELECT id FROM folders WHERE tab = 'sets' ORDER BY id") if started(lib, r[0])]
+
+
+def _folder_playlists(lib, folder_id: int | None = None) -> list[sqlite3.Row]:
+    """The playlists whose songs are mine: a set folder's sets and Liked songs (§21); without a folder, those of every
+    set folder whose Find sets has started."""
     want = {f.lower() for f in CFG.get("folders") or []}
-    rows = lib.execute("SELECT p.id, p.name, f.name AS folder FROM playlists p JOIN folders f ON f.id = p.folder_id"
-                       " WHERE p.kind = 'playlist'").fetchall()
+    folders = [folder_id] if folder_id is not None else started_folders(lib)
+    if not folders:
+        return []
+    rows = lib.execute("SELECT p.id, p.name, p.kind, f.name AS folder FROM playlists p JOIN folders f ON f.id = p.folder_id"
+                       f" WHERE p.kind IN ('liked', 'mix') AND f.id IN ({','.join('?' * len(folders))})",
+                       folders).fetchall()
     return [r for r in rows if not want or r["folder"].lower() in want]
 
 
@@ -61,15 +84,17 @@ _CACHE: dict = {}
 _CACHE_LOCK = threading.Lock()
 
 
-def known(lib, max_age: float = 60.0) -> Known:
-    """My songs, artists and Find music ratings, from the folder playlists (kept for a minute: read per page view)."""
+def known(lib, folder_id: int | None = None, max_age: float = 60.0) -> Known:
+    """My songs, artists and Find music ratings, from a set folder's sets and Liked songs (all started set folders
+    without one); kept for a minute: read per page view."""
     with _CACHE_LOCK:
-        if _CACHE and time.monotonic() - _CACHE["at"] < max_age:
-            return _CACHE["known"]
+        c = _CACHE.get(folder_id)
+        if c and time.monotonic() - c["at"] < max_age:
+            return c["known"]
     k = Known()
     per_artist: dict[str, list[float]] = {}
     mine: set = set()
-    pls = _folder_playlists(lib)
+    pls = _folder_playlists(lib, folder_id)
     for p in pls:
         for r in lib.execute("SELECT t.artist, t.title, pt.stars FROM playlist_tracks pt JOIN tracks t"
                              " ON t.id = pt.track_id WHERE pt.playlist_id = ?", (p["id"],)):
@@ -110,7 +135,7 @@ def known(lib, max_age: float = 60.0) -> Known:
     n = CFG["artist_min_ratings"]
     k.value = {a: sum(v) / len(v) for a, v in per_artist.items() if len(v) >= n}
     with _CACHE_LOCK:
-        _CACHE.update(at=time.monotonic(), known=k)
+        _CACHE[folder_id] = {"at": time.monotonic(), "known": k}
     return k
 
 
@@ -315,6 +340,7 @@ def queries(lib) -> list[dict]:
     stars_by_artist: Counter = Counter()
     shown_name: dict[str, str] = {}
     songs = []
+    folders = started_folders(lib)
     for p in _folder_playlists(lib):
         for r in lib.execute("SELECT t.artist, t.title, pt.stars FROM playlist_tracks pt JOIN tracks t"
                              " ON t.id = pt.track_id WHERE pt.playlist_id = ?", (p["id"],)):
@@ -340,7 +366,9 @@ def queries(lib) -> list[dict]:
         add(f"{a} boiler room", "boiler", a, n * 0.6)
     for stars, a, title in sorted(songs, reverse=True):
         add(f"{a} {title} set", "song", a, stars * 0.8)
-    for (title,) in lib.execute("SELECT s.title FROM sets s WHERE s.title IS NOT NULL"):
+    for (title,) in lib.execute(                              # the DJs of sets saved in those folders' Liked sets
+            "SELECT s.title FROM sets s JOIN playlists p ON p.id = s.playlist_id WHERE s.title IS NOT NULL"
+            f" AND p.folder_id IN ({','.join('?' * len(folders)) or 'NULL'})", folders):
         for dj in dj_names(title):
             add(f"{dj} dj set", "dj", dj, 8.0)
     out.sort(key=lambda q: -q["priority"])
@@ -534,9 +562,12 @@ def run_local() -> None:
 
 # --- the list in the app --------------------------------------------------------------------
 
-def suggestions(lib, limit: int | None = None) -> dict:
-    """The Suggested list: read sets that fit, best first (my songs, then artists I know)."""
-    k = known(lib)
+def suggestions(lib, folder_id: int, limit: int | None = None) -> dict:
+    """A set folder's Suggested list (its Liked sets page): read sets that fit, best first (my songs, then artists I
+    know)."""
+    if not started(lib, folder_id):
+        return {"items": [], "show": CFG["shown"], "searching": False, "read": 0, "started": False}
+    k = known(lib, folder_id)
     taken = {r[0] for r in lib.execute("SELECT key FROM sets")}
     items = []
     for r in lib.execute("SELECT * FROM set_candidates WHERE state = 'read'"):
@@ -559,11 +590,12 @@ def suggestions(lib, limit: int | None = None) -> dict:
     # A few spares beyond those shown, so a dismissed one is replaced at once (thread #87).
     return {"items": items[: limit or show + CFG.get("spare", 5)], "show": show, "searching": bool(queued or counts.get("unread") or counts.get("claimed")
                                             or (_CHECKS["thread"] is not None and _CHECKS["thread"].is_alive())),
-            "read": counts.get("read", 0) + counts.get("added", 0) + counts.get("dismissed", 0)}
+            "read": counts.get("read", 0) + counts.get("added", 0) + counts.get("dismissed", 0), "started": True}
 
 
-def add(lib, video_id: str) -> int:
-    """Add a suggested set: a normal set (§20.11) with the tracklist already read; returns its playlist."""
+def add(lib, video_id: str, folder_id: int | None = None) -> int:
+    """Add a suggested set: a normal set (§20.11) with the tracklist already read, saved in the folder's Liked sets
+    (§21); returns its playlist."""
     from . import sets
 
     r = lib.execute("SELECT * FROM set_candidates WHERE video_id = ?", (video_id,)).fetchone()
@@ -587,7 +619,9 @@ def add(lib, video_id: str) -> int:
                                     " AND status = 'pending'", (json.dumps(h), pid, i))
     with lib:
         lib.execute("UPDATE set_candidates SET state = 'added', playlist_id = ? WHERE video_id = ?", (pid, video_id))
-    parts = score(known(lib), json.loads(r["lines"] or "[]"))
+        if folder_id is not None:
+            lib.execute("UPDATE playlists SET folder_id = ? WHERE id = ?", (folder_id, pid))
+    parts = score(known(lib, folder_id), json.loads(r["lines"] or "[]"))
     db.log_event(lib, "set_suggestion_added", video_id=video_id, playlist_id=pid, songs=parts["songs"],
                  artist_lines=parts["artist_lines"])
     return pid

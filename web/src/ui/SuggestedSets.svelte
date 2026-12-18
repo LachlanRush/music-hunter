@@ -1,6 +1,7 @@
 <script lang="ts">
   // Suggested DJ sets (SPEC.md §20.13): sets the app found on YouTube whose tracklist plays my songs or songs by
-  // artists I know (from my folder playlists), best first. Add makes it a normal set; ✕ dismisses it.
+  // artists I know, best first. Add makes it a normal set; ✕ dismisses it. §21: per set folder, on its Liked sets
+  // page under the saved sets (my songs: the folder's sets and Liked songs); Add saves it in that Liked sets.
   // Thread #87: at most `show` (3) at a time, below my own sets; a dismissed one is replaced from the spares sent
   // with them; the section folds away (remembered on this device).
   import { onMount } from "svelte";
@@ -14,9 +15,13 @@
   type Suggestion = {video_id: string; title: string | null; channel: string | null; duration_s: number | null;
     url: string; image: string; songs: number; artist_lines: number; artists: number; fits: string | null;
     matched: Match[]; lines: number; found?: number | null};
-  type Answer = {items: Suggestion[]; show?: number; searching: boolean; read: number};
+  type Answer = {items: Suggestion[]; show?: number; searching: boolean; read: number; started?: boolean};
 
-  let data = $state<Answer | null>(cached<Answer>("next:suggested-sets"));
+  let { folder, refresh = 0 }: { folder: number; refresh?: number } = $props();
+  // svelte-ignore state_referenced_locally
+  const key = `next:suggested-sets:${folder}`;
+  // svelte-ignore state_referenced_locally
+  let data = $state<Answer | null>(cached<Answer>(key));
   let open = $state<string | null>(null);
   let busy = $state<string | null>(null);
   let hidden = $state(readHidden());
@@ -32,11 +37,15 @@
 
   async function load() {
     try {
-      data = await api<Answer>("/api/sets/suggested");
-      keep("next:suggested-sets", data);
+      data = await api<Answer>(`/api/folders/${folder}/suggested-sets`);
+      keep(key, data);
+      clearTimeout(again);
+      if (data.searching && !data.items.length) again = setTimeout(load, 15000);   // the first ones coming in
     } catch { /* the list stays as it was */ }
   }
-  onMount(() => { void load(); });
+  let again: ReturnType<typeof setTimeout> | undefined;
+  onMount(() => { void load(); return () => clearTimeout(again); });
+  $effect(() => { if (refresh) void load(); });
 
   const mine = (s: Suggestion) => s.matched.filter((m) => m.kind === "song").length;
   function why(s: Suggestion): string {
@@ -44,7 +53,6 @@
     const n = mine(s);
     if (n) out.push(`${n} of your songs`);
     if (s.artist_lines) out.push(`${s.artist_lines} by artists you know`);
-    if (s.fits) out.push(`fits ${s.fits}`);
     if (s.found != null) out.push(`${s.found} of ${s.lines} on YouTube Music`);
     return out.join(" · ");
   }
@@ -57,7 +65,7 @@
   async function add(s: Suggestion) {
     busy = s.video_id;
     try {
-      const r = await api<{playlist_id: number}>(`/api/sets/suggested/${s.video_id}/add`, {});
+      const r = await api<{playlist_id: number}>(`/api/folders/${folder}/suggested-sets/${s.video_id}/add`, {});
       window.dispatchEvent(new Event("mh:playlists"));
       go(`/playlist/${r.playlist_id}`);
     } catch (e) {
@@ -77,7 +85,7 @@
   <h2><button type="button" class="head" aria-expanded={!hidden} onclick={toggle}>
     <svg class="chev" viewBox="0 0 24 24"><path d="M7 9.5l5 5 5-5z"/></svg>Suggested</button></h2>
   {#if !hidden}
-  {#if !data.items.length}<div class="meta">Looking for sets with your songs…</div>{/if}
+  {#if !data.items.length}<div class="meta">Looking for sets with your songs… (this can take a while: the PC searches YouTube)</div>{/if}
   <div class="list">
     {#each visible as s (s.video_id)}
       <article class="sug">

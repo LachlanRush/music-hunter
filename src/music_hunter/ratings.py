@@ -28,7 +28,7 @@ import numpy as np
 from . import db
 from .config import CONFIG, path, relative, resolve
 
-SOURCES = ("lastfm", "ytmusic", "ytrelated", "deezer", "tidal")
+SOURCES = ("lastfm", "ytmusic", "ytrelated", "deezer", "tidal", "djsets")   # djsets: §21, set folders only
 BACK_STEPS = CONFIG["ui"].get("back_steps", 3)     # how far back Find music's back button goes (2026-11-11)
 AVG = CONFIG["averages"]
 POSITIVE_WEIGHTS = {int(k): v for k, v in CONFIG["ratings"]["positive_weights"].items()}

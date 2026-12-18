@@ -32,18 +32,24 @@ def create_playlist(conn: sqlite3.Connection, name: str, spotify_id: str | None 
                             (name, spotify_id, description)).lastrowid
 
 
-def create_mix(conn: sqlite3.Connection, name: str) -> int:
-    """One of my own sets (§20.15): songs in my order, mixed one into the next."""
+def create_mix(conn: sqlite3.Connection, name: str, folder_id: int | None = None) -> int:
+    """One of my own sets (§20.15): songs in my order, mixed one into the next; in a set folder (§21) or none."""
     name = (name or "").strip()[:200] or "Untitled set"
+    if folder_id is not None and not conn.execute("SELECT 1 FROM folders WHERE id = ? AND tab = 'sets'",
+                                                  (folder_id,)).fetchone():
+        raise ValueError("No such set folder")
     with conn:
-        return conn.execute("INSERT INTO playlists (name, kind) VALUES (?, 'mix')", (name,)).lastrowid
+        return conn.execute("INSERT INTO playlists (name, kind, folder_id) VALUES (?, 'mix', ?)",
+                            (name, folder_id)).lastrowid
 
 
 def add_to_mix(conn: sqlite3.Connection, playlist_id: int, track_id: int, at: int | None = None) -> bool:
     """A song into one of my sets: at its end, or at place `at` (0 = first). False if it's already in it."""
-    p = conn.execute("SELECT kind FROM playlists WHERE id = ?", (playlist_id,)).fetchone()
+    p = conn.execute("SELECT kind, locked FROM playlists WHERE id = ?", (playlist_id,)).fetchone()
     if not p or p["kind"] != "mix":
         raise ValueError("That isn't one of your sets")
+    if p["locked"]:
+        raise ValueError("That set is locked")
     if not conn.execute("SELECT 1 FROM tracks WHERE id = ?", (track_id,)).fetchone():
         raise ValueError("No such song")
     ids = [r[0] for r in conn.execute("SELECT track_id FROM playlist_tracks WHERE playlist_id = ?"
@@ -64,6 +70,8 @@ def add_to_mix(conn: sqlite3.Connection, playlist_id: int, track_id: int, at: in
 
 def order_mix(conn: sqlite3.Connection, playlist_id: int, ids: list[int]) -> None:
     """My set's songs in this order (dragged); songs not named keep their order after them."""
+    if is_locked(conn, playlist_id):
+        raise ValueError("That set is locked")
     have = [r[0] for r in conn.execute("SELECT track_id FROM playlist_tracks WHERE playlist_id = ?"
                                        " ORDER BY position IS NULL, position, added_at, track_id", (playlist_id,))]
     order = [i for i in ids if i in have] + [i for i in have if i not in ids]
@@ -74,6 +82,8 @@ def order_mix(conn: sqlite3.Connection, playlist_id: int, ids: list[int]) -> Non
 
 
 def rename_playlist(conn: sqlite3.Connection, playlist_id: int, name: str) -> None:
+    if conn.execute("SELECT kind FROM playlists WHERE id = ?", (playlist_id,)).fetchone()[0] in FIXED_KINDS:
+        raise ValueError("Liked songs and Liked sets keep their names")
     with conn:
         conn.execute("UPDATE playlists SET name = ? WHERE id = ?", ((name or "").strip() or "Untitled playlist",
                                                                     playlist_id))
@@ -93,8 +103,58 @@ def list_folders(conn: sqlite3.Connection) -> list[dict]:
 
 
 # §20.15: which Home tab a playlist belongs on (folders are per tab: a set's folder holds DJ sets and my own sets).
+# §21: every folder on the Sets tab is a set folder, holding my sets, its Liked songs and Liked sets (and the DJ sets
+# saved in its Liked sets).
 def tab_of(kind: str | None) -> str:
-    return "sets" if kind in ("set", "mix") else "playlists"
+    return "sets" if kind in ("set", "mix", "liked", "likedsets") else "playlists"
+
+
+FIXED_KINDS = ("liked", "likedsets")   # made with their set folder: not renamed, moved or deleted on their own
+
+
+def folder_part(conn: sqlite3.Connection, folder_id: int | None, kind: str) -> int | None:
+    """A set folder's Liked songs ('liked') or Liked sets ('likedsets') playlist."""
+    if folder_id is None:
+        return None
+    r = conn.execute("SELECT id FROM playlists WHERE folder_id = ? AND kind = ? ORDER BY id LIMIT 1",
+                     (folder_id, kind)).fetchone()
+    return r[0] if r else None
+
+
+def ensure_set_folders(conn: sqlite3.Connection) -> int:
+    """Every set folder has its Liked songs and Liked sets (folders made on the Sets tab before §21 get them now).
+    The first time a set folder exists, DJ sets in no folder move into its Liked sets (once; logged). Returns how many
+    were made."""
+    made = 0
+    folders = conn.execute("SELECT id FROM folders WHERE tab = 'sets' ORDER BY position IS NULL, position, created_at,"
+                           " id").fetchall()
+    for (fid,) in folders:
+        for kind, name in (("liked", "Liked songs"), ("likedsets", "Liked sets")):
+            if folder_part(conn, fid, kind) is None:
+                with conn:
+                    conn.execute("INSERT INTO playlists (name, kind, folder_id) VALUES (?, ?, ?)", (name, kind, fid))
+                made += 1
+    if folders and not db.get_setting(conn, "djsets_adopted"):
+        with conn:
+            n = conn.execute("UPDATE playlists SET folder_id = ? WHERE kind = 'set' AND folder_id IS NULL",
+                             (folders[0][0],)).rowcount
+        db.set_setting(conn, "djsets_adopted", True, log=False)
+        db.log_event(conn, "djsets_adopted", folder_id=folders[0][0], sets=n)
+    return made
+
+
+def set_locked(conn: sqlite3.Connection, playlist_id: int, locked: bool) -> None:
+    """My set complete (§21): no adding, removing or reordering while locked; stars still change."""
+    with conn:
+        if not conn.execute("UPDATE playlists SET locked = ? WHERE id = ? AND kind = 'mix'",
+                            (int(bool(locked)), playlist_id)).rowcount:
+            raise ValueError("That isn't one of your sets")
+    db.log_event(conn, "set_locked" if locked else "set_unlocked", playlist_id=playlist_id)
+
+
+def is_locked(conn: sqlite3.Connection, playlist_id: int) -> bool:
+    r = conn.execute("SELECT locked FROM playlists WHERE id = ?", (playlist_id,)).fetchone()
+    return bool(r and r[0])
 
 
 SET_KINDS = ("set", "mix")       # songs in tracklist / my order (not by stars)
@@ -166,15 +226,24 @@ def folder_totals(conn: sqlite3.Connection) -> dict[int, dict]:
     return {r["folder_id"]: {"tracks": r["tracks"], "duration_s": r["duration_s"] or 0} for r in conn.execute(
         "SELECT folder_id, count(*) AS tracks, sum(duration_s) AS duration_s FROM (SELECT DISTINCT p.folder_id,"
         " t.id, t.duration_s FROM playlists p JOIN playlist_tracks pt ON pt.playlist_id = p.id JOIN tracks t"
-        " ON t.id = pt.track_id WHERE p.folder_id IS NOT NULL) GROUP BY folder_id")}
+        " ON t.id = pt.track_id WHERE p.folder_id IS NOT NULL AND p.kind != 'set') GROUP BY folder_id")}
 
 
 def create_folder(conn: sqlite3.Connection, name: str, tab: str = "playlists") -> int:
+    """A folder on Home. On the Sets tab, a set folder (§21): made with an empty set, Liked songs and Liked sets."""
     if tab not in ("playlists", "sets"):
         raise ValueError("Unknown tab")
     with conn:
-        return conn.execute("INSERT INTO folders (name, tab) VALUES (?, ?)",
-                            ((name or "").strip()[:100] or "New folder", tab)).lastrowid
+        fid = conn.execute("INSERT INTO folders (name, tab) VALUES (?, ?)",
+                           ((name or "").strip()[:100] or "New folder", tab)).lastrowid
+        if tab == "sets":
+            conn.execute("INSERT INTO playlists (name, kind, folder_id) VALUES ('Liked songs', 'liked', ?)", (fid,))
+            conn.execute("INSERT INTO playlists (name, kind, folder_id) VALUES ('Liked sets', 'likedsets', ?)", (fid,))
+            conn.execute("INSERT INTO playlists (name, kind, folder_id) VALUES ('Untitled set', 'mix', ?)", (fid,))
+    if tab == "sets":
+        db.log_event(conn, "set_folder_created", folder_id=fid)
+        ensure_set_folders(conn)                     # (the first set folder takes the DJ sets in no folder)
+    return fid
 
 
 def rename_folder(conn: sqlite3.Connection, folder_id: int, name: str) -> None:
@@ -184,14 +253,22 @@ def rename_folder(conn: sqlite3.Connection, folder_id: int, name: str) -> None:
             raise ValueError("No such folder")
 
 
-def delete_folder(conn: sqlite3.Connection, folder_id: int) -> None:
-    """The folder goes; its playlists stay, out of any folder."""
+def delete_folder(conn: sqlite3.Connection, folder_id: int) -> list[int]:
+    """The folder goes; its playlists stay, out of any folder. A set folder's Liked songs and Liked sets go with it
+    (returned: the caller deletes them, with Liked songs' Find music); its sets and saved DJ sets stay, in no folder."""
     with conn:
-        conn.execute("UPDATE playlists SET folder_id = NULL WHERE folder_id = ?", (folder_id,))
+        gone = [r[0] for r in conn.execute("SELECT id FROM playlists WHERE folder_id = ? AND kind IN ('liked',"
+                                           " 'likedsets')", (folder_id,))]
+        conn.execute("UPDATE playlists SET folder_id = NULL WHERE folder_id = ? AND kind NOT IN ('liked', 'likedsets')",
+                     (folder_id,))
         conn.execute("DELETE FROM folders WHERE id = ?", (folder_id,))
+    return gone
 
 
 def move_to_folder(conn: sqlite3.Connection, playlist_id: int, folder_id: int | None) -> None:
+    kind = conn.execute("SELECT kind FROM playlists WHERE id = ?", (playlist_id,)).fetchone()
+    if kind and kind[0] in FIXED_KINDS:
+        raise ValueError("Liked songs and Liked sets stay in their folder")
     if folder_id is not None:
         f = conn.execute("SELECT tab FROM folders WHERE id = ?", (folder_id,)).fetchone()
         if not f:
@@ -220,7 +297,7 @@ def delete_playlist(conn: sqlite3.Connection, playlist_id: int) -> None:
 
 def list_playlists(conn: sqlite3.Connection) -> list[dict]:
     return [{**dict(r), "image": cover_url(r["id"], r["image_path"])} for r in conn.execute(
-        "SELECT p.id, p.name, p.description, p.image_path, p.folder_id, p.position, p.kind,"
+        "SELECT p.id, p.name, p.description, p.image_path, p.folder_id, p.position, p.kind, p.locked,"
         " count(pt.track_id) AS tracks, count(pt.stars) AS seeds,"
         " sum(pt.status = 'added') AS waiting"
         " FROM playlists p LEFT JOIN playlist_tracks pt ON pt.playlist_id = p.id GROUP BY p.id"
@@ -317,7 +394,7 @@ def track_playlists(conn: sqlite3.Connection, track_id: int) -> list[dict]:
     """Every playlist, and whether this track is in it (the Add to playlist sheet)."""
     return [{**dict(r), "image": cover_url(r["id"], r["image_path"]), "has": bool(r["has"])} for r in conn.execute(
         "SELECT p.id, p.name, p.image_path, p.folder_id, EXISTS (SELECT 1 FROM playlist_tracks pt WHERE pt.playlist_id = p.id"
-        " AND pt.track_id = ?) AS has FROM playlists p WHERE p.kind = 'playlist'"   # (sets hold their tracklist only;
+        " AND pt.track_id = ?) AS has, p.kind FROM playlists p WHERE p.kind IN ('playlist', 'liked')"   # (sets hold their tracklist only;
                                                                                      # my own sets: Add to set…)
         " ORDER BY p.position IS NULL, p.position, p.created_at, p.id",
         (track_id,))]
@@ -337,6 +414,8 @@ def add_to_playlist(conn: sqlite3.Connection, playlist_id: int, track_id: int, s
 def remove_from_playlist(conn: sqlite3.Connection, playlist_id: int, track_id: int, moved: bool = False) -> None:
     """Move a track to the playlist's Recently deleted list (stars and audio kept, restorable). `moved`: it went to
     another playlist (Add to playlist…, unticked here): it just leaves this one, not into Recently deleted (#76)."""
+    if is_locked(conn, playlist_id):
+        raise ValueError("That set is locked")
     with conn:
         if moved:
             n = conn.execute("SELECT count(*) FROM playlist_tracks WHERE playlist_id = ? AND track_id = ?",

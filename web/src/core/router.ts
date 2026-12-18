@@ -21,6 +21,9 @@ export function parse(pathname: string): Route {
   return {name: "missing", path: clean};
 }
 
+/** Where back goes from the screen shown: Home, or (a DJ set saved in a set folder, §21) its Liked sets. */
+export const upPath = new Store<string>("/");
+
 export const route = new Store<Route>(typeof location === "undefined" ? {name: "home"} : parse(location.pathname));
 
 export function href(path: string): string {

@@ -47,6 +47,7 @@ ytmusic = "ytmusic"
 ytrelated = "ytrelated"
 deezer = "deezer"
 tidal = "tidal"
+djsets = "djsets"               # §21: songs played near a seed (or its artists) in the set folder's DJ sets
 
 [lanes]
 # Lanes (SPEC.md §20.7, 2026-11-24): songs following my stars. A starred song queues its closest-sounding songs, one
@@ -151,6 +152,10 @@ unrated_counts_as = 2                         # Close
 [find]
 # SPEC.md §18.2–18.3 (v5) — Find music per playlist
 add_seed_stars = 3               # an Add's one-off pull is weighted like a seed with this many stars
+# §21 (2026-12-18): a set folder's Liked songs also find songs in DJ sets — those saved in its Liked sets and those
+# suggested for it (Find sets): the songs played near a seed, or near a song by one of its artists, nearest first.
+djsets = true
+djsets_max = 100                 # songs per seed from DJ sets
 
 [veto]
 # SPEC.md §17.2–17.4 (v4) — every analysed track is scored; the bottom is vetoed (audio dropped, fingerprint
