@@ -14,9 +14,9 @@ AudioBridge.kt). With Set to BPM off and the tempos different, B runs at A's tem
 to its own tempo on the overlap's last downbeat.
 
 Beat grids: Rekordbox's own (from its exports, rekordbox.py) when there is one for the audio we have, else ours
-(grid.py, worked out on the PC), with my fix on top: a tap on the first beat of a phrase while the song plays (its
-bars move so one starts there, and that bar starts an 8-bar phrase), or, from before 2026-12-18, bar 1 moved by whole
-beats and a nudge in ms.
+(grid.py, worked out on the PC), with my fix on top, a setting of the song like its EQ (its ⋯ → Beat grid…): taps on
+the first beat of each new 8 bars while it plays (the bars line up on them, and with two or more 8-bar lines tapped,
+take their tempo too), or, from before 2026-12-18, bar 1 moved by whole beats and a nudge in ms.
 """
 
 import json
@@ -45,8 +45,10 @@ def load_fix(raw: str | None) -> dict:
     except ValueError:
         f = {}
     tap = f.get("tap")
+    bpm = f.get("bpm")
     return {"beats": int(f.get("beats") or 0), "ms": float(f.get("ms") or 0),
-            "tap": round(float(tap), 4) if isinstance(tap, (int, float)) else None}
+            "tap": round(float(tap), 4) if isinstance(tap, (int, float)) else None,
+            "bpm": round(float(bpm), 3) if isinstance(bpm, (int, float)) and bpm > 0 else None}
 
 
 def grid_of(t) -> dict | None:
@@ -79,6 +81,11 @@ def grid_of(t) -> dict | None:
         return None
     if not bars or not bpm:
         return None
+    if fix["tap"] is not None and fix["bpm"]:          # my tapped tempo: even bars through my tap
+        bpm = fix["bpm"]
+        step = 240.0 / bpm
+        first = fix["tap"] - (fix["tap"] // step) * step
+        bars = [float(x) for x in np.arange(first, max(dur, first + step), step)]
     beat = 60.0 / bpm
     bar = 4 * beat
     if fix["tap"] is not None:                         # my tap: the nearest bar moves to it, and starts a phrase
@@ -195,12 +202,14 @@ def forget(conn, a: int, b: int) -> None:
     db.log_event(conn, "transition_reset", a=a, b=b)
 
 
-def set_fix(conn, track_id: int, beats: int, ms: float, tap: float | None = None) -> dict:
+def set_fix(conn, track_id: int, beats: int, ms: float, tap: float | None = None, bpm: float | None = None) -> dict:
     """My fix to a song's beat grid: `tap`, where I tapped the first beat of a phrase (s, in the song's own audio),
-    or bar 1 moved by whole beats (−3 … 3) and a nudge (±200 ms). Nothing: back to the grid as worked out."""
+    with `bpm` the tempo my taps gave (or none: the grid's own); or bar 1 moved by whole beats (−3 … 3) and a nudge
+    (±200 ms). Nothing: back to the grid as worked out."""
     if tap is not None:
         beats, ms, tap = 0, 0.0, round(max(0.0, float(tap)), 4)
-        fix = {"tap": tap}
+        bpm = round(float(bpm), 3) if bpm and 40 <= bpm <= 250 else None
+        fix = {"tap": tap, **({"bpm": bpm} if bpm else {})}
     else:
         beats = int(max(-3, min(3, beats)))
         ms = float(max(-200.0, min(200.0, round(ms, 1))))
@@ -210,8 +219,18 @@ def set_fix(conn, track_id: int, beats: int, ms: float, tap: float | None = None
                          (json.dumps(fix) if fix else None, track_id)).rowcount
     if not n:
         raise ValueError("No such song")
-    db.log_event(conn, "grid_fixed", track_id=track_id, beats=beats, ms=ms, tap=tap)
-    return {"beats": beats, "ms": ms, "tap": tap}
+    db.log_event(conn, "grid_fixed", track_id=track_id, beats=beats, ms=ms, tap=tap, bpm=bpm if tap is not None else None)
+    return {"beats": beats, "ms": ms, "tap": tap, "bpm": bpm if tap is not None else None}
+
+
+def song_grid(conn, track_id: int) -> dict:
+    """A song's beat grid on its own (its ⋯ → Beat grid…)."""
+    t = _track(conn, track_id)
+    if t is None:
+        raise ValueError("No such song")
+    g = grid_of(t)
+    return {"id": t["id"], "artist": t["artist"], "title": t["title"], "duration_s": t["duration_s"],
+            "grid": g, "last_bar": last_bar(g, float(t["duration_s"] or 0)) if g else None}
 
 
 def editor(conn, a: int, b: int) -> dict:

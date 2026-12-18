@@ -69,6 +69,11 @@ def test_grid_and_fix(scratch):
     g = mix.grid_of(mix._track(conn, t))
     assert g["fix"]["tap"] == 19.15 and abs(g["bars"][0] - 1.15) < 1e-6 and abs(g["bars"][9] - 19.15) < 1e-6
     assert g["anchor"] == 1
+    mix.set_fix(conn, t, 0, 0, tap=19.15, bpm=125)                  # and a tapped tempo: even bars through the tap
+    g = mix.grid_of(mix._track(conn, t))
+    assert g["bpm"] == 125 and g["fix"]["bpm"] == 125
+    assert any(abs(b - 19.15) < 1e-6 for b in g["bars"]) and abs(g["bars"][1] - g["bars"][0] - 1.92) < 1e-6
+    assert mix.song_grid(conn, t)["grid"]["bpm"] == 125
     mix.set_fix(conn, t, 0, 0)                                      # back to the grid as worked out
     assert mix.grid_of(mix._track(conn, t))["bars"][:2] == [0.25, 2.25]
     assert song(conn, "none", grid=False) and mix.grid_of(mix._track(conn, conn.execute(
@@ -115,7 +120,8 @@ def test_api(scratch, monkeypatch):
     assert r["saved"] and r["a_out_bar"] == 60
     assert client.get(f"/api/playlists/{pid}").json()["mix"]["transitions"][0]["a_out_bar"] == 60
     assert not client.delete(f"/api/mix/transition?a={a}&b={b}").json()["saved"]
-    assert client.put(f"/api/tracks/{a}/grid-fix", json={"beats": 9, "ms": 5}).json() == {"beats": 3, "ms": 5.0, "tap": None}
+    assert client.put(f"/api/tracks/{a}/grid-fix", json={"beats": 9, "ms": 5}).json() == {"beats": 3, "ms": 5.0, "tap": None, "bpm": None}
+    assert client.get(f"/api/tracks/{a}/grid").json()["grid"]["fix"]["beats"] == 3
     client.put(f"/api/playlists/{pid}/track-order", json={"ids": [b, a]})
     assert [t["id"] for t in client.get(f"/api/playlists/{pid}").json()["tracks"]] == [b, a]
     # the Sets tab's folders, and its built-in section

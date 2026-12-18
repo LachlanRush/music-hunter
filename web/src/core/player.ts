@@ -189,9 +189,10 @@ export class Player {
 
   /** The song playing and where it is now, in its own audio's seconds (a stretched copy's time scaled back): the
    *  transition editor's tap on a phrase's first beat. */
-  songTime(): {id: number; t: number} | null {
+  songTime(): {id: number; t: number; rate: number} | null {
     const t = this.fm || this.pos < 0 ? null : this.queue[this.pos];
-    return t && !this.engine.paused ? {id: t.id, t: this.engine.time * (this.tempo.loaded || 1)} : null;
+    const rate = this.tempo.loaded || 1;
+    return t && !this.engine.paused ? {id: t.id, t: this.engine.time * rate, rate} : null;
   }
 
   /** Whether my own set `pid` is what's playing. */
@@ -224,7 +225,7 @@ export class Player {
   }
 
   /** Play a playlist: from the top, from a tapped song (`first`), shuffled or not. */
-  play(p: Playlist, opts: {first?: number | null; shuffle?: boolean; paused?: boolean} = {}): void {
+  play(p: Playlist, opts: {first?: number | null; shuffle?: boolean; paused?: boolean; at?: number} = {}): void {
     this.leaveFind();
     const same = this.source?.pid === p.id && this.source.kind === "playlist";
     this.source = {kind: "playlist", pid: p.id, name: p.name, image: p.image};
@@ -238,7 +239,7 @@ export class Player {
       first: opts.first, shuffle: this.shuffle ? this.round : null, upNext: this.upNext,
     });
     this.upNext = [];
-    if (this.queue.length) void this.playAt(0, !opts.paused);
+    if (this.queue.length) void this.playAt(0, !opts.paused, 0, opts.at);
   }
 
   /** Whether a song is the one playing (tapping it again doesn't restart it). */

@@ -925,6 +925,7 @@ class GridFixBody(BaseModel):
     beats: int = 0
     ms: float = 0
     tap: float | None = None          # where I tapped the first beat of a phrase (s, the song's own audio)
+    bpm: float | None = None          # the tempo my taps gave (two or more 8-bar lines), else the grid's own
 
 
 @app.post("/api/mixes")
@@ -994,7 +995,16 @@ def put_grid_fix(track_id: int, body: GridFixBody) -> dict:
     """My fix to a song's beat grid (a tapped phrase start, or bar 1 moved by whole beats and a nudge in ms), used
     wherever it's mixed."""
     try:
-        return mix.set_fix(db.connect(), track_id, body.beats, body.ms, body.tap)
+        return mix.set_fix(db.connect(), track_id, body.beats, body.ms, body.tap, body.bpm)
+    except ValueError as e:
+        raise HTTPException(404, str(e))
+
+
+@app.get("/api/tracks/{track_id}/grid")
+def get_track_grid(track_id: int) -> dict:
+    """A song's beat grid with my fix (its ⋯ → Beat grid…)."""
+    try:
+        return mix.song_grid(db.connect(), track_id)
     except ValueError as e:
         raise HTTPException(404, str(e))
 

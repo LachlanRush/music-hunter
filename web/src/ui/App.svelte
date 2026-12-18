@@ -5,6 +5,7 @@
   import AddToPlaylist from "./AddToPlaylist.svelte";
   import EditDetails from "./EditDetails.svelte";
   import EqPanel from "./EqPanel.svelte";
+  import GridPanel from "./GridPanel.svelte";
   import FullView from "./FullView.svelte";
   import Home from "./Home.svelte";
   import Menu from "./Menu.svelte";
@@ -31,6 +32,7 @@
 <EditDetails />
 <AddToPlaylist />
 <EqPanel />
+<GridPanel />
 <TransitionEditor />
 <PlayerBar onopen={() => fullView.set(true)} />
 {#if $fullView}<FullView onclose={() => fullView.set(false)} />{/if}

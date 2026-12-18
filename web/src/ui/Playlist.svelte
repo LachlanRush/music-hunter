@@ -14,7 +14,7 @@
   import Notices from "./Notices.svelte";
   import { pressable } from "./gestures";
   import { PAUSE, PLAY, SHUFFLE } from "./icons";
-  import { editing, eqEdit, menuAt, menuPoint, sheet, toast, transitionEdit, type MenuItem } from "./overlay";
+  import { editing, eqEdit, gridEdit, menuAt, menuPoint, sheet, toast, transitionEdit, type MenuItem } from "./overlay";
   import { addToSetItem, playlistItems } from "./playlistMenu";
   import TrackRow from "./TrackRow.svelte";
   import LikedSets from "./LikedSets.svelte";
@@ -249,6 +249,7 @@
     ];
     if (t.art) items.push({label: "Use as playlist cover", act: () => model.coverFrom(t.id)});
     items.push({label: "EQ…", act: () => eqEdit.set({pid: id, trackId: t.id})});
+    if (t.audio) items.push({label: "Beat grid…", act: () => gridEdit.set({pid: id, trackId: t.id})});
     items.push({label: "Play at … BPM", act: async () => {
       // (filled in with the tempo it plays at now: Set to BPM's, if that's on. Set left as it was changes nothing, and
       // Set to BPM's own number just follows Set to BPM: a song set to its own 132 stayed there under Set to 141.)

@@ -10,7 +10,7 @@
   import Marquee from "./Marquee.svelte";
   import Skip from "./Skip.svelte";
   import { CHEVRON, MINUS, NEXT, PAUSE, PLAY, PLUS, PREV, SHUFFLE } from "./icons";
-  import { eqEdit, menuAt, sheet } from "./overlay";
+  import { eqEdit, gridEdit, menuAt, sheet } from "./overlay";
   import { addToSetItem } from "./playlistMenu";
 
   let { onclose: closeView }: { onclose: () => void } = $props();
@@ -67,7 +67,7 @@
     menuAt(el, [
       {label: inList?.eq ? "EQ… (on)" : "EQ…", act: () => eqEdit.set({pid: src.pid, trackId: t.id})},
       {label: "Add to playlist…", act: () => sheet.set({trackId: t.id, title: t.title, artist: t.artist, pid: src.pid, folderId})},
-      ...(src.kind === "playlist" ? [addToSetItem(t)] : []),
+      ...(src.kind === "playlist" ? [{label: "Beat grid…", act: () => gridEdit.set({pid: src.pid, trackId: t.id})}, addToSetItem(t)] : []),
     ]);
   }
 

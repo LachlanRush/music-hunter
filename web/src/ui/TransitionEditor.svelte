@@ -3,13 +3,13 @@
   // comes in. Drag either song (it snaps to bars), choose 8, 16, 24 or 32 bars, Play to hear it from a few bars before
   // (whatever's playing jumps there; while it's heard, each change jumps back there again), then Save it for this pair of songs (used wherever they follow each other), or Reset to the automatic one.
   // A fade for now: the next song comes in over the first half, this one goes out over the second.
-  // Fix grid: play the song and tap on the first beat of a new 8 bars; its bars line up there (2026-12-18).
+  // Each song's grid is a setting of the song (its ⋯ → Beat grid…, also opened from here); the editor follows it.
   import { untrack } from "svelte";
   import { player } from "../app";
   import { api, type EditorData, type EditorSong } from "../core/api";
   import { playlistModel } from "../core/library";
   import { atBar, clampBars, decodePeaks, times } from "../core/mix";
-  import { toast, transitionEdit } from "./overlay";
+  import { gridEdit, toast, transitionEdit } from "./overlay";
 
   const PRE = 16, POST = 16;                      // bars shown before and after the overlap
   let dlg: HTMLDialogElement | undefined = $state();
@@ -17,7 +17,6 @@
   let aOut = $state(0), bIn = $state(0), bars = $state(16);
   let peaks = $state<Record<number, {per_s: number; data: Uint8Array}>>({});
   let busy = $state(false);
-  let fixing = $state<number | null>(null);      // the song whose beat grid is being fixed
   let canvases: Record<"a" | "b", HTMLCanvasElement | undefined> = $state({a: undefined, b: undefined});
   let width = $state(600);
   const s = player.state;
@@ -25,6 +24,16 @@
   const changed = $derived(!!d && d.transition.ok && (aOut !== d.transition.a_out_bar || bIn !== d.transition.b_in_bar || bars !== d.transition.bars));
   const previewing = $derived(!!d && $s.source?.mix && $s.source.pid === $transitionEdit?.pid
     && ($s.track?.id === d.a.id || $s.track?.id === d.b.id) && $s.playing);
+
+  // A song's Beat grid… closed (opened from here): its bars again.
+  let gridOpen = false;
+  $effect(() => {
+    const g = $gridEdit;
+    untrack(() => {
+      if (g) gridOpen = true;
+      else if (gridOpen) { gridOpen = false; if (d) void open(d.a.id, d.b.id, true).then(retime); }
+    });
+  });
 
   $effect(() => {
     const e = $transitionEdit, el = dlg;
@@ -192,38 +201,11 @@
     } catch (e) { toast(`Couldn't reset it: ${(e as Error).message}`); }
     busy = false;
   }
-  // Fix grid: the song from a few bars before where it's lined up, and a tap on the first beat of a phrase.
-  function hearSong(l: {lane: "a" | "b"; song: EditorSong; at: number}) {
-    const e = transitionEdit.get(), p = e && playlistModel(e.pid).data.get();
-    if (!p || !l.song.grid) return;
-    player.previewTransition(d ? times(d, aOut, bIn, bars) : null);
-    player.playMix(p, {first: l.song.id, at: Math.max(0, atBar(l.song.grid, l.at - (l.lane === "a" ? 8 : 0)))});
-  }
-  const hearing = (song: EditorSong) => $s.playing && $s.track?.id === song.id && $s.source?.pid === $transitionEdit?.pid;
-  let tapped = $state<number | null>(null);
-  async function tap(song: EditorSong) {
-    const now = player.songTime();
-    if (!now || now.id !== song.id) return;
-    tapped = song.id;
-    setTimeout(() => { if (tapped === song.id) tapped = null; }, 600);
-    await fix(song, {tap: Math.round(now.t * 1000) / 1000});
-  }
-  // My fix to a song's beat grid: a tapped phrase start ({} = none, the grid as worked out).
-  async function fix(song: EditorSong, body: {tap?: number}) {
-    try {
-      await api(`/api/tracks/${song.id}/grid-fix`, body, "PUT");
-      if (d) await open(d.a.id, d.b.id, true);
-      retime();                                   // (the song carries on: more taps can follow)
-      await refreshSet();
-    } catch (e) { toast(`Couldn't change it: ${(e as Error).message}`); }
-  }
-
   function closed() {
     clearTimeout(soon);
     transitionEdit.set(null);
     player.previewTransition(null);
     d = null;
-    fixing = null;
   }
 
   const gridNote = (g: EditorSong["grid"]) => !g ? "no beat grid yet"
@@ -260,20 +242,8 @@
         </div>
         <div class="grid-line">
           <span class="faint">{gridNote(l.song.grid)}</span>
-          {#if l.song.grid}<button class="link" onclick={() => (fixing = fixing === l.song.id ? null : l.song.id)}>
-            {fixing === l.song.id ? "Done" : "Fix grid"}</button>{/if}
+          {#if l.song.grid}<button class="link" onclick={() => gridEdit.set({pid: $transitionEdit?.pid ?? 0, trackId: l.song.id})}>Beat grid…</button>{/if}
         </div>
-        {#if fixing === l.song.id}
-          <div class="fix">
-            <span>Play it and tap on the first beat of a new 8 bars (a thick line).</span>
-            <button class="mini" onclick={() => hearSong(l)}>{hearing(l.song) ? "Play again" : "Play"}</button>
-            <button class="tap" class:hit={tapped === l.song.id} disabled={!hearing(l.song)}
-                    onpointerdown={(e) => { e.preventDefault(); void tap(l.song); }}>Tap</button>
-            {#if l.song.grid?.fix.tap != null || l.song.grid?.fix.beats || l.song.grid?.fix.ms}
-              <button class="mini" onclick={() => fix(l.song, {})}>Undo fix</button>
-            {/if}
-          </div>
-        {/if}
       </div>
     {/each}
     <div class="ruler" aria-hidden="true">
@@ -310,11 +280,6 @@
   canvas { display: block; touch-action: none; cursor: grab; }
   canvas:active { cursor: grabbing; }
   .grid-line { display: flex; gap: 10px; align-items: center; font-size: 12px; }
-  .fix { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; font-size: 12px; color: var(--muted); }
-  .tap { border: 0; border-radius: 999px; padding: 10px 28px; font: 700 14px var(--body); cursor: pointer;
-    background: var(--accent); color: #111; touch-action: manipulation; }
-  .tap:disabled { opacity: .35; cursor: default; }
-  .tap.hit { background: var(--fg); }
   .mini { border: 1px solid rgba(255, 255, 255, 0.22); background: none; color: var(--fg); border-radius: 999px;
     padding: 3px 10px; font: 600 12px var(--body); cursor: pointer; }
   .mini:hover { background: rgba(255, 255, 255, 0.08); }
