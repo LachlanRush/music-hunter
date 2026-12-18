@@ -254,6 +254,8 @@
                                                       placeholder: "BPM", ok: "Set", inputmode: "decimal"});
       if (v) await model.ownBpm(t.id, Number(v));
     }});
+    if (t.bpm_override) items.push({label: p?.tempo.on && p.tempo.target ? `Reset BPM (back to ${Math.round(p.tempo.target)})` : "Reset BPM",
+                                    act: () => model.ownBpm(t.id, null)});
     if (!(mixed && locked)) items.push("hr", {label: mixed ? "Remove from this set" : "Remove from this playlist", danger: true,
                                               act: () => keepView(null, () => model.remove(t.id))});
     return items;

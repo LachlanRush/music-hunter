@@ -328,6 +328,10 @@ def test_track_bpm_override(lib):
     assert client.get(f"/api/playlists/{pid}").json()["tracks"][0]["rate"] == 1
     client.put(url, json={"bpm": 150})                                              # a new value replaces it
     assert conn.execute("SELECT bpm_override FROM playlist_tracks").fetchone()[0] == 150
+    assert client.put(url, json={"bpm": None}).json()["bpm_override"] is None       # Reset BPM: cleared
+    client.put(f"/api/playlists/{pid}/tempo", json={"on": True, "bpm": 142})
+    tr = client.get(f"/api/playlists/{pid}").json()["tracks"][0]
+    assert tr["rate"] == round(142 / 140, 3) and tr["bpm_override"] is None         # the playlist's Set to BPM again
 
 
 def test_recently_deleted(lib, monkeypatch):

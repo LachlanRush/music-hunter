@@ -1303,13 +1303,13 @@ def set_track_eq(track_id: int, body: EqBody) -> dict:
 
 
 class OverrideBody(BaseModel):
-    bpm: float
+    bpm: float | None = None          # null: none (back to the playlist's Set to BPM)
 
 
 @app.put("/api/playlists/{playlist_id}/tracks/{track_id}/bpm")
 def set_track_bpm(playlist_id: int, track_id: int, body: OverrideBody) -> dict:
     """A track's own "Play at … BPM" in this playlist: used instead of the playlist's Set to BPM (while it's on).
-    Kept once set; a new value replaces it (its old copy goes), it's never cleared."""
+    Kept once set; a new value replaces it (its old copy goes); null clears it (Reset BPM)."""
     from . import tempo
 
     conn = db.connect()
@@ -1317,6 +1317,14 @@ def set_track_bpm(playlist_id: int, track_id: int, body: OverrideBody) -> dict:
                      " WHERE pt.playlist_id = ? AND pt.track_id = ?", (playlist_id, track_id)).fetchone()
     if t is None:
         raise HTTPException(404, "That track isn't in this playlist")
+    if body.bpm is None:                              # Reset BPM: the playlist's Set to BPM again
+        with conn:
+            conn.execute("UPDATE playlist_tracks SET bpm_override = NULL WHERE playlist_id = ? AND track_id = ?",
+                         (playlist_id, track_id))
+        tempo.sync_playlist(conn, playlist_id)
+        sync.request()
+        db.log_event(conn, "bpm_override_cleared", playlist_id=playlist_id, track_id=track_id)
+        return {"ok": True, "bpm_override": None}
     if not t["bpm"]:
         raise HTTPException(400, "This track has no measured tempo")
     core = tempo.playlist_tempo(conn, playlist_id)

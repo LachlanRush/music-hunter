@@ -206,7 +206,8 @@ export class PlaylistModel {
     await this.send(api(`/api/playlists/${this.id}/tempo`, c, "PUT"), "Couldn't save", 0);
   }
 
-  async ownBpm(trackId: number, bpm: number): Promise<void> {
+  /** A song's own "Play at … BPM" here (null: none, back to Set to BPM). */
+  async ownBpm(trackId: number, bpm: number | null): Promise<void> {
     try {
       await api(`/api/playlists/${this.id}/tracks/${trackId}/bpm`, {bpm}, "PUT");
       await this.load();
