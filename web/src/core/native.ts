@@ -74,6 +74,10 @@ export class NativeEngine implements Engine {
         this.loaded = String(data.url ?? "");
         this.isPaused = false;
         return this.emit({type: "mixed"});
+      case "mixreport":                             // how a mix went (app 0.5.7): to the Pi's log
+        void fetch("/api/player-event", {method: "POST", headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({kind: "mix", data})}).catch(() => {});
+        return;
       case "advanced":                              // the last song ended and the next one is already playing
         this.advanced = String(data.url ?? "");
         this.loaded = this.advanced;

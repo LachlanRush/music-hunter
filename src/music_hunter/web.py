@@ -740,7 +740,7 @@ def player_event(body: PlayerEvent) -> dict:
     """The one-page app's own player events (a playlist's songs; Find music reports through its session): how long a
     song took to start, and songs that wouldn't play (an error, or no sound after a few seconds) and were loaded again
     from the original or skipped."""
-    if body.kind not in {"start", "audio_error", "autoplay_stuck", "skipped"}:
+    if body.kind not in {"start", "audio_error", "autoplay_stuck", "skipped", "mix"}:
         raise HTTPException(400, f"Unknown event kind {body.kind!r}")
     db.log_event(db.connect_library(), f"player_{body.kind}", **{k: v for k, v in body.data.items() if k != "kind"})
     return {"ok": True}

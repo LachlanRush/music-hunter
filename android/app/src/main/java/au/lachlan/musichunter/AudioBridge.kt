@@ -331,6 +331,11 @@ class AudioBridge(private val app: App) {
     private var lag = START_MS
     private var jumps = 0
     private var settleAt = 0L
+    // What each mix did, sent to the page at its end (and on to the Pi's log): how far apart the two were, sampled
+    // every 100 ms, and each jump. For finding out why a mix sounds off (2026-12-18).
+    private var report: JSONObject? = null
+    private var samples = org.json.JSONArray()
+    private var jumpLog = org.json.JSONArray()
 
     /** The mix into the next song, or "" for none (the next song then simply follows: setNext). */
     fun setMix(json: String) {
@@ -359,8 +364,14 @@ class AudioBridge(private val app: App) {
         if (!looping) { looping = true; main.post { mixTick() } }
     }
 
+    private fun sendReport(how: String) {
+        val r = report ?: return
+        report = null
+        js("mixreport", r.put("how", how).put("samples", samples).put("jumps", jumpLog).put("lagEnd", lag))
+    }
+
     private fun cancelMix() {
-        if (mixing) stopB()
+        if (mixing) { sendReport("cancelled"); stopB() }
         mix = null
         spare.stop(); spare.clearMediaItems()
     }
@@ -390,6 +401,11 @@ class AudioBridge(private val app: App) {
             spare.seekTo(0, target + (lag * m.speed).toLong())
             spare.play()
             settleAt = android.os.SystemClock.uptimeMillis() + SETTLE_MS
+            samples = org.json.JSONArray(); jumpLog = org.json.JSONArray(); ticks = 0
+            report = JSONObject().put("url", m.url.takeLast(60)).put("outMs", m.outMs).put("endMs", m.endMs)
+                .put("inMs", m.inMs).put("speed", m.speed.toDouble()).put("startA", a).put("startTarget", target)
+                .put("lag0", lag).put("aSpeed", exo.playbackParameters.speed.toDouble())
+                .put("aUrl", exo.currentMediaItem?.localConfiguration?.uri?.toString()?.takeLast(60) ?: "")
             return
         }
         if (a >= m.endMs) { finishMix(); return }
@@ -402,7 +418,12 @@ class AudioBridge(private val app: App) {
         if (spare.isPlaying && now >= settleAt) {     // kept on this song's beat
             val err = spare.currentPosition - target
             if (++ticks % 50 == 0) Log.d("MHMix", "f=${"%.2f".format(f)} err=${err}ms jumps=$jumps lag=${lag}ms")
+            if (ticks % 5 == 0 && samples.length() < 600) {
+                samples.put(org.json.JSONArray().put(a - m.outMs).put(err).put(spare.isPlaying)
+                    .put(spare.playbackParameters.speed.toDouble()))
+            }
             if (abs(err) > 15 && jumps < 4 && (f < 0.25 || abs(err) > 80)) {
+                jumpLog.put(org.json.JSONArray().put(a - m.outMs).put(err).put(lag))
                 lag = (lag - err / m.speed).toLong().coerceIn(0, 400)
                 jumps++
                 spare.seekTo(0, target + (lag * m.speed).toLong())
@@ -414,6 +435,7 @@ class AudioBridge(private val app: App) {
     /** The overlap is over: the song that was playing stops, the next one (already playing) is the player now. */
     private fun finishMix() {
         val m = mix ?: return
+        sendReport("finished")
         val old = exo
         val b = spare
         mix = null
