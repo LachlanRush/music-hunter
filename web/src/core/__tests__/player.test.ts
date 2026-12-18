@@ -394,3 +394,65 @@ describe("player, 2026-12-13 (#153)", () => {
     vi.unstubAllGlobals();
   });
 });
+
+describe("my own sets (§20.15)", () => {
+  class MixEngine extends FakeEngine {
+    plans: (import("../engine").MixPlan | null)[] = [];
+    setMix(p: import("../engine").MixPlan | null) { this.plans.push(p); }
+  }
+  const tr = {a: 1, b: 2, ok: true, saved: false, a_out_bar: 40, b_in_bar: 0, bars: 16,
+              a_out_s: 150, a_end_s: 180, b_in_s: 2, b_end_s: 34, a_bpm: 128, b_bpm: 120};
+  const set = (extra: Partial<Playlist> = {}) => playlist([track(1), track(2), track(3)], {
+    kind: "mix", mix: {transitions: [tr, {a: 2, b: 3, ok: false, reason: "grid"}], grids: {}, preview_bars: 4}, ...extra});
+
+  it("hands the engine the mix into the next song, on this one's beat, then carries on from it without a load", async () => {
+    const e = new MixEngine();
+    vi.stubGlobal("fetch", vi.fn(async () => ({ok: true, json: async () => ({state: "ready", rate: 1, url: null})})));
+    const p = new Player(e, {played: () => {}, added: () => {}, notice: () => {}});
+    p.playMix(set());
+    await vi.waitFor(() => expect(e.plans.at(-1)).toBeTruthy());
+    const plan = e.plans.at(-1)!;
+    expect(plan.url).toBe("/audio/2");
+    expect([plan.outAt, plan.endAt, plan.inAt]).toEqual([150, 180, 2]);
+    expect(plan.speed).toBeCloseTo(32 / 30);                  // B's 32 s over A's 30 s: on A's beat
+    e.time = 182;
+    e.emit({type: "mixed"});
+    await flush();
+    expect(e.loaded).toEqual(["/audio/1"]);                   // no load: the engine already had it playing
+    expect(p.state.get().track?.id).toBe(2);
+    const n = e.plans.length;
+    await vi.waitFor(() => expect(e.preloaded).toContain("/audio/3"));
+    expect(e.plans.length).toBe(n);                           // 2 → 3 has no grid yet: no mix, it just follows
+    vi.unstubAllGlobals();
+  });
+
+  it("times the mix in stretched copies' seconds under Set to BPM, and starts a preview a few bars before", async () => {
+    const e = new MixEngine();
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => ({ok: true, json: async () =>
+      url.includes("/tempo/1") ? {state: "ready", rate: 1.25, url: "/copy/1"} : {state: "ready", rate: 1.25 * 128 / 120, url: "/copy/2"}})));
+    const p = new Player(e, {played: () => {}, added: () => {}, notice: () => {}});
+    const tracks = [track(1, {rate: 1.25}), track(2, {rate: 1.25 * 128 / 120}), track(3)];   // both at 160
+    p.playMix(set({tracks}), {first: 1, at: 135});
+    await vi.waitFor(() => expect(e.plans.at(-1)).toBeTruthy());
+    expect(e.loaded).toEqual(["/copy/1"]);
+    expect(e.time).toBe(0);                                  // (the fake's load resets it; the real one starts at 108)
+    const plan = e.plans.at(-1)!;
+    expect(plan.url).toBe("/copy/2");
+    expect(plan.outAt).toBeCloseTo(120);
+    expect(plan.endAt).toBeCloseTo(144);
+    expect(plan.inAt).toBeCloseTo(2 / (1.25 * 128 / 120));
+    expect(plan.speed).toBeCloseTo(1, 3);                    // both copies at the same tempo: no speed change
+    vi.unstubAllGlobals();
+  });
+});
+
+describe("fades", () => {
+  it("brings B in over the first half and takes A out over the second", async () => {
+    const { fades } = await import("../engine");
+    expect(fades(0)).toEqual({a: 1, b: 0});
+    expect(fades(0.5).b).toBeCloseTo(1);
+    expect(fades(0.5).a).toBeCloseTo(1);
+    expect(fades(1).a).toBeCloseTo(0);
+    expect(fades(0.25).b).toBeCloseTo(Math.SQRT1_2);
+  });
+});

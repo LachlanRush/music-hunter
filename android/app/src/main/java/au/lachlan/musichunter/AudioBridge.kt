@@ -3,6 +3,7 @@ package au.lachlan.musichunter
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import android.util.Log
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
 import androidx.media3.common.AudioAttributes
@@ -11,6 +12,7 @@ import androidx.media3.common.ForwardingPlayer
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackException
+import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.database.StandaloneDatabaseProvider
@@ -30,6 +32,10 @@ import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
 import org.json.JSONObject
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.sin
 
 /**
  * The native player behind the one-page app (SPEC.md §20.3; web/src/core/native.ts). The page says what plays now
@@ -40,6 +46,11 @@ import org.json.JSONObject
  * Each song is queued with a stretch of silence behind it: if nothing is next, the player moves on to the silence and
  * stays "playing" while the page asks the Pi what comes next. A player that had stopped could lose its place in the
  * foreground, and Android doesn't let an app in the background get it back.
+ *
+ * My own sets (§20.15, app 0.5.6): the page also says how the song playing mixes into the next (`setMix`). A second
+ * player starts the next song on this one's beat at the out point, at the speed that keeps it there, the two fade, and
+ * at the overlap's end the second player becomes the one playing (the notification follows it). Done here, so it
+ * carries on with the screen off.
  */
 @UnstableApi
 class AudioBridge(private val app: App) {
@@ -57,24 +68,35 @@ class AudioBridge(private val app: App) {
     private val preloader = java.util.concurrent.Executors.newSingleThreadExecutor()
     private val preloading = HashMap<String, CacheWriter>()
 
-    /** A song's EQ, live (the page sets it: 0.5.2). */
-    private val eq = EqProcessor()
-    private val renderers = object : DefaultRenderersFactory(app) {
-        override fun buildAudioSink(context: android.content.Context, enableFloatOutput: Boolean,
-                                    enableAudioTrackPlaybackParams: Boolean): AudioSink =
-            DefaultAudioSink.Builder(context).setAudioProcessors(arrayOf(eq))
-                .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams).build()
+    private val attributes = AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MUSIC).build()
+
+    /** Two players, each with its own live EQ (the page sets it: 0.5.2): the one playing, and the one a mix brings the
+     *  next song in on (§20.15). They swap at the end of each mix. Only the one playing holds the audio focus. */
+    private val eqs = mapOf<ExoPlayer, EqProcessor>().toMutableMap()
+    private fun build(focus: Boolean): ExoPlayer {
+        val processor = EqProcessor()
+        val renderers = object : DefaultRenderersFactory(app) {
+            override fun buildAudioSink(context: android.content.Context, enableFloatOutput: Boolean,
+                                        enableAudioTrackPlaybackParams: Boolean): AudioSink =
+                DefaultAudioSink.Builder(context).setAudioProcessors(arrayOf(processor))
+                    .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams).build()
+        }
+        val p = ExoPlayer.Builder(app, renderers)
+            .setAudioAttributes(attributes, focus)
+            .setHandleAudioBecomingNoisy(true)
+            .setWakeMode(C.WAKE_MODE_NETWORK)
+            .setMediaSourceFactory(DefaultMediaSourceFactory(DefaultDataSource.Factory(app, cached))   // http: through the cache
+                .setLoadErrorHandlingPolicy(NetworkRetries()))
+            .build()
+        eqs[p] = processor
+        return p
     }
 
-    val exo: ExoPlayer = ExoPlayer.Builder(app, renderers)
-        .setAudioAttributes(
-            AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MUSIC).build(), true,
-        )
-        .setHandleAudioBecomingNoisy(true)
-        .setWakeMode(C.WAKE_MODE_NETWORK)
-        .setMediaSourceFactory(DefaultMediaSourceFactory(DefaultDataSource.Factory(app, cached))   // http: through the cache
-            .setLoadErrorHandlingPolicy(NetworkRetries()))
-        .build()
+    /** The player playing now. */
+    var exo: ExoPlayer = build(true)
+        private set
+    private var spare: ExoPlayer = build(false)
+    private val eq get() = eqs[exo]!!
 
     /** The page; it hears the player's events. */
     var web: WebView? = null
@@ -113,8 +135,13 @@ class AudioBridge(private val app: App) {
 
     val hasTrack get() = exo.mediaItemCount > 0
 
-    /** What the notification and lock screen control: next, previous and − / + go to the page. */
-    val sessionPlayer: Player = object : ForwardingPlayer(exo) {
+    /** What the notification and lock screen control: next, previous and − / + go to the page. A new one when the
+     *  players swap at the end of a mix (the service hands it to its session: `onSwap`). */
+    var sessionPlayer: Player = forwarding(exo)
+        private set
+    var onSwap: (Player) -> Unit = {}
+
+    private fun forwarding(p: ExoPlayer): Player = object : ForwardingPlayer(p) {
         private val extra = listOf(
             Player.COMMAND_SEEK_TO_NEXT, Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM,
             Player.COMMAND_SEEK_TO_PREVIOUS, Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM,
@@ -128,28 +155,40 @@ class AudioBridge(private val app: App) {
         override fun seekToNextMediaItem() = action("nexttrack")
         override fun seekToPrevious() = action("previoustrack")
         override fun seekToPreviousMediaItem() = action("previoustrack")
-        override fun play() { app.connectService(); if (onSilence()) { endedSent = false; exo.seekTo(0, 0) }; super.play() }
+        // (through the bridge, so a mix under way pauses, plays and seeks with it)
+        override fun play() = this@AudioBridge.play()
+        override fun pause() = this@AudioBridge.pause()
+        override fun seekTo(positionMs: Long) = this@AudioBridge.seek(positionMs)
     }
 
     init {
-        exo.addListener(object : Player.Listener {
+        listOf(exo, spare).forEach { listen(it) }
+        tick()
+    }
+
+    /** Each player's events reach the page only while it's the one playing. */
+    private fun listen(p: ExoPlayer) {
+        p.addListener(object : Player.Listener {
             override fun onPlaybackStateChanged(state: Int) {
-                if (onSilence()) return
+                if (p !== exo || onSilence()) return
                 when (state) {
                     Player.STATE_READY -> announce()
                     Player.STATE_BUFFERING -> if (exo.playWhenReady) emit("waiting")
                 }
             }
             override fun onIsPlayingChanged(isPlaying: Boolean) {
-                if (onSilence()) return
+                if (p !== exo || onSilence()) return
                 if (isPlaying) { announce(); emit("playing") }
                 else if (!exo.playWhenReady) emit("pause")
             }
             override fun onMediaItemTransition(item: MediaItem?, reason: Int) {
+                if (p !== exo) return
+                if (mixing && item?.mediaId != "track") { finishMix(); return }    // (it ran out during the overlap)
                 if (item?.mediaId == SILENCE && !endedSent) { endedSent = true; emit("ended") }
                 if (item?.mediaId == NEXT) advance()
             }
             override fun onPlayerError(error: PlaybackException) {
+                if (p !== exo) { cancelMix(); return }      // (the next song couldn't start: no mix, it just follows)
                 // (the server's answer too, so the logs say why: feedback #127, "ERROR_CODE_IO_BAD_HTTP_STATUS")
                 var c: Throwable? = error.cause
                 var detail = ""
@@ -163,7 +202,6 @@ class AudioBridge(private val app: App) {
                 js("error", JSONObject().put("message", error.errorCodeName + detail))
             }
         })
-        tick()
     }
 
     private fun onSilence() = exo.currentMediaItem?.mediaId == SILENCE
@@ -231,6 +269,7 @@ class AudioBridge(private val app: App) {
     // --- what the page calls (through PageBridge, on the main thread) ----------------------------------------------
 
     fun load(url: String, atMs: Long, title: String, artist: String, art: String) {
+        setMix("")
         metadata = meta(title, artist, art)
         nextUrl = null
         announced = false; endedSent = false
@@ -258,13 +297,147 @@ class AudioBridge(private val app: App) {
         app.connectService()
         if (onSilence()) { endedSent = false; exo.seekTo(0, 0) }   // played again after it ended
         exo.play()
+        if (mixing) spare.play()
     }
 
-    fun pause() = exo.pause()
+    fun pause() { exo.pause(); if (mixing) spare.pause() }
 
-    fun seek(ms: Long) { if (!onSilence()) { endedSent = false; exo.seekTo(0, ms) } }
+    /** Everything stops (the app swiped away). */
+    fun stopAll() { cancelMix(); exo.pause(); exo.clearMediaItems() }
 
-    fun setVolume(v: Float) { exo.volume = v.coerceIn(0f, 1f) }
+    fun seek(ms: Long) {
+        if (onSilence()) return
+        if (mixing) stopB()                    // (started again on the beat if it's still inside the overlap)
+        endedSent = false
+        exo.seekTo(0, ms)
+    }
+
+    fun setVolume(v: Float) {
+        val vol = v.coerceIn(0f, 1f)
+        if (mixing) baseVolume = vol else exo.volume = vol
+    }
+
+    // --- mixing into the next song (§20.15) ------------------------------------------------------------------------
+
+    private class Mix(val url: String, val meta: MediaMetadata, val volume: Float, val outMs: Long, val endMs: Long,
+                      val inMs: Long, val speed: Float)
+    private var mix: Mix? = null
+    private var mixing = false                 // both playing: the overlap
+    private var baseVolume = 1f                // the song playing's own level while it fades out
+    private var looping = false
+    private var ticks = 0
+    // Lining the next song up: a few early jumps while it's still quiet, each learning how long a jump takes to be
+    // heard. (Not by nudging its speed: changing the speed often crashed Media3's time-stretcher, Sonic.)
+    private var lag = START_MS
+    private var jumps = 0
+    private var settleAt = 0L
+
+    /** The mix into the next song, or "" for none (the next song then simply follows: setNext). */
+    fun setMix(json: String) {
+        if (json.isEmpty()) {
+            if (mixing) return                 // (a mix under way carries on as it was)
+            mix = null
+            spare.stop(); spare.clearMediaItems()
+            return
+        }
+        val o = JSONObject(json)
+        val m = Mix(o.getString("url"), meta(o.optString("title"), o.optString("artist"), o.optString("art")),
+            o.optDouble("volume", 1.0).toFloat().coerceIn(0f, 1f), o.getLong("outMs"), o.getLong("endMs"),
+            o.getLong("inMs").coerceAtLeast(0), o.optDouble("speed", 1.0).toFloat().coerceIn(0.5f, 2f))
+        if (mixing) { if (m.url == mix?.url) mix = m; return }
+        val same = m.url == mix?.url && spare.mediaItemCount > 0
+        mix = m
+        if (!same) {
+            val b = MediaItem.Builder().setMediaId("track").setUri(uriFor(m.url)).setMediaMetadata(m.meta).build()
+            val silence = MediaItem.Builder().setMediaId(SILENCE).setUri("asset:///silence.ogg").setMediaMetadata(m.meta).build()
+            spare.volume = 0f
+            spare.playWhenReady = false
+            spare.setMediaItems(listOf(b, silence), 0, m.inMs)
+            spare.prepare()
+            preload(m.url)
+        }
+        if (!looping) { looping = true; main.post { mixTick() } }
+    }
+
+    private fun cancelMix() {
+        if (mixing) stopB()
+        mix = null
+        spare.stop(); spare.clearMediaItems()
+    }
+
+    private fun stopB() {
+        spare.pause()
+        spare.volume = 0f
+        mixing = false
+        exo.volume = baseVolume
+    }
+
+    /** Every 20 ms while a mix is planned: starts the next song on the beat, fades the two, keeps them together. */
+    private fun mixTick() {
+        val m = mix
+        if (m == null) { looping = false; return }
+        main.postDelayed({ mixTick() }, 20)
+        if (onSilence()) return
+        val a = exo.currentPosition
+        val target = m.inMs + ((a - m.outMs) * m.speed).toLong()
+        if (!mixing) {
+            if (!exo.isPlaying || a < m.outMs - LEAD_MS || a >= m.endMs - 50 || target < 0) return
+            mixing = true
+            baseVolume = exo.volume
+            jumps = 0
+            spare.setPlaybackParameters(PlaybackParameters(m.speed))   // (once: steady through the overlap)
+            spare.volume = 0f
+            spare.seekTo(0, target + (lag * m.speed).toLong())
+            spare.play()
+            settleAt = android.os.SystemClock.uptimeMillis() + SETTLE_MS
+            return
+        }
+        if (a >= m.endMs) { finishMix(); return }
+        val f = ((a - m.outMs).toDouble() / (m.endMs - m.outMs).coerceAtLeast(1)).coerceIn(0.0, 1.0)
+        val fa = if (a < m.outMs || f < 0.5) 1.0 else cos((f - 0.5) / 0.5 * PI / 2)
+        val fb = if (a < m.outMs) 0.0 else if (f < 0.5) sin(f / 0.5 * PI / 2) else 1.0
+        exo.volume = (baseVolume * fa).toFloat()
+        spare.volume = (m.volume * fb).toFloat()
+        val now = android.os.SystemClock.uptimeMillis()
+        if (spare.isPlaying && now >= settleAt) {     // kept on this song's beat
+            val err = spare.currentPosition - target
+            if (++ticks % 50 == 0) Log.d("MHMix", "f=${"%.2f".format(f)} err=${err}ms jumps=$jumps lag=${lag}ms")
+            if (abs(err) > 15 && jumps < 4 && (f < 0.25 || abs(err) > 80)) {
+                lag = (lag - err / m.speed).toLong().coerceIn(0, 400)
+                jumps++
+                spare.seekTo(0, target + (lag * m.speed).toLong())
+                settleAt = now + SETTLE_MS
+            }
+        }
+    }
+
+    /** The overlap is over: the song that was playing stops, the next one (already playing) is the player now. */
+    private fun finishMix() {
+        val m = mix ?: return
+        val old = exo
+        val b = spare
+        mix = null
+        mixing = false
+        exo = b                                 // (first, so the old one's pause isn't reported to the page)
+        spare = old
+        old.volume = 0f
+        old.setAudioAttributes(attributes, false)
+        old.pause()
+        old.clearMediaItems()
+        b.setAudioAttributes(attributes, true)
+        b.setPlaybackParameters(PlaybackParameters.DEFAULT)
+        b.volume = m.volume
+        if (!b.isPlaying) b.play()
+        eq.settings = EqProcessor.Settings()    // (the page sets this song's)
+        metadata = m.meta
+        nextUrl = null
+        announced = false; endedSent = false
+        sessionPlayer = forwarding(b)
+        onSwap(sessionPlayer)
+        js("mixed", JSONObject().put("url", m.url).put("t", b.currentPosition / 1000.0)
+            .apply { if (b.duration != C.TIME_UNSET) put("d", b.duration / 1000.0) })
+        announce()
+    }
 
     fun setEq(json: String) {
         val o = JSONObject(json)
@@ -286,6 +459,9 @@ class AudioBridge(private val app: App) {
     companion object {
         private const val SILENCE = "silence"
         private const val NEXT = "next"
+        private const val LEAD_MS = 600L       // the next song starts this early, silent, to be on the beat when heard
+        private const val START_MS = 80L       // … and a player takes about this long to start (learnt as it goes)
+        private const val SETTLE_MS = 400L     // after a start or a jump, how long before its place is measured
     }
 }
 
@@ -304,6 +480,8 @@ class PageBridge(private val app: App) {
     @JavascriptInterface fun seek(ms: Long) = on { audio.seek(ms) }
     @JavascriptInterface fun setVolume(v: Float) = on { audio.setVolume(v) }
     @JavascriptInterface fun setEq(json: String) = on { audio.setEq(json) }
+    // My own sets (§20.15, app 0.5.6): how the song playing mixes into the next ("" for none).
+    @JavascriptInterface fun setMix(json: String) = on { audio.setMix(json) }
     // Find music's − / + in the notification: -1 = not Find music, 0 = neither chosen, 1 = −, 3 = +.
     @JavascriptInterface fun setVotes(v: Int) = on { audio.setVotes(if (v < 0) null else v) }
     // A DJ set playing: back / forward this many seconds in the notification (0: none; app 0.5.4, thread #91).

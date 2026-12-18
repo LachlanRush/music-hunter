@@ -1,7 +1,7 @@
 // The one player (SPEC.md §20.3): alive for as long as the app is open, whatever screen is showing. Screens read its
 // state and call its methods; nothing else plays sound: a playlist's songs, or its Find music's picks (find.ts).
-import { eqFromTag, eqTag, FLAT, type Eq, type EqConfig, type Playlist, type Track } from "./api";
-import type { Engine, EngineEvent, Meta } from "./engine";
+import { eqFromTag, eqTag, FLAT, type Eq, type EqConfig, type MixInfo, type Playlist, type Track, type Transition } from "./api";
+import type { Engine, EngineEvent, Meta, MixPlan } from "./engine";
 import { asTrack, DOWN, FindDriver, findCopies, UP } from "./find";
 import { buildQueue, playable, ShuffleRound } from "./queue";
 import { currentLine, setTrack } from "./sets";
@@ -17,7 +17,11 @@ export interface Source {
   image: string | null;
   deleted?: boolean;     // playing through Recently deleted
   set?: boolean;         // a DJ set's own file (§20.11): the bar names the song playing in it
+  mix?: boolean;         // one of my own sets (§20.15): its songs in order, each mixing into the next
 }
+
+/** How far B's speed may be pushed to keep it on A's beat through a mix (beyond it, the beats drift). */
+const MIX_SPEED = [0.8, 1.25];
 
 export interface PlayerState {
   source: Source | null;
@@ -88,6 +92,11 @@ export class Player {
   private eqCfg: EqConfig = {low_hz: 100, mid_hz: 1000, mid_q: 0.7, high_hz: 8000, max_db: 12, step_db: 0.5};
   private setInfo: Playlist["set"] = null;        // the DJ set playing (its lines name the song at each moment)
   private lineShown: number | null = null;
+  private mixInfo: MixInfo | null = null;         // my own set playing: its transitions
+  private override: Transition | null = null;     // … one being edited, not saved yet
+  // The mix handed to the engine (times in the loaded files): kept while the overlap runs, since the engine carries
+  // on with it whatever changes meanwhile.
+  private armed: {id: number; rate: number; eq: string; url: string; outAt: number; endAt: number} | null = null;
 
   constructor(private engine: Engine, hooks: Partial<Hooks> | ((pid: number) => void) = {}) {
     this.hooks = {...defaultHooks, ...(typeof hooks === "function" ? {played: hooks} : hooks)};
@@ -96,6 +105,7 @@ export class Player {
       const t = this.fm?.onAir() ? asTrack(this.fm.onAir()!) : this.queue[this.pos];
       this.engine.load(url, at, t ? meta(t) : undefined);
       if (playing) void this.engine.play().catch(() => {});
+      if (this.source?.mix) { this.armed = null; void this.preloadNext(); }   // (the mix, timed in the new copy)
     }, () => { this.applyEq(); this.publish(); });
     engine.on((e) => this.onEngine(e));
     this.mediaHandlers();
@@ -119,18 +129,20 @@ export class Player {
     const filter = this.minStars;
     this.take(p);
     if (this.source.set) { this.setInfo = p.set ?? null; this.publish(); return; }
+    if (this.source.mix) { this.mixInfo = p.mix ?? null; this.rebuildMix(); }
     const t = this.queue[this.pos];
     // (not for a song that has just been loaded again from its original: its copy may be what wouldn't play)
     if (t && t.audio && this.retried !== t) void this.tempo.retune(t.id, t.audio, this.rateOf(t), this.eqOf(t));
     this.applyEq();
-    if (filter !== this.minStars && !this.source.deleted) this.rebuildRest();   // the star filter changed
+    if (filter !== this.minStars && !this.source.deleted && !this.source.mix) this.rebuildRest();   // the star filter changed
+    if (this.source.mix) this.armMix();
     this.publish();
   }
 
   /** Sort by sound like this (`ids`), or back to normal order (null): Play follows the order shown. */
   setOrder(pid: number, ids: number[] | null): void {
     this.order = ids ? {pid, ids} : null;
-    if (this.source?.pid === pid && !this.source.deleted && !this.source.set) this.rebuildRest();
+    if (this.source?.pid === pid && !this.source.deleted && !this.source.set && !this.source.mix) this.rebuildRest();
     this.publish();
   }
 
@@ -149,6 +161,35 @@ export class Player {
     this.queue = [t, ...this.upNext];
     this.upNext = [];
     void this.playAt(0, true, at);
+  }
+
+  /** One of my own sets (§20.15): its songs in order from `first`, each mixing into the next. `at`: where to start in
+   *  the first song, in its own audio's seconds (the transition editor's preview starts a few bars before the mix). */
+  playMix(p: Playlist, opts: {first?: number | null; at?: number; paused?: boolean} = {}): void {
+    this.leaveFind();
+    this.source = {kind: "playlist", pid: p.id, name: p.name, image: p.image, mix: true};
+    this.setInfo = null;
+    this.take(p);
+    this.mixInfo = p.mix ?? null;
+    this.shuffle = false;
+    this.round = null;
+    this.tempo.setSource(playlistCopies(p.id));
+    const list = this.all.filter((t) => t.audio);
+    const i = opts.first != null ? Math.max(0, list.findIndex((t) => t.id === opts.first)) : 0;
+    this.queue = [...list.slice(i), ...this.upNext];
+    this.upNext = [];
+    if (this.queue.length) void this.playAt(0, !opts.paused, 0, opts.at);
+  }
+
+  /** The transition editor's unsaved transition, heard at once (null: back to the set's own). */
+  previewTransition(tr: Transition | null): void {
+    this.override = tr;
+    if (this.source?.mix) this.armMix();
+  }
+
+  /** Whether my own set `pid` is what's playing. */
+  isMix(pid: number): boolean {
+    return !!this.source?.mix && this.source.pid === pid && this.pos >= 0;
   }
 
   private inSetFile(): boolean {
@@ -300,7 +341,7 @@ export class Player {
 
   /** Shuffle on or off: the song playing stays, the rest is reshuffled (or put back in order). */
   setShuffle(on: boolean): void {
-    if (this.fm) return;
+    if (this.fm || this.source?.mix) return;
     this.shuffle = on;
     if (this.round) this.round.on = on;
     if (this.pos >= 0 && this.round && !this.source?.deleted && !this.source?.set) {
@@ -377,7 +418,7 @@ export class Player {
     if (p.eq) this.eqCfg = p.eq;
     this.backRestart = p.back_restart_s ?? 5;
     this.headroom = p.phone_headroom_db ?? 6;
-    this.minStars = p.min_stars || 0;
+    this.minStars = p.kind === "mix" ? 0 : p.min_stars || 0;
     if (this.source) this.source = {...this.source, name: p.name, image: p.image};
   }
 
@@ -404,8 +445,9 @@ export class Player {
                         !!this.live && this.live.id === t?.id);
   }
 
-  private async playAt(i: number, autoplay = true, from = 0): Promise<void> {
+  private async playAt(i: number, autoplay = true, from = 0, orig?: number): Promise<void> {
     this.pos = i;
+    this.armed = null;
     const t = this.queue[i];
     if (!t) return;
     if (!t.audio) {                                       // (no audio: on to the next song, not stuck here)
@@ -424,6 +466,7 @@ export class Player {
     this.engine.setEq?.(FLAT, this.eqCfg, false);        // (the song being left's EQ isn't this one's)
     const src = await this.tempo.start(t.id, t.audio, this.rateOf(t), this.eqOf(t), this.fresh(t).copy);
     if (this.queue[this.pos] !== t) return;              // another song was chosen meanwhile
+    if (orig != null) from = Math.max(0, orig / (this.tempo.loaded || 1));   // (a place in the song's own audio)
     // How long it takes to start (logged on the Pi once it plays): the wait for the copy's status, then the engine's.
     this.starting = {pid: this.source?.pid ?? null, track_id: t.id, t0, status_ms: Math.round(performance.now() - t0),
                      copy: src !== t.audio, ahead: !!this.ahead && this.aheadUrl === src};
@@ -493,9 +536,87 @@ export class Player {
 
   private async preloadNext(): Promise<void> {
     const n = this.queue[this.pos + 1];
-    if (!n || !n.audio) return;
+    if (!n || !n.audio) { if (this.source?.mix) this.armMix(); return; }
     await this.preloadFor(n.id, n.audio, this.rateOf(n), meta(n), () => this.queue[this.pos + 1] === n, this.eqOf(n),
                           this.fresh(n).copy);
+    if (this.source?.mix && this.queue[this.pos + 1] === n) this.armMix();
+  }
+
+  // --- my own sets (§20.15) -----------------------------------------------------------------------------------------
+
+  /** The set's latest order: the song playing stays, the songs after it in the set follow (then Add to queue's). */
+  private rebuildMix(): void {
+    if (this.pos < 0) return;
+    const cur = this.queue[this.pos];
+    const list = this.all.filter((t) => t.audio);
+    const i = list.findIndex((t) => t.id === cur.id);
+    const waiting = this.queue.slice(this.pos + 1).filter((t) => this.queued.has(t));
+    this.queue = [cur, ...(i >= 0 ? list.slice(i + 1) : []), ...waiting];
+    this.pos = 0;
+  }
+
+  /** Hands the mix from the song playing into the next to the engine: the pair's saved transition, else the automatic
+   *  one, timed in the files as loaded (a stretched copy's seconds differ from the song's). Through the overlap the
+   *  next song plays at the speed that keeps it on this one's beat; at its end it's back at its own. */
+  private armMix(): void {
+    const a = this.queue[this.pos], b = this.queue[this.pos + 1];
+    const o = this.override;
+    const tr = !a || !b ? undefined : o && o.a === a.id && o.b === b.id ? o
+      : this.mixInfo?.transitions.find((x) => x.a === a.id && x.b === b.id);
+    const ah = this.ahead;
+    if (this.overlapping()) return;
+    if (!a || !b || !tr || !tr.ok || !ah || ah.id !== b.id || !this.aheadUrl) {
+      if (this.armed) { this.armed = null; this.engine.setMix?.(null); }
+      return;
+    }
+    const rA = this.tempo.loaded || 1, rB = ah.got || 1;
+    const outAt = tr.a_out_s! / rA, endAt = tr.a_end_s! / rA, inAt = tr.b_in_s! / rB;
+    const span = Math.max(0.5, endAt - outAt);
+    const speed = Math.max(MIX_SPEED[0], Math.min(MIX_SPEED[1], ((tr.b_end_s! - tr.b_in_s!) / rB) / span));
+    const baked = eqFromTag(ah.gotEq);
+    const plan: MixPlan = {
+      url: this.aheadUrl, meta: meta(b), outAt, endAt, inAt, speed,
+      gainDb: (b.gain_db || 0) + Math.max(0, baked.low, baked.mid, baked.high),
+    };
+    this.armed = {id: b.id, rate: rB, eq: ah.gotEq, url: this.aheadUrl, outAt, endAt};
+    this.engine.setMix?.(plan);
+  }
+
+  /** Whether the engine may be mixing now (or about to: it starts the next song a moment early, silent). */
+  private overlapping(): boolean {
+    const a = this.armed, t = this.engine.time;
+    return !!a && t >= a.outAt - 1 && t < a.endAt;
+  }
+
+  /** The engine finished a mix: the next song is playing (already loaded, at the place the overlap ended). */
+  private mixed(): void {
+    const arm = this.armed;
+    this.armed = null;
+    if (!arm) return;
+    let i = this.queue.findIndex((t, k) => k > this.pos && t.id === arm.id);
+    if (i < 0) {                                          // (the set was re-ordered meanwhile)
+      const t = this.all.find((x) => x.id === arm.id);
+      if (!t) return;
+      this.queue.splice(this.pos + 1, 0, t);
+      i = this.pos + 1;
+    }
+    this.pos = i;
+    const t = this.queue[i];
+    this.tempo.adopt(arm.rate, arm.eq);
+    this.starting = null;
+    this.retried = null;
+    this.waitingStart = false;
+    this.ahead = null;
+    this.aheadUrl = null;
+    this.media(t);
+    if (this.source) this.hooks.played(this.source.pid);
+    this.applyEq();
+    this.publish({playing: true, loading: false});
+    // (its copy at the set's Set to BPM wasn't made in time: it swaps in at the same place once it is)
+    if (t.audio && (arm.rate !== this.rateOf(t) || arm.eq !== this.eqOf(t))) {
+      void this.tempo.retune(t.id, t.audio, this.rateOf(t), this.eqOf(t));
+    }
+    void this.preloadNext();
   }
 
   // What was fetched ahead. If that was the original because the song's stretched copy wasn't made yet, it's checked
@@ -547,6 +668,9 @@ export class Player {
       if (e.type === "error") this.fm.recover(this.fm.onAir(), "audio_error", {message: e.message.slice(0, 120)});
     }
     switch (e.type) {
+      case "mixed":
+        this.mixed();
+        return;
       case "time":
         this.checkAhead();
         this.publish();

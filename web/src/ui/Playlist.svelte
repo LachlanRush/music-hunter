@@ -13,8 +13,8 @@
   import Notices from "./Notices.svelte";
   import { pressable } from "./gestures";
   import { PAUSE, PLAY, SHUFFLE } from "./icons";
-  import { editing, eqEdit, menuAt, menuPoint, sheet, toast, type MenuItem } from "./overlay";
-  import { playlistItems } from "./playlistMenu";
+  import { editing, eqEdit, menuAt, menuPoint, sheet, toast, transitionEdit, type MenuItem } from "./overlay";
+  import { addToSetItem, playlistItems } from "./playlistMenu";
   import TrackRow from "./TrackRow.svelte";
 
   let { id }: { id: number } = $props();
@@ -65,6 +65,21 @@
     if (setOn && at === 0) return player.toggle();
     player.playSet(p, at);
   }
+  // One of my own sets (§20.15): its songs in my order, each mixing into the next (a transition row between them).
+  const mixed = $derived(p?.kind === "mix");
+  const mixList = $derived.by(() => {
+    if (!p || !mixed) return [];
+    if (!drag) return p.tracks;
+    const at = new Map(drag.ids.map((x, i) => [x, i]));
+    return [...p.tracks].sort((a, b) => (at.get(a.id) ?? 1e9) - (at.get(b.id) ?? 1e9));
+  });
+  const transitionAfter = (t: Track) => p?.mix?.transitions.find((x) => x.a === t.id);
+  function transitionLabel(t: Track): string {
+    const tr = transitionAfter(t);
+    if (!tr) return "";
+    if (!tr.ok) return tr.reason === "grid" ? "Waiting for the beat grid" : "No audio";
+    return `${tr.bars} bars · ${tr.saved ? "saved" : "auto"}`;
+  }
   const finding = $derived($s.source?.kind === "find" && $s.source.pid === id);
   const passes = (t: Track) => !p?.min_stars || (t.stars || 0) >= p.min_stars;
   const ready = $derived(p ? p.tracks.filter((t) => t.audio) : []);
@@ -99,16 +114,17 @@
     stopWatch = model.watch();
     const stop = pressable(main!, {
       pick: (el) => (el.closest(".stars, .more, .menu") ? null : el.closest("li[data-row]")),
-      canDrag: (li) => !!li.closest("ol.tracks") && !sortOrder,
+      canDrag: (li) => !!li.closest("ol.tracks") && !sortOrder && !!li.dataset.row,
       menu: (li, x, y) => { const t = byId(Number(li.dataset.row)); if (t) menuPoint(x, y, trackItems(t)); },
       start: (li) => {
         const sid = Number(li.dataset.row), stars = Number(li.dataset.stars);
-        drag = {id: sid, stars, ids: tracks.filter((t) => (t.stars ?? 0) === stars).map((t) => t.id)};
+        drag = p?.kind === "mix" ? {id: sid, stars: -1, ids: p.tracks.map((t) => t.id)}   // (a set: any order)
+          : {id: sid, stars, ids: tracks.filter((t) => (t.stars ?? 0) === stars).map((t) => t.id)};
       },
       move: (x, y) => {
         if (!drag) return;
         const over = (document.elementFromPoint(x, y) as HTMLElement | null)?.closest("ol.tracks li[data-row]") as HTMLElement | null;
-        if (!over || Number(over.dataset.row) === drag.id || Number(over.dataset.stars) !== drag.stars) return;
+        if (!over || Number(over.dataset.row) === drag.id || (drag.stars >= 0 && Number(over.dataset.stars) !== drag.stars)) return;
         const r = over.getBoundingClientRect(), target = Number(over.dataset.row);
         const ids = drag.ids.filter((x) => x !== drag!.id);
         ids.splice(ids.indexOf(target) + (y > r.top + r.height / 2 ? 1 : 0), 0, drag.id);
@@ -157,6 +173,7 @@
     if (!p) return;
     if (mine && $s.track) return player.toggle();
     if (st?.track_id) return player.playSet(p);       // a set: Play plays the set
+    if (mixed) return player.playMix(p);              // my own set: in order, mixed
     player.play(p, {});
   }
   function shuffleAll() {
@@ -167,10 +184,13 @@
   function playRow(t: Track) {
     if (!p || !t.audio) return;
     if (player.isCurrent(id, t.id)) { if (!$s.playing) player.toggle(); return; }
+    if (mixed) return player.playMix(p, {first: t.id});
     player.play(p, {first: t.id});
   }
   function rowClick(e: MouseEvent) {
     if ((e.target as HTMLElement).closest(".stars, .more")) return;
+    const tr = (e.target as HTMLElement).closest("[data-trans]") as HTMLElement | null;
+    if (tr) { const [a, b] = tr.dataset.trans!.split("-").map(Number); transitionEdit.set({pid: id, a, b}); return; }
     const at = (e.target as HTMLElement).closest("[data-at]") as HTMLElement | null;
     if (at) { playSet(Number(at.dataset.at)); return; }   // a set's time: the set from there
     const li = (e.target as HTMLElement).closest("li[data-row]") as HTMLElement | null;
@@ -185,6 +205,7 @@
   function trackItems(t: Track): MenuItem[] {
     const items: MenuItem[] = [
       {label: "Add to playlist…", act: () => sheet.set({trackId: t.id, title: t.title, artist: t.artist, pid: id, folderId: p?.folder_id ?? null})},
+      addToSetItem(t),
       {label: "Add to queue", act: async () => {
         if (!t.audio) return;
         toast(await player.enqueue(t, id) === "find" ? "Find music is playing: it picks its own next track" : `Added to queue: ${t.title}`);
@@ -209,7 +230,8 @@
                                                       placeholder: "BPM", ok: "Set", inputmode: "decimal"});
       if (v) await model.ownBpm(t.id, Number(v));
     }});
-    items.push("hr", {label: "Remove from this playlist", danger: true, act: () => keepView(null, () => model.remove(t.id))});
+    items.push("hr", {label: mixed ? "Remove from this set" : "Remove from this playlist", danger: true,
+                      act: () => keepView(null, () => model.remove(t.id))});
     return items;
   }
   function clearSort() {
@@ -306,7 +328,9 @@
           <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
           <p class="desc" onclick={() => editing.set({pid: id, name: p.name, description: p.description ?? ""})}>{p.description}</p>
         {/if}
-        {#if st}
+        {#if mixed}
+          <div class="meta">{["My set", plural(p.tracks.length, "song"), length(total), p.tempo?.on && p.tempo.target ? `${Math.round(p.tempo.target)} BPM` : ""].filter(Boolean).join(" · ")}</div>
+        {:else if st}
           <div class="meta">{["Set", st.duration_s ? length(st.duration_s) : "", st.lines.length ? `${foundCount} of ${plural(st.lines.length, "song")} found` : ""].filter(Boolean).join(" · ")}</div>
         {:else}
           <div class="meta">{[plural(p.tracks.length, "track"), length(total), p.tempo?.target ? `${Math.round(p.tempo.target)} BPM` : ""].filter(Boolean).join(" · ")}</div>
@@ -317,18 +341,22 @@
     <section class="actions">
       <button class="play-big" aria-label={mine && $s.playing ? "Pause" : "Play"} onclick={playAll}>
         <svg viewBox="0 0 24 24"><path d={mine && $s.playing ? PAUSE : PLAY}/></svg></button>
+      {#if !mixed}
       <button class="icon-btn" class:on={mine && $s.playing && $s.shuffle} aria-label="Shuffle" aria-pressed={mine && $s.shuffle} onclick={shuffleAll}>
         <svg viewBox="0 0 24 24"><path d={SHUFFLE}/></svg></button>
-      {#if !st}
+      {/if}
+      {#if !st && !mixed}
       <button class="find" class:ready={find?.state === "ready"} class:on={finding} disabled={find?.state === "preparing" || (find?.state === "none" && !find.seeds)}
               title={find?.state === "none" && !find.seeds ? "Add a song first" : ""} onclick={findMusic}>
         {find?.state === "preparing" ? "Preparing…" : find?.state === "error" ? "Try again" : "Find music"}</button>
       {/if}
+      {#if !mixed}
       <select class="filter" aria-label="Play only tracks with at least" value={String(p.min_stars || 0)}
               onchange={(e) => setFilter(Number(e.currentTarget.value))}>
         <option value="0">All tracks</option><option value="1">★ 1+</option><option value="2">★ 2+</option>
         <option value="3">★ 3+</option><option value="4">★ 4+</option><option value="5">★ 5</option>
       </select>
+      {/if}
       <button class="icon-btn" aria-label="More for this playlist" onclick={(e) => menuAt(e.currentTarget, playlistItems(p), false)}>
         <svg viewBox="0 0 24 24"><circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/></svg></button>
     </section>
@@ -411,6 +439,26 @@
         {:else if !busy(job)}
           <p class="meta">No tracklist found for this set. Copy one (e.g. from 1001Tracklists) and paste it from ⋯ → Paste tracklist.</p>
         {/if}
+      {:else if mixed}
+        <section>
+          <h2>Songs {#if p.tracks.length}<span class="meta">{plural(p.tracks.length, "song")}</span>{/if}</h2>
+          <ol class="tracks mixlist">
+            {#each mixList as t, i (t.id)}
+              <TrackRow {t} playing={mine && $s.track?.id === t.id} found={found === t.id} dragging={drag?.id === t.id}
+                        onstar={(n) => model.setStars(t.id, n)} onmore={(el) => menuAt(el, trackItems(t))} />
+              {#if i + 1 < mixList.length && !drag}
+                {@const tr = transitionAfter(t)}
+                <li class="trans" class:wait={!tr?.ok}>
+                  <button data-trans={`${t.id}-${mixList[i + 1].id}`} aria-label={`Transition into ${mixList[i + 1].title}`}>
+                    <svg viewBox="0 0 24 24"><path d="M7 4v10.2l-2.6-2.6L3 13l5 5 5-5-1.4-1.4L9 14.2V4zm10 16V9.8l2.6 2.6L21 11l-5-5-5 5 1.4 1.4L15 9.8V20z"/></svg>
+                    {transitionLabel(t)}</button>
+                </li>
+              {/if}
+            {:else}
+              <li class="empty meta">No songs yet. Add them from any playlist: a song's ⋯ → Add to set…</li>
+            {/each}
+          </ol>
+        </section>
       {:else if sorted}
         <div class="sortbar"><span>Sorted by sound like <b>{sortOrder?.title}</b></span>
           <button class="link" onclick={clearSort}>Back to normal order</button></div>
@@ -460,7 +508,7 @@
       {/if}
     </div>
 
-    {#if !st}
+    {#if !st && !mixed}
     <form class="add-song" onsubmit={addSong}>
       <input type="url" bind:value={link} placeholder="Add a song — Spotify or YouTube Music link" aria-label="Song link" required>
       <button class="btn" type="submit">Add</button>
@@ -543,6 +591,13 @@
   ol { list-style: none; margin: 0; padding: 0; display: grid; }
   .empty { display: block; }
   .add-song { display: flex; gap: 8px; }
+  .mixlist li.trans { display: flex; padding: 0 0 0 64px; margin: -2px 0; }
+  .mixlist li.trans button { display: inline-flex; align-items: center; gap: 6px; border: 0; background: none; cursor: pointer;
+    font: 600 12px var(--body); color: var(--muted); padding: 4px 10px; border-radius: 999px; }
+  .mixlist li.trans button:hover { background: rgba(255, 255, 255, 0.07); color: var(--fg); }
+  .mixlist li.trans svg { width: 14px; height: 14px; fill: currentColor; }
+  .mixlist li.trans.wait button { color: var(--faint); }
+  @media (max-width: 600px) { .mixlist li.trans { padding-left: 54px; } }
   .set-row { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 14px; align-items: center;
     padding: 12px 14px; border-radius: var(--radius); background: rgba(255, 255, 255, 0.05); }
   .set-row.on { background: var(--accent-soft); }

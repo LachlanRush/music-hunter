@@ -685,7 +685,7 @@ def test_folders_description_and_keeping_deleted(lib, monkeypatch):
     pid = library.create_playlist(conn, "d&b")
     fid = library.create_folder(conn, " Techno ")
     library.move_to_folder(conn, pid, fid)
-    assert library.list_folders(conn) == [{"id": fid, "name": "Techno", "position": None}]
+    assert library.list_folders(conn) == [{"id": fid, "name": "Techno", "position": None, "tab": "playlists"}]
     assert library.list_playlists(conn)[0]["folder_id"] == fid
     with pytest.raises(ValueError):
         library.move_to_folder(conn, pid, fid + 99)

@@ -726,7 +726,7 @@ def _grid_one(http, base: str, local) -> float:
     except requests.RequestException:
         return 60
     if r.status_code in (404, 204):
-        return 300 if r.status_code == 204 else 3600
+        return 120 if r.status_code == 204 else 3600     # (a song just added to a set gets its grid within minutes)
     r.raise_for_status()
     item = r.json()
     root = base.rsplit("/api/worker", 1)[0]
@@ -810,7 +810,7 @@ def _quality_loop(http, base: str, local, shared: dict) -> None:
         try:
             pause = _quality_one(http, base, local)
             if pause:                                  # no 256 kbps work: a beat grid instead (no YouTube needed)
-                pause = min(pause, _grid_one(http, base, local)) if CONFIG.get("grid", {}).get("enabled", True) else pause
+                pause = min(pause, _grid_one(http, base, local)) if grids_on() else pause
         except Exception as e:  # noqa: BLE001 — never stops the worker
             print(f"  M4A fetch: {str(e)[:120]}", flush=True)
             pause = 60
@@ -1058,38 +1058,88 @@ def quality_receive(lib, track_id: int, body: bytes, ext: str, quality: int, luf
     return True
 
 
-GRID_VERSION = 3   # grids worked out before this are done again (2: tempo read at the playlist's tempo)
+GRID_VERSION = 4   # grids worked out before this are done again (2: tempo read at the playlist's tempo; 4: 3:2 tempo check)
+
+
+def phrase_marks() -> bool:
+    """Phrase and drop marks for Rekordbox (§19.6; dropped 2026-11-27, #147): grids on Rekordbox's bars, for cues."""
+    return bool(CONFIG.get("grid", {}).get("enabled", True))
+
+
+def grids_on() -> bool:
+    """Beat grids worked out on the PC: for the phrase marks, or (§20.15) for mixing my own sets."""
+    return phrase_marks() or bool(CONFIG.get("mix", {}).get("grids", True))
+
+
+def _grid_due(phrase: bool) -> str:
+    """Songs whose grid is to be worked out (again): never done, an older version, or the audio changed since."""
+    return ("(t.grid_checked_at IS NULL"
+            f" OR (t.grid IS NOT NULL AND coalesce(json_extract(t.grid, '$.v'), 1) < {GRID_VERSION})"
+            " OR t.grid_checked_at < t.upgrade_checked_at OR t.grid_checked_at < t.extended_checked_at"
+            + (" OR t.grid_checked_at < t.rb_grid_at)" if phrase else
+               # (our own grid, not phrases on Rekordbox's bars: those stored by the phrase marks are done again)
+               " OR (t.grid IS NOT NULL AND json_extract(t.grid, '$.bpm') IS NULL))"))
+
+
+def _grid_scope(phrase: bool) -> str:
+    """Which songs get grids: every playlist song for the phrase marks; else (§20.15) the songs in my own sets, then
+    songs with Rekordbox's grid (ours beside it, to compare: mix.compare)."""
+    if phrase:
+        return "t.id IN (SELECT track_id FROM playlist_tracks)"
+    return ("(t.id IN (SELECT pt.track_id FROM playlist_tracks pt JOIN playlists p ON p.id = pt.playlist_id"
+            " WHERE p.kind = 'mix') OR t.rb_grid IS NOT NULL)")
+
+
+def grids_waiting(lib) -> bool:
+    """A song in one of my sets waiting for its beat grid (the PC is woken for it)."""
+    if not grids_on():
+        return False
+    return lib.execute(
+        "SELECT 1 FROM tracks t JOIN playlist_tracks pt ON pt.track_id = t.id JOIN playlists p ON p.id = pt.playlist_id"
+        " WHERE p.kind = 'mix' AND t.file_path IS NOT NULL AND t.merged_into IS NULL AND " + _grid_due(phrase_marks())
+        + " LIMIT 1").fetchone() is not None
+
+
+def wake_for_grids(lib) -> None:
+    if CFG["mode"] == "remote" and grids_waiting(lib) and not worker_connected(lib):
+        db.log_event(lib, "pc_wake", reason="grids", problem=wake())
 
 
 def grid_claim(lib) -> dict | None:
-    """The next playlist song without a beat grid (synced playlists first): the PC works it out from the Pi's own copy
-    of the audio, so no YouTube download is involved."""
+    """The next song without a beat grid (songs in my own sets first, then synced playlists'): the PC works it out
+    from the Pi's own copy of the audio, so no YouTube download is involved."""
     from . import sync
 
     db.set_setting(lib, "worker_seen", time.time(), log=False)
+    if not grids_on():
+        return None
+    phrase = phrase_marks()
     synced = [p["id"] for p in lib.execute("SELECT id FROM playlists").fetchall() if sync.is_on(lib, p["id"])] or [-1]
     with lib:
         w = lib.execute(
-            "SELECT t.id, t.bpm, t.file_path, t.duration_s, t.rb_grid, pt.playlist_id"
-            " FROM tracks t JOIN playlist_tracks pt ON pt.track_id = t.id"
-            " WHERE t.file_path IS NOT NULL AND t.merged_into IS NULL AND (t.grid_checked_at IS NULL"
-            "  OR t.grid_checked_at < t.rb_grid_at"
-            f"  OR (t.grid IS NOT NULL AND coalesce(json_extract(t.grid, '$.v'), 1) < {GRID_VERSION})"
-            "  OR t.grid_checked_at < t.upgrade_checked_at OR t.grid_checked_at < t.extended_checked_at)"
-            f" ORDER BY pt.playlist_id IN ({','.join('?' * len(synced))}) DESC, t.id LIMIT 1", synced).fetchone()
+            "SELECT t.id, t.bpm, t.file_path, t.duration_s, t.rb_grid,"
+            " (SELECT pt.playlist_id FROM playlist_tracks pt JOIN playlists p ON p.id = pt.playlist_id"
+            "  WHERE pt.track_id = t.id ORDER BY p.kind = 'mix' DESC LIMIT 1) AS playlist_id,"
+            " EXISTS (SELECT 1 FROM playlist_tracks pt JOIN playlists p ON p.id = pt.playlist_id"
+            "  WHERE pt.track_id = t.id AND p.kind = 'mix') AS in_mix,"
+            f" EXISTS (SELECT 1 FROM playlist_tracks pt WHERE pt.track_id = t.id AND pt.playlist_id IN"
+            f"  ({','.join('?' * len(synced))})) AS synced"
+            " FROM tracks t WHERE t.file_path IS NOT NULL AND t.merged_into IS NULL"
+            f" AND {_grid_scope(phrase)} AND {_grid_due(phrase)}"
+            " ORDER BY in_mix DESC, synced DESC, t.id LIMIT 1", synced).fetchone()
         if w is None:
             return None
         lib.execute("UPDATE tracks SET grid_checked_at = datetime('now') WHERE id = ?", (w["id"],))
     bpm = w["bpm"]
-    if bpm:                                          # read at the playlist's tempo: a half or 2:3 reading counts as the
-        from . import tempo                          # tempo it really is (Love Again's 93.6 is 140.4)
+    if bpm and w["playlist_id"]:                     # read at the playlist's tempo: a half or 2:3 reading counts as
+        from . import tempo                          # the tempo it really is (Love Again's 93.6 is 140.4)
         core = tempo.playlist_tempo(lib, w["playlist_id"])
         if core and core.get("center"):
             bpm = tempo.nearest(bpm, core["center"])
     item = {"track_id": w["id"], "audio": f"/audio/{w['id']}", "bpm": bpm}
     rb = json.loads(w["rb_grid"]) if w["rb_grid"] else None
     from . import rekordbox
-    if rekordbox.valid(rb, w["file_path"]):         # phrases on Rekordbox's bars (in our time: without its lead-in)
+    if phrase and rekordbox.valid(rb, w["file_path"]):   # phrases on Rekordbox's bars (in our time: without its lead-in)
         item["rb"] = rekordbox.key(rb)
         item["downbeats"] = [round(t - rekordbox._shift(), 4) for t in rekordbox.downbeats(rb, w["duration_s"] or 0)]
     return item
@@ -1101,8 +1151,9 @@ def grid_receive(lib, track_id: int, grid: dict | None) -> None:
     with lib:
         lib.execute("UPDATE tracks SET grid = ? WHERE id = ?", (json.dumps(grid) if grid else None, track_id))
     db.log_event(lib, "track_grid", track_id=track_id,
-                 **({k: grid[k] for k in ("bpm", "drop", "anchor_bar", "agreement") if k in grid} if grid else {}))
-    sync.request()                                   # rekordbox.xml gets its marks
+                 **({k: grid[k] for k in ("bpm", "first_beat", "drop", "anchor_bar", "agreement") if k in grid} if grid else {}))
+    if phrase_marks():
+        sync.request()                               # rekordbox.xml gets its marks
 
 
 def quality_waiting(lib) -> bool:

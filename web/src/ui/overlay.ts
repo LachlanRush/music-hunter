@@ -52,3 +52,6 @@ export const fullView = new Store<boolean>(false);
 
 /** A song's EQ being set (`pid`: the playlist it was opened from). */
 export const eqEdit = new Store<{pid: number; trackId: number} | null>(null);
+
+/** A transition in one of my sets being edited (§20.15): from song `a` into song `b`. */
+export const transitionEdit = new Store<{pid: number; a: number; b: number} | null>(null);

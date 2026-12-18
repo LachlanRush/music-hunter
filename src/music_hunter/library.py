@@ -32,6 +32,47 @@ def create_playlist(conn: sqlite3.Connection, name: str, spotify_id: str | None 
                             (name, spotify_id, description)).lastrowid
 
 
+def create_mix(conn: sqlite3.Connection, name: str) -> int:
+    """One of my own sets (§20.15): songs in my order, mixed one into the next."""
+    name = (name or "").strip()[:200] or "Untitled set"
+    with conn:
+        return conn.execute("INSERT INTO playlists (name, kind) VALUES (?, 'mix')", (name,)).lastrowid
+
+
+def add_to_mix(conn: sqlite3.Connection, playlist_id: int, track_id: int, at: int | None = None) -> bool:
+    """A song into one of my sets: at its end, or at place `at` (0 = first). False if it's already in it."""
+    p = conn.execute("SELECT kind FROM playlists WHERE id = ?", (playlist_id,)).fetchone()
+    if not p or p["kind"] != "mix":
+        raise ValueError("That isn't one of your sets")
+    if not conn.execute("SELECT 1 FROM tracks WHERE id = ?", (track_id,)).fetchone():
+        raise ValueError("No such song")
+    ids = [r[0] for r in conn.execute("SELECT track_id FROM playlist_tracks WHERE playlist_id = ?"
+                                      " ORDER BY position IS NULL, position, added_at, track_id", (playlist_id,))]
+    if track_id in ids:
+        return False
+    ids.insert(len(ids) if at is None else max(0, min(at, len(ids))), track_id)
+    with conn:
+        conn.execute("DELETE FROM deleted_tracks WHERE playlist_id = ? AND track_id = ?", (playlist_id, track_id))
+        conn.execute("INSERT INTO playlist_tracks (playlist_id, track_id, status) VALUES (?, ?, 'member')",
+                     (playlist_id, track_id))
+        for i, tid in enumerate(ids):
+            conn.execute("UPDATE playlist_tracks SET position = ? WHERE playlist_id = ? AND track_id = ?",
+                         (i, playlist_id, tid))
+    db.log_event(conn, "mix_song_added", playlist_id=playlist_id, track_id=track_id, at=ids.index(track_id))
+    return True
+
+
+def order_mix(conn: sqlite3.Connection, playlist_id: int, ids: list[int]) -> None:
+    """My set's songs in this order (dragged); songs not named keep their order after them."""
+    have = [r[0] for r in conn.execute("SELECT track_id FROM playlist_tracks WHERE playlist_id = ?"
+                                       " ORDER BY position IS NULL, position, added_at, track_id", (playlist_id,))]
+    order = [i for i in ids if i in have] + [i for i in have if i not in ids]
+    with conn:
+        for i, tid in enumerate(order):
+            conn.execute("UPDATE playlist_tracks SET position = ? WHERE playlist_id = ? AND track_id = ?",
+                         (i, playlist_id, tid))
+
+
 def rename_playlist(conn: sqlite3.Connection, playlist_id: int, name: str) -> None:
     with conn:
         conn.execute("UPDATE playlists SET name = ? WHERE id = ?", ((name or "").strip() or "Untitled playlist",
@@ -47,8 +88,16 @@ def set_description(conn: sqlite3.Connection, playlist_id: int, description: str
 # --- folders (2026-11-11): one level of grouping on the home page ---------------------------------------------------
 
 def list_folders(conn: sqlite3.Connection) -> list[dict]:
-    return [dict(r) for r in conn.execute("SELECT id, name, position FROM folders"
+    return [dict(r) for r in conn.execute("SELECT id, name, position, tab FROM folders"
                                           " ORDER BY position IS NULL, position, created_at, id")]
+
+
+# §20.15: which Home tab a playlist belongs on (folders are per tab: a set's folder holds DJ sets and my own sets).
+def tab_of(kind: str | None) -> str:
+    return "sets" if kind in ("set", "mix") else "playlists"
+
+
+SET_KINDS = ("set", "mix")       # songs in tracklist / my order (not by stars)
 
 
 def merge_tracks(conn: sqlite3.Connection, keep: int, drop: int) -> None:
@@ -120,10 +169,12 @@ def folder_totals(conn: sqlite3.Connection) -> dict[int, dict]:
         " ON t.id = pt.track_id WHERE p.folder_id IS NOT NULL) GROUP BY folder_id")}
 
 
-def create_folder(conn: sqlite3.Connection, name: str) -> int:
+def create_folder(conn: sqlite3.Connection, name: str, tab: str = "playlists") -> int:
+    if tab not in ("playlists", "sets"):
+        raise ValueError("Unknown tab")
     with conn:
-        return conn.execute("INSERT INTO folders (name) VALUES (?)",
-                            ((name or "").strip()[:100] or "New folder",)).lastrowid
+        return conn.execute("INSERT INTO folders (name, tab) VALUES (?, ?)",
+                            ((name or "").strip()[:100] or "New folder", tab)).lastrowid
 
 
 def rename_folder(conn: sqlite3.Connection, folder_id: int, name: str) -> None:
@@ -141,8 +192,13 @@ def delete_folder(conn: sqlite3.Connection, folder_id: int) -> None:
 
 
 def move_to_folder(conn: sqlite3.Connection, playlist_id: int, folder_id: int | None) -> None:
-    if folder_id is not None and not conn.execute("SELECT 1 FROM folders WHERE id = ?", (folder_id,)).fetchone():
-        raise ValueError("No such folder")
+    if folder_id is not None:
+        f = conn.execute("SELECT tab FROM folders WHERE id = ?", (folder_id,)).fetchone()
+        if not f:
+            raise ValueError("No such folder")
+        kind = conn.execute("SELECT kind FROM playlists WHERE id = ?", (playlist_id,)).fetchone()
+        if kind and f["tab"] != tab_of(kind[0]):          # (a set's folders are on the Sets tab, a playlist's not)
+            raise ValueError("That folder is on the other tab")
     with conn:
         conn.execute("UPDATE playlists SET folder_id = ? WHERE id = ?", (folder_id, playlist_id))
 
@@ -176,9 +232,10 @@ def order_home(conn: sqlite3.Connection, items: list[dict]) -> None:
     (the built-in Playlists section) | 'playlist', 'id'}; a section's playlists follow it)."""
     with conn:
         for i, it in enumerate(items):
-            if it["kind"] == "loose":                     # the built-in Playlists section (playlists in no folder)
-                conn.execute("INSERT INTO settings (key, value, updated_at) VALUES ('home_loose_position', ?, datetime('now'))"
-                             " ON CONFLICT(key) DO UPDATE SET value = excluded.value", (str(i),))
+            if it["kind"] in ("loose", "loose_sets"):    # the built-in Playlists (or Sets) section: in no folder
+                key = "home_loose_position" if it["kind"] == "loose" else "sets_loose_position"
+                conn.execute("INSERT INTO settings (key, value, updated_at) VALUES (?, ?, datetime('now'))"
+                             " ON CONFLICT(key) DO UPDATE SET value = excluded.value", (key, str(i)))
                 continue
             table = "folders" if it["kind"] == "folder" else "playlists"
             conn.execute(f"UPDATE {table} SET position = ? WHERE id = ?", (i, int(it["id"])))
@@ -189,7 +246,7 @@ def playlist_tracks(conn: sqlite3.Connection, playlist_id: int) -> list[dict]:
     stars, tracks I haven't placed by dragging first (the most recently starred first), then in the order I dragged
     them into (static/playlist.html sorts the same way). A DJ set's songs: in tracklist order (§20.11)."""
     kind = conn.execute("SELECT kind FROM playlists WHERE id = ?", (playlist_id,)).fetchone()
-    order = ("pt.position IS NULL, pt.position, t.id" if kind and kind[0] == "set" else
+    order = ("pt.position IS NULL, pt.position, t.id" if kind and kind[0] in SET_KINDS else
              "pt.status = 'added' DESC, CASE WHEN pt.status = 'added' THEN pt.added_at END DESC,"
              " pt.stars IS NULL, pt.stars DESC, pt.position IS NOT NULL, pt.position,"
              " coalesce(pt.starred_at, pt.added_at) DESC, pt.added_at DESC, t.id DESC")
@@ -260,7 +317,8 @@ def track_playlists(conn: sqlite3.Connection, track_id: int) -> list[dict]:
     """Every playlist, and whether this track is in it (the Add to playlist sheet)."""
     return [{**dict(r), "image": cover_url(r["id"], r["image_path"]), "has": bool(r["has"])} for r in conn.execute(
         "SELECT p.id, p.name, p.image_path, p.folder_id, EXISTS (SELECT 1 FROM playlist_tracks pt WHERE pt.playlist_id = p.id"
-        " AND pt.track_id = ?) AS has FROM playlists p WHERE p.kind != 'set'"     # (sets hold their tracklist only)
+        " AND pt.track_id = ?) AS has FROM playlists p WHERE p.kind = 'playlist'"   # (sets hold their tracklist only;
+                                                                                     # my own sets: Add to set…)
         " ORDER BY p.position IS NULL, p.position, p.created_at, p.id",
         (track_id,))]
 

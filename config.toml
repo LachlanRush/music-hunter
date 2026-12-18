@@ -507,6 +507,16 @@ max_memory_cues = 20
 quiet_s = 1.5
 max_wait_s = 10.0
 
+[mix]
+# §20.15 (2026-12-18, thread #105): my own sets — songs in my order (the Sets tab's New set, a song's Add to set…), each
+# mixing into the next as it plays. A transition per pair of songs: saved in the set's editor, else automatic. Counted
+# in each song's bars, from its beat grid: Rekordbox's (from its exports) when there is one, else ours (grid.py, on the
+# PC), with my fix on top.
+grids = true             # the PC works out beat grids for songs in my sets (and, to compare, songs with Rekordbox's)
+rekordbox_grids = true   # read Rekordbox's exports from the Songs share for their grids ([sync] rekordbox_inbox)
+auto_bars = 16           # the automatic transition's length: 8, 16, 24 or 32 bars
+preview_bars = 4         # the editor's Play starts this many bars before the transition
+
 [eq]
 # 2026-12-10: a song's EQ (lows / mids / highs), set in its ⋯ menu or the full view, used everywhere the song plays
 # and in the laptop copies. Heard live while it's being set (Web Audio on computers, the app's own player on the

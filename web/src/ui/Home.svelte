@@ -33,7 +33,8 @@
     tab = t;
     try { localStorage.setItem("homeTab", t); } catch { /* only a convenience */ }
   }
-  const sets = $derived(lists.filter((p) => p.kind === "set"));
+  // Which tab a playlist is on (§20.15): DJ sets and my own sets on Sets, with their own folders.
+  const tabOf = (kind?: string) => (kind === "set" || kind === "mix" ? "sets" : "playlists");
   async function addSet(e: SubmitEvent) {
     e.preventDefault();
     error = "";
@@ -166,12 +167,13 @@
 
   // The sections in my order, each with its playlists (a dragged one shown where it would go).
   const base = $derived.by(() => {
-    const mine = new Set(folders.filter((f) => !f.builtin).map((f) => f.id));
-    return folders
+    const here = folders.filter((f) => (f.tab ?? "playlists") === tab);
+    const mine = new Set(here.filter((f) => !f.builtin).map((f) => f.id));
+    return here
       .map((f, i) => ({...f, n: f.builtin ? 1000 : i}))
       .sort((x, y) => (Number(x.position == null) - Number(y.position == null)) || ((x.position ?? 0) - (y.position ?? 0)) || (x.n - y.n))
-      .map((f) => ({...f, lists: lists.filter((p) => p.kind !== "set"
-        && (f.builtin ? !mine.has(p.folder_id ?? -1) : p.folder_id === f.id))}));
+      .map((f) => ({...f, lists: lists.filter((p) => tabOf(p.kind) === tab
+        && (f.builtin ? !mine.has(p.folder_id ?? -999) : p.folder_id === f.id))}));
   });
   const rest = (sid: number) => (base.find((s) => s.id === sid)?.lists ?? []).filter((p) => p.id !== cardDrag?.id);
   const sections = $derived(base);
@@ -212,12 +214,14 @@
     // The whole page's order, sections and playlists together (a section's playlists after it).
     const items: {kind: string; id?: number}[] = [];
     for (const s of order) {
-      items.push(s.builtin ? {kind: "loose"} : {kind: "folder", id: s.id});
+      items.push(s.builtin ? {kind: s.id === -1 ? "loose_sets" : "loose"} : {kind: "folder", id: s.id});
       for (const p of s.lists) items.push({kind: "playlist", id: p.id});
     }
-    const target = c ? (c.into ?? order.find((s) => s.lists.some((p) => p.id === c.id))?.id ?? 0) : null;
+    const found = c ? (c.into ?? order.find((s) => s.lists.some((p) => p.id === c.id))?.id ?? 0) : null;
+    const target = found != null && found <= 0 ? null : found;      // (a built-in section: in no folder)
+    const from = c && c.from > 0 ? c.from : null;
     // Shown in its new place at once; the Pi follows.
-    if (c) lists = lists.map((p) => (p.id === c.id ? {...p, folder_id: target || null} : p));
+    if (c) lists = lists.map((p) => (p.id === c.id ? {...p, folder_id: target} : p));
     const ranked = new Map(items.filter((i) => i.kind === "playlist").map((i, k) => [i.id!, k]));
     lists = [...lists].sort((a, b) => (ranked.get(a.id) ?? 0) - (ranked.get(b.id) ?? 0));
     if (sd) {
@@ -233,7 +237,7 @@
       await Promise.all([
         // (compared with where it started: `base` already shows it moved, so comparing with that never sent the
         // move, and the next refresh put the playlist back in its old folder, #134)
-        c && target !== c.from ? api(`/api/playlists/${c.id}/folder`, {folder_id: target || null}, "PUT") : null,
+        c && target !== from ? api(`/api/playlists/${c.id}/folder`, {folder_id: target}, "PUT") : null,
         api("/api/home-order", {items}, "PUT"),
       ]);
     } catch (e) {
@@ -269,7 +273,8 @@
         void load();
       }},
       {label: "Delete folder", danger: true, act: async () => {
-        if (!await ask(`Delete the folder "${f.name}"?`, {detail: "Its playlists stay; they move to Playlists.", ok: "Delete", danger: true})) return;
+        const what = tab === "sets" ? "sets" : "playlists";
+        if (!await ask(`Delete the folder "${f.name}"?`, {detail: `Its ${what} stay; they move to ${tab === "sets" ? "Sets" : "Playlists"}.`, ok: "Delete", danger: true})) return;
         try { await api(`/api/folders/${f.id}`, undefined, "DELETE"); } catch (e) { error = (e as Error).message; }
         void load();
       }},
@@ -305,8 +310,17 @@
   async function newFolder() {
     const name = await askText("New folder", {placeholder: "Folder name", ok: "Create"});
     if (!name) return;
-    try { await api("/api/folders", {name}); void load(); } catch (e) { error = (e as Error).message; }
+    try { await api("/api/folders", {name, tab}); void load(); } catch (e) { error = (e as Error).message; }
   }
+  // One of my own sets (§20.15): songs in my order, each mixing into the next.
+  async function newSet() {
+    const name = await askText("New set", {placeholder: "Set name", ok: "Create"});
+    if (!name) return;
+    try { go(`/playlist/${(await api<{playlist_id: number}>("/api/mixes", {name})).playlist_id}`); }
+    catch (e) { error = `Couldn't create it: ${(e as Error).message}`; }
+  }
+  const cardMeta = (p: PlaylistSummary) => p.kind === "mix" ? `My set · ${p.tracks} song${p.tracks === 1 ? "" : "s"}`
+    : p.kind === "set" ? `DJ set · ${p.tracks} song${p.tracks === 1 ? "" : "s"}` : "";
 </script>
 
 <main bind:this={main} class:dragging-card={!!cardDrag || !!secDrag}>
@@ -315,36 +329,7 @@
     <button role="tab" aria-selected={tab === "playlists"} class:on={tab === "playlists"} onclick={() => pickTab("playlists")}>Playlists</button>
     <button role="tab" aria-selected={tab === "sets"} class:on={tab === "sets"} onclick={() => pickTab("sets")}>Sets</button>
   </div>
-  {#if tab === "sets"}
-  <section class="sets" aria-label="DJ sets">
-    {#if sets.length}<h2 class="sets-head">Your sets</h2>{/if}
-    <div class="grid">
-      {#each sets as p (p.id)}
-        <a class="card" href={href(`/playlist/${p.id}`)} draggable="false" onclick={(e) => { e.preventDefault(); go(`/playlist/${p.id}`); }}>
-          <div class="cover">{#if p.image}<img src={p.image} alt="" draggable="false">{:else}♪{/if}</div>
-          <b>{p.name}</b>
-          {#if p.description}<div class="desc">{p.description}</div>{/if}
-          {#if p.job && busy(p.job)}
-            <div class="bar live" role="progressbar" aria-valuenow={jobPct(p.job)} aria-valuemin={0} aria-valuemax={100}><i style:width={`${jobPct(p.job)}%`}></i></div>
-            <div class="meta">{setStatus(p.job)}</div>
-          {:else}
-            <div class="meta">{p.tracks} song{p.tracks === 1 ? "" : "s"}</div>
-          {/if}
-        </a>
-      {:else}
-        <div class="empty meta">No sets yet. Paste a YouTube or Mixcloud link below: its tracklist is read from the
-          chapters, description or comments, and each song is found and downloaded.</div>
-      {/each}
-    </div>
-    <form onsubmit={addSet}>
-      <input type="url" bind:value={setLink} placeholder="DJ set — YouTube or Mixcloud link" aria-label="DJ set link" required>
-      <button type="submit" class="btn" disabled={adding}>{adding ? "Adding…" : "Add set"}</button>
-    </form>
-    {#if error}<div class="error">{error}</div>{/if}
-  </section>
-  <SuggestedSets />
-  {:else}
-  <section class="home" aria-label="Your playlists and folders">
+  <section class="home" aria-label={tab === "sets" ? "Your sets and folders" : "Your playlists and folders"}>
     {#each sections as f (f.id)}
       <div class="folder" class:closed={closed.has(String(f.id))} class:dragging={secDrag?.id === f.id}
            class:drop-here={cardDrag?.into === f.id || marker?.empty === f.id}
@@ -363,12 +348,14 @@
             <a class="card" class:dragging={cardDrag?.id === p.id}
                class:drop-before={marker?.before === p.id} class:drop-after={marker?.after === p.id} href={href(`/playlist/${p.id}`)} data-card={p.id} draggable="false"
                onclick={(e) => { e.preventDefault(); go(`/playlist/${p.id}`); }}>
-              <div class="cover">{#if p.image}<img src={p.image} alt="" draggable="false">{:else}{(p.name || "?")[0].toUpperCase()}{/if}</div>
+              <div class="cover">{#if p.image}<img src={p.image} alt="" draggable="false">{:else if p.kind === "set"}♪{:else}{(p.name || "?")[0].toUpperCase()}{/if}</div>
               <b>{p.name}</b>
               {#if p.description}<div class="desc">{p.description}</div>{/if}
               {#if p.job && busy(p.job)}
                 <div class="bar live" role="progressbar" aria-valuenow={jobPct(p.job)} aria-valuemin={0} aria-valuemax={100}><i style:width={`${jobPct(p.job)}%`}></i></div>
-                <div class="meta">{p.job.state === "queued" ? "Waiting to import…" : `Importing ${p.job.progress?.done ?? 0} of ${p.job.progress?.total || "?"}`}</div>
+                <div class="meta">{p.kind === "set" ? setStatus(p.job) : p.job.state === "queued" ? "Waiting to import…" : `Importing ${p.job.progress?.done ?? 0} of ${p.job.progress?.total || "?"}`}</div>
+              {:else if cardMeta(p)}
+                <div class="meta">{cardMeta(p)}</div>
               {/if}
             </a>
           {/each}
@@ -378,6 +365,17 @@
       {#if !error}<div class="empty">Loading…</div>{/if}
     {/each}
   </section>
+  {#if tab === "sets"}
+  <section class="add" aria-label="Add a set">
+    <form onsubmit={addSet}>
+      <input type="url" bind:value={setLink} placeholder="DJ set — YouTube or Mixcloud link" aria-label="DJ set link" required>
+      <button type="submit" class="btn" disabled={adding}>{adding ? "Adding…" : "Add DJ set"}</button>
+    </form>
+    <div class="new-row"><button class="btn" onclick={newSet}>New set</button><button class="btn" onclick={newFolder}>New folder</button></div>
+    {#if error}<div class="error">{error}</div>{/if}
+  </section>
+  <SuggestedSets />
+  {:else}
   <section class="add" aria-label="Add a playlist">
     <form onsubmit={importLink}>
       <input type="url" bind:value={link} placeholder="Spotify playlist link — https://open.spotify.com/playlist/…" aria-label="Spotify playlist link" required>
@@ -434,11 +432,6 @@
     background: rgba(255, 255, 255, 0.07); color: var(--fg); }
   .tabs button:hover { background: rgba(255, 255, 255, 0.12); }
   .tabs button.on { background: var(--fg); color: #111; }
-  .sets { display: grid; gap: 14px; margin-top: 18px; }
-  .sets-head { font: 700 16px/1.3 var(--display); margin: 0; }
-  .sets .grid { grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); }
-  .sets .empty { grid-column: 1 / -1; max-width: 60ch; line-height: 1.5; }
-  @media (max-width: 600px) { .sets .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
   .folder-head { display: flex; align-items: center; gap: 6px; padding: 6px 0; cursor: grab; user-select: none;
     -webkit-user-select: none; -webkit-touch-callout: none; border-radius: 6px; }
   .folder-toggle { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; min-width: 0; }

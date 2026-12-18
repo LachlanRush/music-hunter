@@ -263,6 +263,20 @@ CREATE TABLE IF NOT EXISTS set_lines (
     PRIMARY KEY (playlist_id, position)
 );
 
+-- §20.15 (2026-12-18, thread #105): my own sets (playlists of kind 'mix'): songs in my order, each mixing into the
+-- next. A transition belongs to the pair of songs (wherever they're next to each other), counted in each song's own
+-- bars (its beat grid), so it holds at any tempo: B comes in at its bar b_in_bar when A reaches its bar a_out_bar, and
+-- they overlap for `bars` bars (B fades in over the first half, A out over the second).
+CREATE TABLE IF NOT EXISTS transitions (
+    a_track     INTEGER NOT NULL REFERENCES tracks(id),
+    b_track     INTEGER NOT NULL REFERENCES tracks(id),
+    a_out_bar   INTEGER NOT NULL,
+    b_in_bar    INTEGER NOT NULL,
+    bars        INTEGER NOT NULL,
+    saved_at    TEXT NOT NULL DEFAULT (datetime('now')),
+    PRIMARY KEY (a_track, b_track)
+);
+
 -- §20.13 (2026-12-15): suggested DJ sets. The day's YouTube searches, and the sets they found (read for a tracklist,
 -- scored against my folder playlists, then shown in the Sets tab until added or dismissed).
 CREATE TABLE IF NOT EXISTS set_searches (
@@ -427,7 +441,7 @@ MIGRATIONS = [
     ("playlist_tracks", "starred_at", "TEXT"),
     ("playlists", "folder_id", "INTEGER REFERENCES folders(id) ON DELETE SET NULL"),   # its folder on the home page
     ("playlists", "position", "INTEGER"),            # its place on the home page (dragged); NULL: after, oldest first
-    ("playlists", "kind", "TEXT NOT NULL DEFAULT 'playlist'"),   # §20.11: 'playlist' | 'set'
+    ("playlists", "kind", "TEXT NOT NULL DEFAULT 'playlist'"),   # §20.11: 'playlist' | 'set'; §20.15: 'mix' (my own set)
     ("folders", "position", "INTEGER"),
     ("playlists", "played_at", "TEXT"),
     ("tracks", "grid", "TEXT"),                      # beat grid and phrase marks for Rekordbox (grid.py, JSON; 2026-11-13)
@@ -451,6 +465,8 @@ MIGRATIONS = [
     ("set_candidates", "found", "INTEGER"),            # lines found on YouTube Music (an upper bound if not searched)
     ("set_candidates", "checked_at", "TEXT"),
     ("set_lines", "hint", "TEXT"),                     # JSON {"v", "a", "t"}: found when the set was suggested
+    ("folders", "tab", "TEXT NOT NULL DEFAULT 'playlists'"),   # §20.15: the Home tab it's on: 'playlists' | 'sets'
+    ("tracks", "grid_fix", "TEXT"),                    # §20.15: my fix to its beat grid, JSON {"beats": ±1–3, "ms": ±}
 ]
 
 

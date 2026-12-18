@@ -171,7 +171,23 @@ def analyse(y: np.ndarray, sr: int, bpm_hint: float | None = None, phrase_bars: 
     # The beats (2026-11-14, against Rekordbox's grids on 32 songs): tempo and which beat from the kick, the exact
     # position from the whole sound. Before, onsets of everything picked the beat, and 21 of 32 grids sat half a beat
     # out, on the off-beat hats and bass.
-    bpm, t0 = _tempo_phase(_flux(low), bpm_hint, dur)
+    # The tempo reading can be 2:3 out (a dotted rhythm: Love Again read 93.6, really 140): of the reading and its 3:2
+    # and 2:3, the one whose beats sit best on the kicks (2026-12-18, against Rekordbox's grids on 28 songs: the right
+    # tempo won on all of them; tempo right on 24 → 27).
+    # Only for a clear kick pattern well ahead of the reading's: Benwal – Dive (its tempo drifts: 9 markers in
+    # Rekordbox) fits no straight grid, and its weak kicks favoured 2:3 by chance.
+    kick = _flux(low)
+    bpm, t0 = _tempo_phase(kick, bpm_hint, dur)
+    first = _mean_at(kick, t0, 60.0 / bpm, dur)
+    best = (first, bpm, t0)
+    for h in (bpm_hint * 1.5, bpm_hint / 1.5):
+        if not 80 <= h <= 200:
+            continue
+        b_, t_ = _tempo_phase(kick, h, dur)
+        sc = _mean_at(kick, t_, 60.0 / b_, dur)
+        if sc >= 0.15 and sc > 1.25 * first and sc > best[0]:
+            best = (sc, b_, t_)
+    bpm, t0 = best[1], best[2]
     period = 60.0 / bpm
     t0 = _fine_phase(_flux(full), t0, period, dur)
     per = lambda x, times: _per(x, times, fps)

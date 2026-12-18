@@ -44,6 +44,7 @@ class PlayerService : MediaSessionService() {
                 }
             }).build()
         audio.onVotes = { showVotes() }
+        audio.onSwap = { p -> session?.player = p }   // a mix in my own sets ended: the next song's player (§20.15)
         showVotes()
     }
 
@@ -73,7 +74,7 @@ class PlayerService : MediaSessionService() {
 
     /** Swiped away from the recent apps: like Spotify, the music stops and the app ends (next launch starts fresh). */
     override fun onTaskRemoved(rootIntent: Intent?) {
-        App.of(this).audio.exo.run { pause(); clearMediaItems() }
+        App.of(this).audio.stopAll()
         session?.release()
         session = null
         stopSelf()
@@ -82,6 +83,7 @@ class PlayerService : MediaSessionService() {
 
     override fun onDestroy() {
         App.of(this).audio.onVotes = {}
+        App.of(this).audio.onSwap = {}
         session?.release()         // the player itself belongs to the app
         session = null
         super.onDestroy()

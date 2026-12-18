@@ -301,8 +301,11 @@ def test_grid_from_the_pis_copy_into_rekordbox(remote, tmp_path, monkeypatch):
     rekordbox.xml carries the grid, a hot cue on the drop and memory cues every 16 bars counted from it."""
     from music_hunter import analysis, db, sync
 
+    from music_hunter import library
     lib = db.connect_library()
     tid = _library_track(lib, tmp_path)
+    assert analysis.grid_claim(lib) is None                          # §20.15: only songs in my own sets (or Rekordbox's)
+    library.add_to_mix(lib, library.create_mix(lib, "s"), tid)
     item = analysis.grid_claim(lib)
     assert item["track_id"] == tid and item["audio"] == f"/audio/{tid}"
     assert analysis.grid_claim(lib) is None                          # asked once

@@ -12,6 +12,7 @@
   import PlaylistScreen from "./Playlist.svelte";
   import Results from "./Results.svelte";
   import Toast from "./Toast.svelte";
+  import TransitionEditor from "./TransitionEditor.svelte";
   import { fullView } from "./overlay";
 </script>
 
@@ -30,5 +31,6 @@
 <EditDetails />
 <AddToPlaylist />
 <EqPanel />
+<TransitionEditor />
 <PlayerBar onopen={() => fullView.set(true)} />
 {#if $fullView}<FullView onclose={() => fullView.set(false)} />{/if}

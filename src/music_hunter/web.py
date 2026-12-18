@@ -23,7 +23,7 @@ from pydantic import BaseModel
 
 from fastapi.staticfiles import StaticFiles
 
-from . import analysis, db, find, jobs, library, priority, ratings, reweight, set_suggest, sets, sync, veto
+from . import analysis, db, find, jobs, library, mix, priority, ratings, reweight, set_suggest, sets, sync, veto
 from .config import CONFIG, path, resolve
 from .results import results as results_data
 from .scoring import pool_tracks
@@ -126,8 +126,9 @@ async def lifespan(app):
         db.log_event(conn, "set_requeue_failed", error=str(e)[:200])
     threading.Thread(target=_maintenance, daemon=True, name="maintenance").start()
     from . import rekordbox
-    if CONFIG.get("grid", {}).get("enabled", True):
-        rekordbox.start()                               # Rekordbox exports dropped in the Songs share (its grids)
+    if CONFIG.get("grid", {}).get("enabled", True) or CONFIG.get("mix", {}).get("rekordbox_grids", True):
+        rekordbox.start()                               # Rekordbox exports dropped in the Songs share (its grids: for
+                                                        # mixing my sets, and to compare ours with, §20.15)
     _extended_soon()
     job_runner.kick()
     from . import tempo
@@ -651,6 +652,7 @@ class RenameBody(BaseModel):
 
 class FolderBody(BaseModel):
     name: str
+    tab: str | None = None            # §20.15: 'playlists' (default) | 'sets'
 
 
 class MoveBody(BaseModel):
@@ -676,7 +678,10 @@ def order_home(body: HomeOrderBody) -> dict:
 def order_tracks(playlist_id: int, body: OrderBody) -> dict:
     """My own order of tracks with the same stars, after a drag."""
     conn = db.connect()
-    _playlist_or_404(conn, playlist_id)
+    if _playlist_or_404(conn, playlist_id)["kind"] == "mix":     # my own set: any order (§20.15)
+        library.order_mix(conn, playlist_id, body.ids)
+        sync.request()
+        return {"ok": True}
     try:
         library.order_tracks(conn, playlist_id, body.ids)
     except ValueError as e:
@@ -773,16 +778,23 @@ def get_playlists() -> list[dict]:
 
 @app.get("/api/folders")
 def get_folders() -> list[dict]:
-    """The home page's sections: my folders and the built-in Playlists (id 0: playlists in no folder), in order."""
+    """The home page's sections: my folders and the built-in Playlists (id 0: playlists in no folder), in order; and
+    (§20.15) the Sets tab's: its folders and the built-in Sets (id -1: sets in no folder). Each says its tab."""
     conn = db.connect()
     totals = library.folder_totals(conn)
     return [*({**f, **totals.get(f["id"], {"tracks": 0, "duration_s": 0})} for f in library.list_folders(conn)),
-            {"id": 0, "name": "Playlists", "builtin": True, "position": db.get_setting(conn, "home_loose_position")}]
+            {"id": 0, "name": "Playlists", "builtin": True, "tab": "playlists",
+             "position": db.get_setting(conn, "home_loose_position")},
+            {"id": -1, "name": "Sets", "builtin": True, "tab": "sets",
+             "position": db.get_setting(conn, "sets_loose_position")}]
 
 
 @app.post("/api/folders")
 def new_folder(body: FolderBody) -> dict:
-    return {"folder_id": library.create_folder(db.connect(), body.name)}
+    try:
+        return {"folder_id": library.create_folder(db.connect(), body.name, body.tab or "playlists")}
+    except ValueError as e:
+        raise HTTPException(400, str(e))
 
 
 @app.patch("/api/folders/{folder_id}")
@@ -808,7 +820,7 @@ def move_playlist(playlist_id: int, body: MoveBody) -> dict:
     _playlist_or_404(conn, playlist_id)
     was = conn.execute("SELECT folder_id FROM playlists WHERE id = ?", (playlist_id,)).fetchone()[0]
     try:
-        library.move_to_folder(conn, playlist_id, body.folder_id)
+        library.move_to_folder(conn, playlist_id, body.folder_id if body.folder_id and body.folder_id > 0 else None)
     except ValueError as e:
         raise HTTPException(404, str(e))
     _after_membership_change(conn, playlist_id)    # its folder's Offs (#49) now count, or stop counting (and the laptop
@@ -876,6 +888,96 @@ def new_playlist(body: NewPlaylist) -> dict:
 
 class SetBody(BaseModel):
     link: str
+
+
+# --- my own sets (§20.15, thread #105): songs in my order, mixed one into the next --------------------------------------
+
+class MixBody(BaseModel):
+    name: str | None = None
+
+
+class MixSongBody(BaseModel):
+    track_id: int
+    at: int | None = None
+
+
+class TransitionBody(BaseModel):
+    a: int
+    b: int
+    a_out_bar: int
+    b_in_bar: int
+    bars: int
+
+
+class GridFixBody(BaseModel):
+    beats: int = 0
+    ms: float = 0
+
+
+@app.post("/api/mixes")
+def new_mix(body: MixBody) -> dict:
+    """A new set of my own (the Sets tab's New set)."""
+    return {"playlist_id": library.create_mix(db.connect(), body.name or "")}
+
+
+@app.post("/api/playlists/{playlist_id}/mix-songs")
+def add_mix_song(playlist_id: int, body: MixSongBody) -> dict:
+    """A song into one of my sets (Add to set…): at its end, or at a place."""
+    conn = db.connect()
+    _playlist_or_404(conn, playlist_id)
+    try:
+        added = library.add_to_mix(conn, playlist_id, body.track_id, body.at)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    analysis.wake_for_grids(conn)                    # its beat grid, if it hasn't one yet
+    return {"added": added}
+
+
+@app.get("/api/mix/transition")
+def get_transition(a: int, b: int) -> dict:
+    """The transition editor's data: both songs' grids and the transition from a to b (saved or automatic)."""
+    try:
+        return mix.editor(db.connect(), a, b)
+    except ValueError as e:
+        raise HTTPException(404, str(e))
+
+
+@app.put("/api/mix/transition")
+def put_transition(body: TransitionBody) -> dict:
+    try:
+        return mix.save(db.connect(), body.a, body.b, body.a_out_bar, body.b_in_bar, body.bars)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@app.delete("/api/mix/transition")
+def delete_transition(a: int, b: int) -> dict:
+    """Back to the automatic transition."""
+    conn = db.connect()
+    mix.forget(conn, a, b)
+    return mix.transition(conn, a, b)
+
+
+@app.put("/api/tracks/{track_id}/grid-fix")
+def put_grid_fix(track_id: int, body: GridFixBody) -> dict:
+    """My fix to a song's beat grid (bar 1 moved by whole beats, a nudge in ms), used wherever it's mixed."""
+    try:
+        return mix.set_fix(db.connect(), track_id, body.beats, body.ms)
+    except ValueError as e:
+        raise HTTPException(404, str(e))
+
+
+@app.get("/api/tracks/{track_id}/peaks")
+def track_peaks(track_id: int) -> Response:
+    """A song's waveform for the transition editor (cached; kept by the browser too)."""
+    try:
+        out = mix.peaks(track_id)
+    except FileNotFoundError as e:
+        raise HTTPException(404, str(e))
+    except subprocess.SubprocessError:
+        raise HTTPException(500, "Couldn't read the audio")
+    return Response(json.dumps(out), media_type="application/json", headers={"Cache-Control": "private, max-age=3600"})
+
 
 
 class TracklistBody(BaseModel):
@@ -1003,11 +1105,13 @@ def get_playlist(playlist_id: int) -> dict:
             "can_refresh": bool((jobs.latest_for(conn, playlist_id, "import") or {}).get("payload", {}).get("link")),
             "tracks": [view(t) for t in tracks], "tempo": _tempo_view(s),
             "others": [{"id": o["id"], "name": o["name"]} for o in library.list_playlists(conn)
-                       if o["id"] != playlist_id and o["kind"] != "set"],
+                       if o["id"] != playlist_id and o["kind"] == "playlist"],
             "kind": p["kind"], "set": sets.view(conn, playlist_id) if p["kind"] == "set" else None,
+            "mix": mix.view(conn, playlist_id, [t["id"] for t in tracks]) if p["kind"] == "mix" else None,
             "eq": _eq_view(), "max_stretch": CONFIG["tempo"].get("play_max_stretch", CONFIG["bpm"]["max_stretch"]), "phone_headroom_db": CONFIG["loudness"]["phone_headroom_db"],
             "back_restart_s": CONFIG["ui"]["back_restart_s"], "sync": sync.state(conn, playlist_id),
-            "folder_id": p["folder_id"], "folders": library.list_folders(conn),
+            "folder_id": p["folder_id"],
+            "folders": [f for f in library.list_folders(conn) if f["tab"] == library.tab_of(p["kind"])],
             "min_stars": db.get_setting(conn, f"min_stars:{playlist_id}", 0)}
 
 
@@ -1313,6 +1417,7 @@ def _maintenance() -> None:
             if CONFIG["worker"]["mode"] != "remote" and set_suggest.waiting(lib):
                 set_suggest.run_local()
             set_suggest.run_checks()
+            analysis.wake_for_grids(lib)              # songs in my sets waiting for their beat grids (§20.15)
             # Playlist tracks due for their M4A (SPEC.md §19): the PC only wakes for work.
             if CONFIG["worker"]["mode"] == "remote" and analysis.quality_waiting(lib) \
                     and not analysis.worker_connected(lib):
@@ -1492,7 +1597,7 @@ def find_state(playlist_id: int) -> dict:
 def start_find(playlist_id: int) -> dict:
     """First time: create the playlist's session, copy its starred tracks in as seeds, start pulling and filling."""
     conn = db.connect()
-    if _playlist_or_404(conn, playlist_id)["kind"] == "set":
+    if _playlist_or_404(conn, playlist_id)["kind"] != "playlist":
         raise HTTPException(400, "Find music isn't for sets")
     if not conn.execute("SELECT 1 FROM playlist_tracks WHERE playlist_id = ?", (playlist_id,)).fetchone():
         raise HTTPException(400, "Add a song first — Find music searches from the playlist's tracks")
@@ -1898,6 +2003,12 @@ def admin_revert_code():
 def admin_restart():
     _restart_soon()
     return {"ok": True}
+
+
+@app.get("/api/admin/grid-check", dependencies=[Depends(read_auth)])
+def grid_check() -> dict:
+    """Our beat grids against Rekordbox's (§20.15), for tuning grid.py."""
+    return mix.compare(db.connect_library())
 
 
 @app.get("/api/admin/log", dependencies=[Depends(read_auth)])

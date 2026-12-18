@@ -25,7 +25,7 @@ export function sortTracks(list: Track[]): Track[] {
 
 /** A playlist's songs in its order: a DJ set's in tracklist order (§20.11), any other playlist's by sortTracks. */
 export function ordered(p: Playlist, list: Track[]): Track[] {
-  if (p.kind !== "set") return sortTracks(list);
+  if (p.kind !== "set" && p.kind !== "mix") return sortTracks(list);
   return [...list].sort((a, b) => (a.position ?? 1e9) - (b.position ?? 1e9) || a.id - b.id);
 }
 

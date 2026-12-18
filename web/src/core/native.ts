@@ -3,7 +3,7 @@
 // off the page can be slow to hear about it, #72), and the page then confirms it. Events come back through
 // window.__mhNative(type, data).
 import type { Eq, EqConfig } from "./api";
-import type { Engine, EngineEvent, Meta } from "./engine";
+import type { Engine, EngineEvent, Meta, MixPlan } from "./engine";
 
 export interface AppBridge {
   load(url: string, atMs: number, title: string, artist: string, art: string): void;
@@ -18,6 +18,9 @@ export interface AppBridge {
   offlineSet(pid: number, on: boolean): void;
   /** The live EQ (app 0.5.2+): JSON {low, mid, high, pre (dB, ≤ 0), low_hz, mid_hz, mid_q, high_hz}. */
   setEq?(json: string): void;
+  /** The mix into the next song (app 0.5.6+, §20.15): JSON {url, title, artist, art, volume, outMs, endMs, inMs,
+   *  speed}, or "" for none. The player starts the next song on A's beat by itself and fades them. */
+  setMix?(json: string): void;
 }
 
 declare global {
@@ -66,6 +69,11 @@ export class NativeEngine implements Engine {
       case "loaded": return this.emit({type: "loaded"});
       case "ended": this.isPaused = true; return this.emit({type: "ended"});
       case "error": return this.emit({type: "error", message: String(data.message ?? "")});
+      case "mixed":                                 // a mix finished: the next song is playing, the last one stopped
+        this.advanced = null;
+        this.loaded = String(data.url ?? "");
+        this.isPaused = false;
+        return this.emit({type: "mixed"});
       case "advanced":                              // the last song ended and the next one is already playing
         this.advanced = String(data.url ?? "");
         this.loaded = this.advanced;
@@ -161,6 +169,18 @@ export class NativeEngine implements Engine {
   preload(url: string | null, meta?: Meta): void {
     this.trace("next", url?.slice(-50) ?? "");
     this.bridge.setNext(url ? absolute(url) : "", meta?.title ?? "", meta?.artist ?? "", absArt(meta));
+  }
+
+  /** An older app without mixing: the next song simply follows (setNext). */
+  setMix(plan: MixPlan | null): void {
+    if (typeof this.bridge.setMix !== "function") return;
+    this.trace("mix", plan ? plan.url.slice(-40) : "", plan?.outAt ?? "");
+    this.bridge.setMix(plan ? JSON.stringify({
+      url: absolute(plan.url), title: plan.meta?.title ?? "", artist: plan.meta?.artist ?? "", art: absArt(plan.meta),
+      volume: Math.min(1, Math.pow(10, (plan.gainDb - this.headroom) / 20)) * this.vol,
+      outMs: Math.round(plan.outAt * 1000), endMs: Math.round(plan.endAt * 1000), inMs: Math.round(plan.inAt * 1000),
+      speed: plan.speed,
+    }) : "");
   }
 
   setSkip(seconds: number): void {

@@ -3,7 +3,7 @@ import { api, cached, keep, type Playlist } from "../core/api";
 import { playlistModel, type PlaylistModel } from "../core/library";
 import { go } from "../core/router";
 import { ask, askLong, askText, pickPicture } from "./dialogs";
-import { editing, menu, menuLive, type MenuItem, type MenuSpec } from "./overlay";
+import { editing, menu, menuLive, toast, type MenuItem, type MenuSpec } from "./overlay";
 
 /** Playlists being deleted: Home leaves them out even if a view from before the deletion arrives. */
 export const deleting = new Set<number>();
@@ -14,7 +14,7 @@ export function playlistItems(p: Playlist, after: () => void = () => {}, removed
     const at = menu.get();
     if (at) menu.set({...at, items, key: undefined} as MenuSpec);
   };
-  if (p.kind === "set") return setItems(p, m, after, removed);
+  if (p.kind === "set" || p.kind === "mix") return setItems(p, m, after, removed);
   const items: MenuItem[] = [
     {label: "Edit details", act: () => editing.set({pid: p.id, name: p.name, description: p.description ?? ""})},
     {label: p.image ? "Change picture" : "Add picture", act: async () => {
@@ -64,9 +64,14 @@ export function playlistItems(p: Playlist, after: () => void = () => {}, removed
   return items;
 }
 
-/** A DJ set's options (§20.11): no folders, Find music, Refresh or Merge. */
+/** A DJ set's options (§20.11), and my own set's (§20.15): no Find music, Refresh or Merge; folders on the Sets tab. */
 function setItems(p: Playlist, m: PlaylistModel, after: () => void, removed?: () => void): MenuItem[] {
-  const items: MenuItem[] = [
+  const sub = (items: MenuItem[]) => {
+    const at = menu.get();
+    if (at) menu.set({...at, items, key: undefined} as MenuSpec);
+  };
+  const dj = p.kind === "set";
+  const items: MenuItem[] = !dj ? [] : [
     {label: "Paste tracklist", act: async () => {
       const text = await askLong("Paste tracklist", {ok: "Use this tracklist",
         detail: "Copy it from 1001Tracklists, MixesDB, a comment… One song per line, e.g. “12:34 Artist - Title”. "
@@ -75,12 +80,15 @@ function setItems(p: Playlist, m: PlaylistModel, after: () => void, removed?: ()
       if (text && await m.pasteTracklist(text)) after();
     }},
     {label: "Find songs again", act: async () => { await m.retry(); after(); }},
+  ];
+  items.push(
     {label: "Edit details", act: () => editing.set({pid: p.id, name: p.name, description: p.description ?? ""})},
     {label: p.image ? "Change picture" : "Add picture", act: async () => {
       const f = await pickPicture();
       if (f) { await m.picture(f); after(); }
     }},
-  ];
+    {label: p.folder_id ? "Move to another folder" : "Move to folder", keep: true, act: () => sub(folderItems(p, m, after))},
+  );
   const app = typeof window !== "undefined" ? window.MHApp : undefined;
   if (app) {
     let st: {on?: boolean; tracks?: number; stored?: number} = {};
@@ -103,8 +111,9 @@ function setItems(p: Playlist, m: PlaylistModel, after: () => void, removed?: ()
     if (on) watchSync(p.id, syncId, (s) => (sync = s));
   }});
   items.push("hr", {label: "Delete set", danger: true, act: async () => {
-    if (!await ask(`Delete "${p.name}"?`, {ok: "Delete", danger: true, detail: "This can't be undone: the set's audio, "
-        + "its tracklist and stars go, and its songs in no other playlist lose their audio."})) return;
+    if (!await ask(`Delete "${p.name}"?`, {ok: "Delete", danger: true, detail: dj ? "This can't be undone: the set's audio, "
+        + "its tracklist and stars go, and its songs in no other playlist lose their audio."
+        : "This can't be undone: its order goes (transitions you saved stay for those songs), and songs in no playlist lose their audio."})) return;
     deleting.add(p.id);
     removed?.();
     try { keep("next:playlists", (cached<{id: number}[]>("next:playlists") ?? []).filter((q) => q.id !== p.id)); } catch { /* */ }
@@ -118,16 +127,17 @@ function setItems(p: Playlist, m: PlaylistModel, after: () => void, removed?: ()
 
 function folderItems(p: Playlist, m: PlaylistModel, after: () => void): MenuItem[] {
   const move = (id: number | null) => async () => { await m.setFolder(id); after(); };
+  const tab = p.kind === "set" || p.kind === "mix" ? "sets" : "playlists";
   return [
     {heading: "Move to folder"},
     ...(p.folders ?? []).map((f): MenuItem => ({label: `${f.id === p.folder_id ? "✓ " : ""}${f.name}`, act: move(f.id)})),
     {label: "New folder…", act: async () => {
       const name = await askText("New folder", {placeholder: "Folder name", ok: "Create"});
       if (!name) return;
-      const r = await api<{folder_id: number}>("/api/folders", {name});
+      const r = await api<{folder_id: number}>("/api/folders", {name, tab});
       await move(r.folder_id)();
     }},
-    ...(p.folder_id ? ["hr", {label: "Move to Playlists", act: move(null)}] as MenuItem[] : []),
+    ...(p.folder_id ? ["hr", {label: tab === "sets" ? "Move to Sets" : "Move to Playlists", act: move(null)}] as MenuItem[] : []),
   ];
 }
 
@@ -168,4 +178,35 @@ function watchSync(pid: number, id: string, seen: (s: Playlist["sync"]) => void)
     if (!s || (s.on && syncLabel(s) !== "Synced")) watching = setTimeout(tick, 3000);
   };
   watching = setTimeout(tick, 0);
+}
+
+/** Add to set… (§20.15): a song's menu item that opens the list of my own sets (and New set…). */
+export function addToSetItem(t: {id: number; title: string}): MenuItem {
+  return {label: "Add to set…", keep: true, act: async () => {
+    const at = menu.get();
+    let mixes = (cached<{id: number; name: string; kind?: string}[]>("next:playlists") ?? []).filter((q) => q.kind === "mix");
+    try { mixes = (await api<{id: number; name: string; kind?: string}[]>("/api/playlists")).filter((q) => q.kind === "mix"); }
+    catch { /* what's kept */ }
+    const add = (pid: number, name: string) => async () => {
+      try {
+        const r = await api<{added: boolean}>(`/api/playlists/${pid}/mix-songs`, {track_id: t.id});
+        toast(r.added ? `Added to ${name}` : `Already in ${name}`);
+        void playlistModel(pid).load(true);
+      } catch (e) { toast(`Couldn't add it: ${(e as Error).message}`); }
+    };
+    const items: MenuItem[] = [
+      {heading: "Add to set"},
+      ...mixes.map((q): MenuItem => ({label: q.name, act: add(q.id, q.name)})),
+      {label: "New set…", act: async () => {
+        const name = await askText("New set", {placeholder: "Set name", ok: "Create", value: ""});
+        if (!name) return;
+        try {
+          const r = await api<{playlist_id: number}>("/api/mixes", {name});
+          await add(r.playlist_id, name)();
+          window.dispatchEvent(new Event("mh:playlists"));
+        } catch (e) { toast(`Couldn't create it: ${(e as Error).message}`); }
+      }},
+    ];
+    if (at) menu.set({...at, items, key: undefined} as MenuSpec);
+  }};
 }

@@ -98,8 +98,57 @@ export interface Playlist {
   job?: Job | null;
   can_refresh?: boolean;
   sync?: {on: boolean; tracks: number; ready: number; laptop?: {done: number; connected: boolean} | null};
-  kind?: "playlist" | "set";
+  kind?: "playlist" | "set" | "mix";
   set?: SetInfo | null;      // a DJ set (§20.11): the set on top, its tracklist
+  mix?: MixInfo | null;      // one of my own sets (§20.15): the transitions between its songs
+}
+
+// §20.15: one of my own sets. Each song mixes into the next; the transition is counted in each song's bars.
+export interface Transition {
+  a: number;
+  b: number;
+  ok: boolean;
+  reason?: string;           // "grid": a song's beat grid isn't ready yet
+  saved?: boolean;
+  a_out_bar?: number;
+  b_in_bar?: number;
+  bars?: number;
+  a_out_s?: number;          // in each song's own audio (seconds)
+  a_end_s?: number;
+  b_in_s?: number;
+  b_end_s?: number;
+  a_bpm?: number;
+  b_bpm?: number;
+}
+
+export interface MixInfo {
+  transitions: Transition[];
+  grids: Record<string, {source: "rekordbox" | "ours"; bpm: number} | null>;
+  preview_bars: number;
+}
+
+export interface Grid {
+  bpm: number;
+  bars: number[];            // where each bar starts (s)
+  anchor: number;            // a bar that starts an 8-bar phrase
+  source: "rekordbox" | "ours";
+  fix: {beats: number; ms: number};
+}
+
+export interface EditorSong {
+  id: number;
+  artist: string;
+  title: string;
+  duration_s: number | null;
+  grid: Grid | null;
+  last_bar: number | null;
+}
+
+export interface EditorData {
+  a: EditorSong;
+  b: EditorSong;
+  transition: Transition;
+  lengths: number[];
 }
 
 // §20.11: a DJ set's tracklist line. Found songs are the set playlist's tracks (track_id); the rest show as text.
@@ -144,7 +193,7 @@ export interface PlaylistSummary {
   position: number | null;
   tracks: number;
   job?: Job | null;
-  kind?: "playlist" | "set";
+  kind?: "playlist" | "set" | "mix";
 }
 
 export interface Folder {
@@ -152,6 +201,7 @@ export interface Folder {
   name: string;
   position: number | null;
   builtin?: boolean;
+  tab?: "playlists" | "sets";
   tracks?: number;
   duration_s?: number;
 }

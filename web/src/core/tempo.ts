@@ -122,6 +122,16 @@ export class TempoFollower {
     else void this.follow(song, op, id, rate);
   }
 
+  /** The next song took over without a load (a mix in my own sets, §20.15): it's playing `rate` (with `eq` in it). */
+  adopt(rate: number, eq: string): void {
+    this.song++;
+    this.op++;
+    this.starting = false;
+    this.loaded = rate || 1;
+    this.loadedEq = eq;
+    this.changed(this.loaded);
+  }
+
   /** Nothing to follow any more (another song, or stopped). */
   cancel(): void {
     this.song++;

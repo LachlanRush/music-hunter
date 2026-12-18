@@ -190,7 +190,7 @@ class App : Application() {
             override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
                 Log.e(TAG, "Page process gone (crashed: ${detail.didCrash()})")
                 val last = view.url?.takeIf { it.startsWith(server) } ?: "$server${BuildConfig.START_PATH}"
-                audio.exo.pause()                          // the page that knew what comes next has gone
+                audio.pause()                              // the page that knew what comes next has gone
                 (view.parent as? ViewGroup)?.removeView(view)
                 view.destroy()
                 this@App.web = null
