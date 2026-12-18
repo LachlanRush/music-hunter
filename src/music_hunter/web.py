@@ -2056,6 +2056,28 @@ def admin_syncthing(body: dict = Body(...)):
     return {"ok": True}
 
 
+@app.post("/api/admin/rekordbox", dependencies=[Depends(worker_auth)])
+async def admin_rekordbox(request: Request):
+    """A Rekordbox collection export sent from the PC, read like one dropped in the Songs share's inbox (rekordbox.py):
+    each synced song's grid and cues. For when I hand Claude the export instead of saving it to the share."""
+    import tempfile
+
+    from . import rekordbox
+
+    body = await request.body()
+    lib = db.connect_library()
+    with tempfile.NamedTemporaryFile(suffix=".xml") as f:
+        f.write(body)
+        f.flush()
+        try:
+            res = rekordbox.import_file(lib, Path(f.name))
+        except Exception as e:  # noqa: BLE001 — a damaged file
+            raise HTTPException(400, f"couldn't read it: {e}") from e
+    db.log_event(lib, "rekordbox_import", file="(sent from the PC)", **res)
+    sync.request()
+    return res
+
+
 @app.get("/api/admin/feedback", dependencies=[Depends(worker_auth)])
 def admin_feedback() -> list[dict]:
     rows = db.connect_library().execute("SELECT * FROM feedback ORDER BY id").fetchall()
