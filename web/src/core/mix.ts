@@ -27,6 +27,11 @@ export function times(d: EditorData, aOut: number, bIn: number, bars: number, sa
           a_out_s, a_end_s, b_in_s, b_end_s, a_bpm: ga.bpm, b_bpm: gb.bpm};
 }
 
+/** Where a transition's preview starts: `pre` bars before the overlap, in the first song's own audio (seconds). */
+export function previewAt(tr: Transition, pre: number): number {
+  return Math.max(0, (tr.a_out_s ?? 0) - pre * 240 / (tr.a_bpm || 120));
+}
+
 /** A song's waveform: one peak (0–255) every 1/per_s seconds, from the Pi's base64. */
 export function decodePeaks(b64: string): Uint8Array {
   const s = atob(b64), out = new Uint8Array(s.length);

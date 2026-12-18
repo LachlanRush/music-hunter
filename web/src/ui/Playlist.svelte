@@ -6,6 +6,7 @@
   import { tint } from "../core/colour";
   import { findSimilar, playlistModel } from "../core/library";
   import { go, route, upPath } from "../core/router";
+  import { previewAt } from "../core/mix";
   import { clock, litLines } from "../core/sets";
   import { player } from "../app";
   import { ask, askText } from "./dialogs";
@@ -94,6 +95,12 @@
     if (!tr) return "";
     if (!tr.ok) return tr.reason === "grid" ? "Waiting for the beat grid" : "No audio";
     return `${tr.bars} bars · ${tr.saved ? "saved" : "auto"}`;
+  }
+  // A transition's ▶: the set from a few bars before it, so it's heard straight away (whatever's playing jumps there).
+  function hearTransition(a: number) {
+    const tr = p?.mix?.transitions.find((x) => x.a === a);
+    if (!p || !tr?.ok) return;
+    player.playMix(p, {first: a, at: previewAt(tr, p.mix?.preview_bars ?? 4)});
   }
   const finding = $derived($s.source?.kind === "find" && $s.source.pid === id);
   const passes = (t: Track) => !p?.min_stars || (t.stars || 0) >= p.min_stars;
@@ -204,6 +211,8 @@
   }
   function rowClick(e: MouseEvent) {
     if ((e.target as HTMLElement).closest(".stars, .more")) return;
+    const hear = (e.target as HTMLElement).closest("[data-hear]") as HTMLElement | null;
+    if (hear) { hearTransition(Number(hear.dataset.hear)); return; }
     const tr = (e.target as HTMLElement).closest("[data-trans]") as HTMLElement | null;
     if (tr) { const [a, b] = tr.dataset.trans!.split("-").map(Number); transitionEdit.set({pid: id, a, b}); return; }
     const at = (e.target as HTMLElement).closest("[data-at]") as HTMLElement | null;
@@ -475,6 +484,10 @@
                   <button data-trans={`${t.id}-${mixList[i + 1].id}`} aria-label={`Transition into ${mixList[i + 1].title}`}>
                     <svg viewBox="0 0 24 24"><path d="M7 4v10.2l-2.6-2.6L3 13l5 5 5-5-1.4-1.4L9 14.2V4zm10 16V9.8l2.6 2.6L21 11l-5-5-5 5 1.4 1.4L15 9.8V20z"/></svg>
                     {transitionLabel(t)}</button>
+                  {#if tr?.ok}
+                    <button class="hear" data-hear={t.id} aria-label={`Hear the transition into ${mixList[i + 1].title}`}>
+                      <svg viewBox="0 0 24 24"><path d={PLAY}/></svg></button>
+                  {/if}
                 </li>
               {/if}
             {:else}
@@ -653,6 +666,9 @@
   .mixlist li.trans button:hover { background: rgba(255, 255, 255, 0.07); color: var(--fg); }
   .mixlist li.trans svg { width: 14px; height: 14px; fill: currentColor; }
   .mixlist li.trans.wait button { color: var(--faint); }
+  .mixlist li.trans { align-items: center; gap: 2px; }
+  .mixlist li.trans button.hear { padding: 4px; width: 26px; height: 26px; justify-content: center; color: var(--accent); }
+  .mixlist li.trans button.hear svg { width: 14px; height: 14px; }
   @media (max-width: 600px) { .mixlist li.trans { padding-left: 54px; } }
   .set-row { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 14px; align-items: center;
     padding: 12px 14px; border-radius: var(--radius); background: rgba(255, 255, 255, 0.05); }

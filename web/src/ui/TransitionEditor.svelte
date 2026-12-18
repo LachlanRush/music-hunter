@@ -1,7 +1,7 @@
 <script lang="ts">
   // A transition in one of my sets (§20.15): both songs' waveforms on one bar ruler, lined up where the next song
-  // comes in. Drag either song (it snaps to bars), choose 8, 16, 24 or 32 bars, Play to hear it from a few bars before,
-  // then Save it for this pair of songs (used wherever they follow each other), or Reset to the automatic one.
+  // comes in. Drag either song (it snaps to bars), choose 8, 16, 24 or 32 bars, Play to hear it from a few bars before
+  // (whatever's playing jumps there; while it's heard, each change jumps back there again), then Save it for this pair of songs (used wherever they follow each other), or Reset to the automatic one.
   // A fade for now: the next song comes in over the first half, this one goes out over the second.
   import { untrack } from "svelte";
   import { player } from "../app";
@@ -123,31 +123,42 @@
     const [a, b] = clampBars(d, dragging.lane === "a" ? want : aOut, dragging.lane === "b" ? want : bIn, bars);
     if (a !== aOut || b !== bIn) { aOut = a; bIn = b; retime(); }
   }
-  function up() { dragging = null; }
+  function up() {
+    const was = dragging;
+    dragging = null;
+    if (was && (was.lane === "a" ? aOut : bIn) !== was.from) again();
+  }
   function nudge(lane: "a" | "b", by: number) {
     if (!d) return;
     [aOut, bIn] = clampBars(d, lane === "a" ? aOut + by : aOut, lane === "b" ? bIn + by : bIn, bars);
-    retime();
+    retime(); again();
   }
   function length(n: number) {
     if (!d) return;
     // (the overlap keeps its end in this song, so the outro still lines up)
     const end = aOut + bars;
     [aOut, bIn, bars] = clampBars(d, end - n, bIn, n);
-    retime();
+    retime(); again();
   }
 
   // --- hearing it ----------------------------------------------------------------------------------------------------
   function retime() {
     if (d) player.previewTransition(times(d, aOut, bIn, bars));
   }
+  // Play: from a few bars before the overlap, whatever was playing (the song on now jumps there too).
   function play() {
+    clearTimeout(soon);
     const e = transitionEdit.get(), p = e && playlistModel(e.pid).data.get();
     if (!d || !p || !d.a.grid) return;
-    if (previewing) { player.toggle(); return; }
     player.previewTransition(times(d, aOut, bIn, bars));
     const pre = p.mix?.preview_bars ?? 4;
     player.playMix(p, {first: d.a.id, at: Math.max(0, atBar(d.a.grid, aOut - pre))});
+  }
+  // While it's being heard, a change is heard at once: back to before the overlap (once the taps stop).
+  let soon: ReturnType<typeof setTimeout> | undefined;
+  function again() {
+    clearTimeout(soon);
+    if (previewing) soon = setTimeout(() => { if (previewing) play(); }, 450);
   }
 
   // --- saving --------------------------------------------------------------------------------------------------------
@@ -176,7 +187,7 @@
       await api(`/api/mix/transition?a=${d.a.id}&b=${d.b.id}`, undefined, "DELETE");
       await refreshSet();
       await open(d.a.id, d.b.id);
-      retime();
+      retime(); again();
     } catch (e) { toast(`Couldn't reset it: ${(e as Error).message}`); }
     busy = false;
   }
@@ -186,12 +197,13 @@
     try {
       await api(`/api/tracks/${song.id}/grid-fix`, {beats: f.beats + beats, ms: f.ms + ms}, "PUT");
       if (d) await open(d.a.id, d.b.id, true);
-      retime();
+      retime(); again();
       await refreshSet();
     } catch (e) { toast(`Couldn't change it: ${(e as Error).message}`); }
   }
 
   function closed() {
+    clearTimeout(soon);
     transitionEdit.set(null);
     player.previewTransition(null);
     d = null;
@@ -260,7 +272,8 @@
     </div>
     <p class="faint small">{d.transition.saved && !changed ? "Saved for these two songs." : changed ? "Not saved yet." : "Automatic: the overlap ends on the last 8-bar line before this song ends."}</p>
     <div class="row">
-      <button class="btn" disabled={!d.transition.ok || !d.a.grid} onclick={play}>{previewing ? "Pause" : "Play"}</button>
+      <button class="btn" disabled={!d.transition.ok || !d.a.grid} onclick={play}>{previewing ? "Play again" : "Play"}</button>
+      {#if previewing}<button class="btn" onclick={() => player.toggle()}>Pause</button>{/if}
       <button class="btn" disabled={busy || !d.transition.saved} onclick={reset}>Reset</button>
       <span class="grow"></span>
       <button class="btn" onclick={() => dlg?.close()}>Close</button>
@@ -297,6 +310,6 @@
   .lengths button:disabled { opacity: .4; cursor: default; }
   .faint { color: var(--faint); }
   .small { font-size: 12px; margin: 8px 0 0; }
-  .row { align-items: center; }
+  .row { align-items: center; flex-wrap: wrap; }
   .grow { flex: 1; }
 </style>
