@@ -154,7 +154,7 @@ export interface Grid {
   bars: number[];            // where each bar starts (s)
   anchor: number;            // a bar that starts an 8-bar phrase
   source: "rekordbox" | "ours";
-  fix: {beats: number; ms: number};
+  fix: {beats: number; ms: number; tap?: number | null};   // tap: where I tapped a phrase's first beat (s)
 }
 
 export interface EditorSong {

@@ -187,6 +187,13 @@ export class Player {
     if (this.source?.mix) this.armMix();
   }
 
+  /** The song playing and where it is now, in its own audio's seconds (a stretched copy's time scaled back): the
+   *  transition editor's tap on a phrase's first beat. */
+  songTime(): {id: number; t: number} | null {
+    const t = this.fm || this.pos < 0 ? null : this.queue[this.pos];
+    return t && !this.engine.paused ? {id: t.id, t: this.engine.time * (this.tempo.loaded || 1)} : null;
+  }
+
   /** Whether my own set `pid` is what's playing. */
   isMix(pid: number): boolean {
     return !!this.source?.mix && this.source.pid === pid && this.pos >= 0;

@@ -924,6 +924,7 @@ class TransitionBody(BaseModel):
 class GridFixBody(BaseModel):
     beats: int = 0
     ms: float = 0
+    tap: float | None = None          # where I tapped the first beat of a phrase (s, the song's own audio)
 
 
 @app.post("/api/mixes")
@@ -990,9 +991,10 @@ def delete_transition(a: int, b: int) -> dict:
 
 @app.put("/api/tracks/{track_id}/grid-fix")
 def put_grid_fix(track_id: int, body: GridFixBody) -> dict:
-    """My fix to a song's beat grid (bar 1 moved by whole beats, a nudge in ms), used wherever it's mixed."""
+    """My fix to a song's beat grid (a tapped phrase start, or bar 1 moved by whole beats and a nudge in ms), used
+    wherever it's mixed."""
     try:
-        return mix.set_fix(db.connect(), track_id, body.beats, body.ms)
+        return mix.set_fix(db.connect(), track_id, body.beats, body.ms, body.tap)
     except ValueError as e:
         raise HTTPException(404, str(e))
 

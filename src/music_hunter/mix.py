@@ -14,7 +14,9 @@ AudioBridge.kt). With Set to BPM off and the tempos different, B runs at A's tem
 to its own tempo on the overlap's last downbeat.
 
 Beat grids: Rekordbox's own (from its exports, rekordbox.py) when there is one for the audio we have, else ours
-(grid.py, worked out on the PC), with my fix on top (bar 1 moved by whole beats, and a nudge in ms).
+(grid.py, worked out on the PC), with my fix on top: a tap on the first beat of a phrase while the song plays (its
+bars move so one starts there, and that bar starts an 8-bar phrase), or, from before 2026-12-18, bar 1 moved by whole
+beats and a nudge in ms.
 """
 
 import json
@@ -42,7 +44,9 @@ def load_fix(raw: str | None) -> dict:
         f = json.loads(raw) if raw else {}
     except ValueError:
         f = {}
-    return {"beats": int(f.get("beats") or 0), "ms": float(f.get("ms") or 0)}
+    tap = f.get("tap")
+    return {"beats": int(f.get("beats") or 0), "ms": float(f.get("ms") or 0),
+            "tap": round(float(tap), 4) if isinstance(tap, (int, float)) else None}
 
 
 def grid_of(t) -> dict | None:
@@ -76,8 +80,13 @@ def grid_of(t) -> dict | None:
     if not bars or not bpm:
         return None
     beat = 60.0 / bpm
-    shift = fix["beats"] * beat + fix["ms"] / 1000.0
     bar = 4 * beat
+    if fix["tap"] is not None:                         # my tap: the nearest bar moves to it, and starts a phrase
+        tap = fix["tap"]
+        shift = tap - min(bars, key=lambda b: abs(b - tap))
+        anchor_t = tap - shift
+    else:
+        shift = fix["beats"] * beat + fix["ms"] / 1000.0
     bars = [b + shift for b in bars]
     while bars and bars[0] - bar >= -0.02:            # (bar 1 moved later: the bar before it starts the song)
         bars.insert(0, bars[0] - bar)
@@ -186,17 +195,23 @@ def forget(conn, a: int, b: int) -> None:
     db.log_event(conn, "transition_reset", a=a, b=b)
 
 
-def set_fix(conn, track_id: int, beats: int, ms: float) -> dict:
-    """My fix to a song's beat grid: bar 1 moved by whole beats (−3 … 3), and a nudge (±200 ms)."""
-    beats = int(max(-3, min(3, beats)))
-    ms = float(max(-200.0, min(200.0, round(ms, 1))))
+def set_fix(conn, track_id: int, beats: int, ms: float, tap: float | None = None) -> dict:
+    """My fix to a song's beat grid: `tap`, where I tapped the first beat of a phrase (s, in the song's own audio),
+    or bar 1 moved by whole beats (−3 … 3) and a nudge (±200 ms). Nothing: back to the grid as worked out."""
+    if tap is not None:
+        beats, ms, tap = 0, 0.0, round(max(0.0, float(tap)), 4)
+        fix = {"tap": tap}
+    else:
+        beats = int(max(-3, min(3, beats)))
+        ms = float(max(-200.0, min(200.0, round(ms, 1))))
+        fix = {"beats": beats, "ms": ms} if beats or ms else None
     with conn:
         n = conn.execute("UPDATE tracks SET grid_fix = ? WHERE id = ?",
-                         (json.dumps({"beats": beats, "ms": ms}) if beats or ms else None, track_id)).rowcount
+                         (json.dumps(fix) if fix else None, track_id)).rowcount
     if not n:
         raise ValueError("No such song")
-    db.log_event(conn, "grid_fixed", track_id=track_id, beats=beats, ms=ms)
-    return {"beats": beats, "ms": ms}
+    db.log_event(conn, "grid_fixed", track_id=track_id, beats=beats, ms=ms, tap=tap)
+    return {"beats": beats, "ms": ms, "tap": tap}
 
 
 def editor(conn, a: int, b: int) -> dict:

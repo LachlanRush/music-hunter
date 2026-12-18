@@ -3,6 +3,7 @@
   // comes in. Drag either song (it snaps to bars), choose 8, 16, 24 or 32 bars, Play to hear it from a few bars before
   // (whatever's playing jumps there; while it's heard, each change jumps back there again), then Save it for this pair of songs (used wherever they follow each other), or Reset to the automatic one.
   // A fade for now: the next song comes in over the first half, this one goes out over the second.
+  // Fix grid: play the song and tap on the first beat of a new 8 bars; its bars line up there (2026-12-18).
   import { untrack } from "svelte";
   import { player } from "../app";
   import { api, type EditorData, type EditorSong } from "../core/api";
@@ -191,13 +192,28 @@
     } catch (e) { toast(`Couldn't reset it: ${(e as Error).message}`); }
     busy = false;
   }
-  // My fix to a song's beat grid: bar 1 a beat earlier or later, or a nudge of a few ms.
-  async function fix(song: EditorSong, beats: number, ms: number) {
-    const f = song.grid?.fix ?? {beats: 0, ms: 0};
+  // Fix grid: the song from a few bars before where it's lined up, and a tap on the first beat of a phrase.
+  function hearSong(l: {lane: "a" | "b"; song: EditorSong; at: number}) {
+    const e = transitionEdit.get(), p = e && playlistModel(e.pid).data.get();
+    if (!p || !l.song.grid) return;
+    player.previewTransition(d ? times(d, aOut, bIn, bars) : null);
+    player.playMix(p, {first: l.song.id, at: Math.max(0, atBar(l.song.grid, l.at - (l.lane === "a" ? 8 : 0)))});
+  }
+  const hearing = (song: EditorSong) => $s.playing && $s.track?.id === song.id && $s.source?.pid === $transitionEdit?.pid;
+  let tapped = $state<number | null>(null);
+  async function tap(song: EditorSong) {
+    const now = player.songTime();
+    if (!now || now.id !== song.id) return;
+    tapped = song.id;
+    setTimeout(() => { if (tapped === song.id) tapped = null; }, 600);
+    await fix(song, {tap: Math.round(now.t * 1000) / 1000});
+  }
+  // My fix to a song's beat grid: a tapped phrase start ({} = none, the grid as worked out).
+  async function fix(song: EditorSong, body: {tap?: number}) {
     try {
-      await api(`/api/tracks/${song.id}/grid-fix`, {beats: f.beats + beats, ms: f.ms + ms}, "PUT");
+      await api(`/api/tracks/${song.id}/grid-fix`, body, "PUT");
       if (d) await open(d.a.id, d.b.id, true);
-      retime(); again();
+      retime();                                   // (the song carries on: more taps can follow)
       await refreshSet();
     } catch (e) { toast(`Couldn't change it: ${(e as Error).message}`); }
   }
@@ -212,7 +228,7 @@
 
   const gridNote = (g: EditorSong["grid"]) => !g ? "no beat grid yet"
     : `${Math.round(g.bpm * 10) / 10} BPM · ${g.source === "rekordbox" ? "Rekordbox's grid" : "our grid"}`
-      + (g.fix.beats || g.fix.ms ? ` · fixed ${g.fix.beats ? `${g.fix.beats > 0 ? "+" : ""}${g.fix.beats} beat` : ""}${g.fix.beats && g.fix.ms ? ", " : ""}${g.fix.ms ? `${g.fix.ms > 0 ? "+" : ""}${g.fix.ms} ms` : ""}` : "");
+      + (g.fix.tap != null ? " · fixed by tap" : g.fix.beats || g.fix.ms ? ` · fixed ${g.fix.beats ? `${g.fix.beats > 0 ? "+" : ""}${g.fix.beats} beat` : ""}${g.fix.beats && g.fix.ms ? ", " : ""}${g.fix.ms ? `${g.fix.ms > 0 ? "+" : ""}${g.fix.ms} ms` : ""}` : "");
   const ticks = $derived(Array.from({length: Math.floor(slots / 8) + 1}, (_, k) => k * 8 - PRE).filter((b) => b >= -PRE && b <= bars + POST));
 </script>
 
@@ -249,14 +265,12 @@
         </div>
         {#if fixing === l.song.id}
           <div class="fix">
-            <span>Bar 1</span>
-            <button class="mini" onclick={() => fix(l.song, -1, 0)}>a beat earlier</button>
-            <button class="mini" onclick={() => fix(l.song, 1, 0)}>a beat later</button>
-            <span>Nudge</span>
-            <button class="mini" onclick={() => fix(l.song, 0, -10)}>−10 ms</button>
-            <button class="mini" onclick={() => fix(l.song, 0, 10)}>+10 ms</button>
-            {#if l.song.grid?.fix.beats || l.song.grid?.fix.ms}
-              <button class="mini" onclick={() => fix(l.song, -(l.song.grid?.fix.beats ?? 0), -(l.song.grid?.fix.ms ?? 0))}>Undo fixes</button>
+            <span>Play it and tap on the first beat of a new 8 bars (a thick line).</span>
+            <button class="mini" onclick={() => hearSong(l)}>{hearing(l.song) ? "Play again" : "Play"}</button>
+            <button class="tap" class:hit={tapped === l.song.id} disabled={!hearing(l.song)}
+                    onpointerdown={(e) => { e.preventDefault(); void tap(l.song); }}>Tap</button>
+            {#if l.song.grid?.fix.tap != null || l.song.grid?.fix.beats || l.song.grid?.fix.ms}
+              <button class="mini" onclick={() => fix(l.song, {})}>Undo fix</button>
             {/if}
           </div>
         {/if}
@@ -297,6 +311,10 @@
   canvas:active { cursor: grabbing; }
   .grid-line { display: flex; gap: 10px; align-items: center; font-size: 12px; }
   .fix { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; font-size: 12px; color: var(--muted); }
+  .tap { border: 0; border-radius: 999px; padding: 10px 28px; font: 700 14px var(--body); cursor: pointer;
+    background: var(--accent); color: #111; touch-action: manipulation; }
+  .tap:disabled { opacity: .35; cursor: default; }
+  .tap.hit { background: var(--fg); }
   .mini { border: 1px solid rgba(255, 255, 255, 0.22); background: none; color: var(--fg); border-radius: 999px;
     padding: 3px 10px; font: 600 12px var(--body); cursor: pointer; }
   .mini:hover { background: rgba(255, 255, 255, 0.08); }
