@@ -4,6 +4,7 @@ import { eqFromTag, eqTag, FLAT, type Eq, type EqConfig, type MixInfo, type Play
 import type { Engine, EngineEvent, Meta, MixPlan } from "./engine";
 import { asTrack, DOWN, FindDriver, findCopies, UP } from "./find";
 import { buildQueue, playable, ShuffleRound } from "./queue";
+import { PlayLog } from "./playlog";
 import { currentLine, setTrack } from "./sets";
 import { Store } from "./store";
 import { playlistCopies, TempoFollower, type Known, type TempoSource } from "./tempo";
@@ -111,8 +112,9 @@ export class Player {
   // The mix handed to the engine (times in the loaded files): kept while the overlap runs, since the engine carries
   // on with it whatever changes meanwhile.
   private armed: {id: number; rate: number; eq: string; url: string; outAt: number; endAt: number} | null = null;
+  private songSeq = 0;                            // a new song started (the playback log's key; the same song again counts)
 
-  constructor(private engine: Engine, hooks: Partial<Hooks> | ((pid: number) => void) = {}) {
+  constructor(private engine: Engine, hooks: Partial<Hooks> | ((pid: number) => void) = {}, readonly log = new PlayLog()) {
     this.hooks = {...defaultHooks, ...(typeof hooks === "function" ? {played: hooks} : hooks)};
     this.tempo = new TempoFollower(playlistCopies(0), (url, rate, was) => {
       const at = this.engine.time * was / rate, playing = !this.engine.paused;
@@ -166,7 +168,7 @@ export class Player {
     const t = setTrack(p);
     if (!t) return;
     this.leaveFind();
-    if (this.isSet(p.id)) { this.engine.seek(at); if (this.engine.paused) void this.engine.play().catch(() => {}); return; }
+    if (this.isSet(p.id)) { this.seekTo(at); if (this.engine.paused) void this.engine.play().catch(() => {}); return; }
     this.source = {kind: "playlist", pid: p.id, name: p.name, image: p.image, set: true};
     this.take(p);
     this.setInfo = p.set ?? null;
@@ -182,7 +184,7 @@ export class Player {
    *  the song playing in it, back / forward 10 s), without saving it. */
   playPreview(pv: Preview, at = 0): void {
     this.leaveFind();
-    if (this.isPreview(pv.key)) { this.engine.seek(at); if (this.engine.paused) void this.engine.play().catch(() => {}); return; }
+    if (this.isPreview(pv.key)) { this.seekTo(at); if (this.engine.paused) void this.engine.play().catch(() => {}); return; }
     this.source = {kind: "playlist", pid: pv.pid, name: pv.name, image: pv.image, set: true, preview: pv.key};
     this.all = [pv.track];
     this.setInfo = pv.set;
@@ -307,7 +309,7 @@ export class Player {
     this.tempo.setSource(findCopies(p.id));
     const fm = this.fm = new FindDriver(p.id, p.name, {
       engine: this.engine, tempo: this.tempo,
-      headroom: () => this.headroom, backRestart: () => this.backRestart,
+      headroom: () => this.headroom, backRestart: () => this.backRestart, restart: () => this.seekTo(0),
       targetBpm: () => this.findTempo.target || null,
       publish: (extra) => { if (this.fm === fm) this.publish(extra); },
       media: (t) => this.media(t),
@@ -358,7 +360,7 @@ export class Player {
     if (this.inSetFile()) {                           // a DJ set: on to the next song in it
       const t = this.engine.time;
       const nxt = this.setInfo!.lines.map((l) => l.start_s).filter((x): x is number => x != null && x > t + 1);
-      if (nxt.length) { this.engine.seek(Math.min(...nxt)); this.publish(); return; }
+      if (nxt.length) { this.seekTo(Math.min(...nxt)); this.publish(); return; }
     }
     if (this.pos + 1 < this.queue.length) void this.playAt(this.pos + 1);
   }
@@ -371,23 +373,30 @@ export class Player {
     if (this.inSetFile()) {                           // a DJ set: the song playing from its start, or the one before
       const t = this.engine.time, cur = currentLine(this.setInfo!.lines, t);
       const back = cur && (force || t - cur.start_s! < this.backRestart) ? currentLine(this.setInfo!.lines, cur.start_s! - 1) : cur;
-      this.engine.seek(back?.start_s ?? 0);
+      this.seekTo(back?.start_s ?? 0);
       this.publish();
       return;
     }
-    if (this.pos === 0 || (!force && this.engine.time >= this.backRestart)) this.engine.seek(0);
+    if (this.pos === 0 || (!force && this.engine.time >= this.backRestart)) this.seekTo(0);
     else void this.playAt(this.pos - 1);
   }
 
   seek(seconds: number): void {
-    if (this.pos >= 0 || this.fm) this.engine.seek(seconds);
+    if (this.pos >= 0 || this.fm) this.seekTo(seconds);
+  }
+
+  /** A seek asked for (not a copy swapping in): to the playback log, in the song's own seconds. */
+  private seekTo(seconds: number): void {
+    const rate = this.tempo.loaded || 1;
+    this.log.seek(this.engine.time * rate, seconds * rate);
+    this.engine.seek(seconds);
   }
 
   /** Back or forward a few seconds in a DJ set, like a podcast player (thread #91). */
   skipBy(seconds: number): void {
     if (!this.inSetFile()) return;
     const end = this.engine.duration || this.setInfo?.duration_s || Infinity;
-    this.engine.seek(Math.max(0, Math.min(this.engine.time + seconds, end - 1)));
+    this.seekTo(Math.max(0, Math.min(this.engine.time + seconds, end - 1)));
     this.publish();
   }
 
@@ -507,6 +516,7 @@ export class Player {
       return;
     }
     if (this.shuffle) this.round?.mark(t.id);
+    this.songSeq++;
     const t0 = performance.now();
     this.engine.pause();                                  // the song being left stops now (#53)
     this.held = {t: from, d: t.duration_s || 0};
@@ -653,6 +663,7 @@ export class Player {
       i = this.pos + 1;
     }
     this.pos = i;
+    this.songSeq++;
     const t = this.queue[i];
     this.tempo.adopt(arm.rate, arm.eq);
     this.starting = null;
@@ -782,6 +793,24 @@ export class Player {
       prevTrack: this.queue[this.pos - 1] ?? null, nextTrack: this.queue[this.pos + 1] ?? null,
       vote: null, canBack: this.pos > 0, skip: this.inSetFile(),
     });
+    this.observe(t ? {key: `${this.source?.pid}:${this.songSeq}:${t.id}`, track_id: t.id, artist: t.artist,
+                      title: t.title} : null);
+    const l = this.lineToLog;                     // (after the song: its key is known to the log by now)
+    if (l) { this.lineToLog = null; this.log.line(l.at, l.line); }
+  }
+
+  private lineToLog: {at: number; line: Record<string, unknown>} | null = null;
+
+  /** What's showing now, to the playback log (it works out song changes, plays, pauses and ends from it). */
+  private observe(song: {key: string; track_id: number; artist: string; title: string; play_id?: number | null} | null): void {
+    const s = this.state.get(), src = this.source;
+    if (!song || !src) return this.log.observe(null);
+    const rate = s.rate || 1;
+    const {key, ...rest} = song;
+    const kind = this.fm ? "find" : src.preview ? "preview" : src.set && this.pos === 0 ? "set" : src.mix ? "mix"
+      : src.deleted ? "deleted" : "playlist";
+    this.log.observe({key: `${kind}:${key}`, playing: s.playing, loading: s.loading, pos: s.t * rate, d: s.d * rate,
+      data: {src: kind, pid: src.pid, playlist: src.name, ...rest, ...(rate !== 1 ? {rate} : {})}});
   }
 
   /** The set's file named after the song playing in it (its tracklist line), for the bar and the lock screen. */
@@ -792,7 +821,12 @@ export class Player {
     const shown = line && (line.title || line.artist)
       ? {...f, title: line.title || "ID", artist: line.artist || "", art: song?.art ?? f.art} : f;
     const key = line ? line.position : -1;
-    if (key !== this.lineShown) { this.lineShown = key; this.media(shown); }
+    if (key !== this.lineShown) {
+      this.lineShown = key;
+      this.media(shown);
+      if (line) this.lineToLog = {at, line: {line: line.position, line_start: line.start_s, line_artist: line.artist,
+                                  line_title: line.title, line_track_id: line.track_id, line_status: line.status}};
+    }
     return shown;
   }
 
@@ -813,6 +847,8 @@ export class Player {
       prevTrack: older ? asTrack(older) : null, nextTrack: newer ? asTrack(newer) : null,
       vote: fm.vote(), canBack: fm.canBack(), skip: false,
     });
+    this.observe(p ? {key: `${fm.pid}:${p.track_id}`, track_id: p.track_id, artist: p.artist ?? "",
+                      title: p.title ?? "", play_id: p.play_id} : null);
   }
 
   // Lock screen / notification controls (Chrome on the phone, and computers' media keys).

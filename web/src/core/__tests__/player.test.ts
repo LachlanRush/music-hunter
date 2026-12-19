@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { Playlist, Track } from "../api";
 import type { Engine, EngineEvent } from "../engine";
 import { Player } from "../player";
+import { PlayLog } from "../playlog";
 import { buildQueue, playable, ShuffleRound, type KeyValue } from "../queue";
 
 // A stand-in for the sound: records what it was asked to do, and lets a test end a song.
@@ -174,8 +175,9 @@ describe("Find music", () => {
       if (url.endsWith("/api/rate")) { const b = JSON.parse(String(init!.body)); return body(pick(b.play_id === 10 ? 1 : 2, b.play_id, {rating: b.rating})); }
       return body({ok: true});
     }));
-    const added: number[] = [], notes: string[] = [];
-    const p = new Player(e, {played: () => {}, added: (pid) => added.push(pid), notice: (t) => notes.push(t)});
+    const added: number[] = [], notes: string[] = [], logged: [string, Record<string, unknown>][] = [];
+    const p = new Player(e, {played: () => {}, added: (pid) => added.push(pid), notice: (t) => notes.push(t)},
+                         new PlayLog((k, d) => logged.push([k, d])));
     p.startFind(playlist([track(1)]));
     for (let i = 0; i < 6; i++) await flush();
     expect(p.state.get().source?.kind).toBe("find");
@@ -196,6 +198,10 @@ describe("Find music", () => {
     expect(await p.enqueue(track(5), 7)).toBe("find");
     p.play(playlist([track(1)]));                              // Play leaves Find music
     expect(p.state.get().source?.kind).toBe("playlist");
+    // The playback log (thread #109): each pick as it started, with its play once the Pi has confirmed it.
+    const songs = logged.filter(([k]) => k === "song").map(([, d]) => [d.src, d.track_id]);
+    expect(songs.slice(0, 2)).toEqual([["find", 1], ["find", 2]]);
+    expect(logged[0][1]).toMatchObject({pid: 7, play_id: 10});
     vi.unstubAllGlobals();
   });
 
@@ -454,5 +460,27 @@ describe("fades", () => {
     expect(fades(0.5).a).toBeCloseTo(1);
     expect(fades(1).a).toBeCloseTo(0);
     expect(fades(0.25).b).toBeCloseTo(Math.SQRT1_2);
+  });
+});
+
+describe("player and the playback log (thread #109)", () => {
+  it("logs the song with its playlist, then a pause, a seek in the song's own seconds and the next song", async () => {
+    vi.useFakeTimers();
+    const sent: [string, Record<string, unknown>][] = [];
+    const e = new FakeEngine();
+    const p = new Player(e, () => {}, new PlayLog((k, d) => sent.push([k, d])));
+    p.play(playlist([1, 2].map((i) => track(i))), {shuffle: false});
+    await vi.advanceTimersByTimeAsync(10);
+    e.time = 30; e.pause(); e.emit({type: "pause"});
+    await vi.advanceTimersByTimeAsync(1500);
+    p.seek(60);
+    e.emit({type: "ended"});
+    await vi.advanceTimersByTimeAsync(10);
+    vi.useRealTimers();
+    expect(sent.map(([k]) => k)).toEqual(["song", "pause", "seek", "song"]);
+    expect(sent[0][1]).toMatchObject({src: "playlist", pid: 7, playlist: "No More", track_id: 1, title: "T1", state: "playing"});
+    expect(sent[1][1]).toMatchObject({pos: 30});
+    expect(sent[2][1]).toMatchObject({from: 30, to: 60});
+    expect(sent[3][1]).toMatchObject({track_id: 2});
   });
 });

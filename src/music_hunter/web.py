@@ -745,10 +745,32 @@ def player_event(body: PlayerEvent) -> dict:
     """The one-page app's own player events (a playlist's songs; Find music reports through its session): how long a
     song took to start, and songs that wouldn't play (an error, or no sound after a few seconds) and were loaded again
     from the original or skipped."""
+    data = {k: v for k, v in body.data.items() if k != "kind"}
+    if body.kind in PLAYBACK_EVENTS:
+        db.log_event(db.connect_library(), f"playback_{body.kind}", **_short(data))
+        return {"ok": True}
     if body.kind not in {"start", "audio_error", "autoplay_stuck", "skipped", "mix"}:
         raise HTTPException(400, f"Unknown event kind {body.kind!r}")
-    db.log_event(db.connect_library(), f"player_{body.kind}", **{k: v for k, v in body.data.items() if k != "kind"})
+    db.log_event(db.connect_library(), f"player_{body.kind}", **data)
     return {"ok": True}
+
+
+# The playback log (thread #109): one line per song change, play, pause, seek and end, and in a DJ set each change of
+# the song shown (its tracklist line), so what was playing when can be told from the log. Sent by the one-page app's
+# player (in Chrome and in the phone app); positions are in the song's own seconds, `at` the device's clock (UTC).
+PLAYBACK_EVENTS = {"song", "play", "pause", "seek", "end", "stop", "set_line"}
+
+
+def _short(data: dict) -> dict:
+    """A playback line kept to one short line: plain values only, text cut at 200 characters, at most 24 fields."""
+    out = {}
+    for k, v in list(data.items())[:24]:
+        if isinstance(v, str):
+            v = v[:200]
+        elif v is not None and not isinstance(v, (int, float, bool)):
+            continue
+        out[str(k)[:40]] = v
+    return out
 
 
 @app.post("/api/feedback")

@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { Playlist, SetLine, Track } from "../api";
 import type { Engine, EngineEvent } from "../engine";
 import { Player } from "../player";
+import { PlayLog } from "../playlog";
 import { clock, currentLine, litLines } from "../sets";
 
 const line = (position: number, start_s: number | null, extra: Partial<SetLine> = {}): SetLine => ({
@@ -100,5 +101,30 @@ describe("playing a set", () => {
     player.skipBy(10);
     expect(engine.time).toBe(0);
     expect(player.isCurrent(9, 101)).toBe(true);
+  });
+});
+
+describe("a set in the playback log (thread #109)", () => {
+  it("logs the set's song, then each change of the song shown with its line and the place in the set", async () => {
+    const sent: [string, Record<string, unknown>][] = [];
+    const engine = new FakeEngine();
+    const player = new Player(engine, () => {}, new PlayLog((k, d) => sent.push([k, d])));
+    const p = {
+      id: 701, name: "Paradise City", description: null, image: null, tracks: [song(100), song(101)], min_stars: 0,
+      back_restart_s: 5, phone_headroom_db: 6, folder_id: null, kind: "set",
+      tempo: {on: false, bpm: null, target: 120, auto: 120, max_stretch: 1},
+      set: {source: "youtube", url: "", title: "Paradise City", channel: "Sam Alfred", duration_s: 3600, track_id: 50,
+            gain_db: 0, tracklist: "comment", info: {}, overlap_s: 30, lines: [line(0, 0), line(1, 565)]},
+    } as Playlist;
+    player.playSet(p, 500);
+    await new Promise((r) => setTimeout(r, 0));
+    engine.time = 566;
+    engine.emit({type: "time"});
+    player.seek(1002);
+    engine.emit({type: "time"});
+    expect(sent.map(([k, d]) => [k, d.line ?? d.state ?? d.to])).toEqual(
+      [["song", "playing"], ["set_line", 0], ["set_line", 1], ["seek", 1002]]);
+    expect(sent[0][1]).toMatchObject({src: "set", pid: 701, track_id: 50, pos: 500});
+    expect(sent[2][1]).toMatchObject({set_pos: 566, line_start: 565, line_title: "T1", line_artist: "A1", line_track_id: 101});
   });
 });

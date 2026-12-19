@@ -268,6 +268,28 @@ def test_ready_copy_in_playlist_and_remade_after_a_swap(lib, monkeypatch):
         assert client.post("/api/player-event", json={"kind": kind, "data": {"track_id": t}}).status_code == 200
 
 
+def test_playback_log(lib, monkeypatch):
+    """The playback log (thread #109): each song change, play, pause, seek and set line, one line each."""
+    import json
+
+    from fastapi.testclient import TestClient
+    from music_hunter import web
+
+    conn, _, _ = lib
+    client = TestClient(web.app)
+    r = client.post("/api/player-event", json={"kind": "set_line", "data": {
+        "src": "set", "pid": 701, "playlist": "Paradise City", "track_id": 5, "set_pos": 1002.4, "line": 9,
+        "line_title": "x" * 500, "nested": {"no": 1}, "client": "app", "at": "2026-12-17T11:33:06Z"}})
+    assert r.status_code == 200
+    kind, data = conn.execute("SELECT kind, data FROM events ORDER BY id DESC LIMIT 1").fetchone()
+    data = json.loads(data)
+    assert kind == "playback_set_line" and data["set_pos"] == 1002.4 and data["line"] == 9
+    assert len(data["line_title"]) == 200 and "nested" not in data
+    for kind in ("song", "play", "pause", "seek", "end", "stop"):
+        assert client.post("/api/player-event", json={"kind": kind, "data": {"pos": 1}}).status_code == 200
+    assert client.post("/api/player-event", json={"kind": "tick", "data": {}}).status_code == 400
+
+
 def test_feedback(lib, monkeypatch):
     from fastapi.testclient import TestClient
     from music_hunter import web

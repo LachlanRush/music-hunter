@@ -46,6 +46,7 @@ export interface FindHost {
   tempo: TempoFollower;
   headroom(): number;
   backRestart(): number;
+  restart?(): void;                    // back to the pick's start (logged as a seek)
   targetBpm(): number | null;
   publish(extra?: {loading?: boolean; t?: number; d?: number}): void;
   media(t: Track): void;
@@ -105,6 +106,11 @@ export class FindDriver {
     const t = this.onAir();
     void fetch(this.base + "/api/event", {method: "POST", headers: {"Content-Type": "application/json"},
       body: JSON.stringify({kind, play_id: t ? t.play_id : null, data: extra})}).catch(() => {});
+  }
+
+  private restart(): void {
+    if (this.host.restart) this.host.restart();
+    else this.host.engine.seek(0);
   }
 
   onAir(): Pick | null {
@@ -376,7 +382,7 @@ export class FindDriver {
   /** Back: a few seconds in, the song restarts; else back through the last few picks. `force`: never a restart. */
   async back(force = false): Promise<void> {
     const e = this.host.engine;
-    if (!force && e.time >= this.host.backRestart()) { e.seek(0); this.lastPos = 0; return; }
+    if (!force && e.time >= this.host.backRestart()) { this.restart(); this.lastPos = 0; return; }
     if (!this.hist || this.viewing === "current") {
       if (this.recent.length) this.hist = this.recent.slice();          // fetched ahead: back starts at once
       else {
@@ -384,7 +390,7 @@ export class FindDriver {
         catch { this.hist = []; }
       }
     }
-    if (this.step >= this.hist.length) { e.seek(0); return; }                 // as far back as it goes
+    if (this.step >= this.hist.length) { this.restart(); return; }                 // as far back as it goes
 
     this.step += 1;
     const t = this.hist[this.step - 1];
