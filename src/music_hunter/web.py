@@ -97,6 +97,7 @@ async def lifespan(app):
     library.fix_quality_marks(conn)                 # an M4A mark on a file that isn't one: fetch it again
     library.clean_descriptions(conn)                # Spotify's "Playlist · <owner> · N items" isn't a description
     library.ensure_set_folders(conn)                # §21: every set folder has its Liked songs and Liked sets
+    library.remove_old_djsets(conn)                 # #116: the DJ sets saved before set folders (once)
     worker.start_if_needed()
 
     def resume_sessions():
@@ -782,15 +783,13 @@ def get_playlists() -> list[dict]:
 
 @app.get("/api/folders")
 def get_folders() -> list[dict]:
-    """The home page's sections: my folders and the built-in Playlists (id 0: playlists in no folder), in order; and
-    (§20.15) the Sets tab's: its folders and the built-in Sets (id -1: sets in no folder). Each says its tab."""
+    """The home page's sections, in order: my folders (playlist folders, and set folders: `tab` 'sets', §21) and the
+    built-in Playlists (id 0: everything in no folder). One list since #116 (no tabs, no built-in Sets)."""
     conn = db.connect()
     totals = library.folder_totals(conn)
     return [*({**f, **totals.get(f["id"], {"tracks": 0, "duration_s": 0})} for f in library.list_folders(conn)),
             {"id": 0, "name": "Playlists", "builtin": True, "tab": "playlists",
-             "position": db.get_setting(conn, "home_loose_position")},
-            {"id": -1, "name": "Sets", "builtin": True, "tab": "sets",
-             "position": db.get_setting(conn, "sets_loose_position")}]
+             "position": db.get_setting(conn, "home_loose_position")}]
 
 
 @app.post("/api/folders")
@@ -930,7 +929,7 @@ class GridFixBody(BaseModel):
 
 @app.post("/api/mixes")
 def new_mix(body: MixBody) -> dict:
-    """A new set of my own (the Sets tab's New set, or a set folder's + New set)."""
+    """A new set of my own (a set folder's New set, or Add to set… → New set…)."""
     try:
         return {"playlist_id": library.create_mix(db.connect(), body.name or "",
                                                   body.folder_id if body.folder_id and body.folder_id > 0 else None)}

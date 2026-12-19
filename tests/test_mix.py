@@ -124,15 +124,15 @@ def test_api(scratch, monkeypatch):
     assert client.get(f"/api/tracks/{a}/grid").json()["grid"]["fix"]["beats"] == 3
     client.put(f"/api/playlists/{pid}/track-order", json={"ids": [b, a]})
     assert [t["id"] for t in client.get(f"/api/playlists/{pid}").json()["tracks"]] == [b, a]
-    # the Sets tab's folders, and its built-in section
+    # set folders sit on Home beside playlist folders (#116: one list, the built-in Playlists only)
     fid = client.post("/api/folders", json={"name": "Mine", "tab": "sets"}).json()["folder_id"]
     folders = {f["id"]: f for f in client.get("/api/folders").json()}
-    assert folders[fid]["tab"] == "sets" and folders[-1]["builtin"] and folders[0]["tab"] == "playlists"
+    assert folders[fid]["tab"] == "sets" and folders[0]["builtin"] and -1 not in folders
     assert client.put(f"/api/playlists/{pid}/folder", json={"folder_id": fid}).status_code == 200
-    assert client.put(f"/api/playlists/{pid}/folder", json={"folder_id": -1}).status_code == 200   # the built-in Sets
+    assert client.put(f"/api/playlists/{pid}/folder", json={"folder_id": 0}).status_code == 200   # out to Playlists
     assert conn.execute("SELECT folder_id FROM playlists WHERE id = ?", (pid,)).fetchone()[0] is None
-    client.put("/api/home-order", json={"items": [{"kind": "loose_sets"}, {"kind": "folder", "id": fid}]})
-    assert db.get_setting(conn, "sets_loose_position") == 0
+    client.put("/api/home-order", json={"items": [{"kind": "loose"}, {"kind": "folder", "id": fid}]})
+    assert db.get_setting(conn, "home_loose_position") == 0
 
 
 def test_peaks(scratch):

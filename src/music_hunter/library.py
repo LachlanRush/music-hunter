@@ -123,24 +123,31 @@ def folder_part(conn: sqlite3.Connection, folder_id: int | None, kind: str) -> i
 
 def ensure_set_folders(conn: sqlite3.Connection) -> int:
     """Every set folder has its Liked songs and Liked sets (folders made on the Sets tab before §21 get them now).
-    The first time a set folder exists, DJ sets in no folder move into its Liked sets (once; logged). Returns how many
-    were made."""
+    Returns how many were made."""
     made = 0
-    folders = conn.execute("SELECT id FROM folders WHERE tab = 'sets' ORDER BY position IS NULL, position, created_at,"
-                           " id").fetchall()
-    for (fid,) in folders:
+    for (fid,) in conn.execute("SELECT id FROM folders WHERE tab = 'sets' ORDER BY id").fetchall():
         for kind, name in (("liked", "Liked songs"), ("likedsets", "Liked sets")):
             if folder_part(conn, fid, kind) is None:
                 with conn:
                     conn.execute("INSERT INTO playlists (name, kind, folder_id) VALUES (?, ?, ?)", (name, kind, fid))
                 made += 1
-    if folders and not db.get_setting(conn, "djsets_adopted"):
-        with conn:
-            n = conn.execute("UPDATE playlists SET folder_id = ? WHERE kind = 'set' AND folder_id IS NULL",
-                             (folders[0][0],)).rowcount
-        db.set_setting(conn, "djsets_adopted", True, log=False)
-        db.log_event(conn, "djsets_adopted", folder_id=folders[0][0], sets=n)
     return made
+
+
+def remove_old_djsets(conn: sqlite3.Connection) -> int:
+    """Once (thread #116, 2026-12-18, my decision): the DJ sets saved before set folders, in no folder, are deleted
+    (their lines, their audio, and songs in no other playlist lose theirs). DJ sets are saved in a set folder's Liked
+    sets from now on. Returns how many went."""
+    if db.get_setting(conn, "old_djsets_removed"):
+        return 0
+    from . import sets
+
+    gone = conn.execute("SELECT id, name FROM playlists WHERE kind = 'set' AND folder_id IS NULL").fetchall()
+    for r in gone:
+        sets.delete(conn, r["id"])
+        db.log_event(conn, "playlist_deleted", playlist_id=r["id"], name=r["name"], reason="old DJ sets (#116)")
+    db.set_setting(conn, "old_djsets_removed", True, log=False)
+    return len(gone)
 
 
 def set_locked(conn: sqlite3.Connection, playlist_id: int, locked: bool) -> None:
@@ -230,7 +237,8 @@ def folder_totals(conn: sqlite3.Connection) -> dict[int, dict]:
 
 
 def create_folder(conn: sqlite3.Connection, name: str, tab: str = "playlists") -> int:
-    """A folder on Home. On the Sets tab, a set folder (§21): made with an empty set, Liked songs and Liked sets."""
+    """A folder on Home: a playlist folder, or (tab 'sets') a set folder (§21), made with an empty set, Liked songs
+    and Liked sets. (`tab` is what kind of folder it is; Home has no tabs since #116.)"""
     if tab not in ("playlists", "sets"):
         raise ValueError("Unknown tab")
     with conn:
@@ -242,7 +250,6 @@ def create_folder(conn: sqlite3.Connection, name: str, tab: str = "playlists") -
             conn.execute("INSERT INTO playlists (name, kind, folder_id) VALUES ('Untitled set', 'mix', ?)", (fid,))
     if tab == "sets":
         db.log_event(conn, "set_folder_created", folder_id=fid)
-        ensure_set_folders(conn)                     # (the first set folder takes the DJ sets in no folder)
     return fid
 
 
@@ -275,7 +282,7 @@ def move_to_folder(conn: sqlite3.Connection, playlist_id: int, folder_id: int | 
             raise ValueError("No such folder")
         kind = conn.execute("SELECT kind FROM playlists WHERE id = ?", (playlist_id,)).fetchone()
         if kind and f["tab"] != tab_of(kind[0]):          # (a set's folders are on the Sets tab, a playlist's not)
-            raise ValueError("That folder is on the other tab")
+            raise ValueError("Playlists go in playlist folders, sets in set folders")
     with conn:
         conn.execute("UPDATE playlists SET folder_id = ? WHERE id = ?", (folder_id, playlist_id))
 

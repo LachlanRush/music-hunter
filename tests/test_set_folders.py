@@ -31,16 +31,11 @@ def parts(conn, folder):
 
 
 def test_a_set_folder_comes_with_a_set_liked_songs_and_liked_sets(conn):
-    old = sets.create(conn, "https://www.youtube.com/watch?v=abcdefghijk")     # a DJ set saved before §21
     f = library.create_folder(conn, "warehouse", "sets")
     p = parts(conn, f)
-    assert set(p) == {"mix", "liked", "likedsets", "set"}             # the old DJ set moved into its Liked sets
-    assert p["set"] == old
+    assert set(p) == {"mix", "liked", "likedsets"}
     f2 = library.create_folder(conn, "sunrise", "sets")
     assert set(parts(conn, f2)) == {"mix", "liked", "likedsets"}
-    loose = sets.create(conn, "https://www.youtube.com/watch?v=bbbbbbbbbbb")
-    library.ensure_set_folders(conn)
-    assert conn.execute("SELECT folder_id FROM playlists WHERE id = ?", (loose,)).fetchone()[0] is None   # only once
     # no playlists in set folders; Liked songs and Liked sets stay put and keep their names
     pl = library.create_playlist(conn, "pump")
     with pytest.raises(ValueError):
@@ -50,7 +45,7 @@ def test_a_set_folder_comes_with_a_set_liked_songs_and_liked_sets(conn):
     with pytest.raises(ValueError):
         library.rename_playlist(conn, p["liked"], "mine")
     library.create_mix(conn, "Second", f)
-    # deleting the folder: Liked songs and Liked sets go; my sets and the DJ set stay, in no folder
+    # deleting the folder: Liked songs and Liked sets go; my sets stay, in no folder
     gone = library.delete_folder(conn, f)
     assert sorted(gone) == sorted([p["liked"], p["likedsets"]])
     assert conn.execute("SELECT count(*) FROM playlists WHERE folder_id IS NULL AND kind = 'mix'").fetchone()[0] == 2
@@ -165,3 +160,16 @@ def test_through_the_app(conn, monkeypatch):
     assert conn.execute("SELECT count(*) FROM set_searches WHERE state = 'queued'").fetchone()[0] > 0
     assert client.delete(f"/api/folders/{f}").json() == {"ok": True}
     assert client.get(f"/api/playlists/{p['liked']}").status_code == 404
+
+
+def test_old_dj_sets_are_removed_once(conn):
+    old = sets.create(conn, "https://www.youtube.com/watch?v=abcdefghijk")     # saved before set folders (#116)
+    f = library.create_folder(conn, "warehouse", "sets")
+    kept = sets.create(conn, "https://www.youtube.com/watch?v=bbbbbbbbbbb")
+    library.move_to_folder(conn, kept, f)                                      # in a folder's Liked sets: stays
+    assert library.remove_old_djsets(conn) == 1
+    assert conn.execute("SELECT 1 FROM playlists WHERE id = ?", (old,)).fetchone() is None
+    assert conn.execute("SELECT 1 FROM sets WHERE playlist_id = ?", (old,)).fetchone() is None
+    assert conn.execute("SELECT 1 FROM playlists WHERE id = ?", (kept,)).fetchone()
+    sets.create(conn, "https://www.youtube.com/watch?v=ccccccccccc")
+    assert library.remove_old_djsets(conn) == 0                                # only once

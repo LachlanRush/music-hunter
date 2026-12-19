@@ -21,18 +21,14 @@
   let link = $state("");
   let importing = $state(false);
   let main: HTMLElement | undefined = $state();
-  // Two tabs (§20.11): Playlists and DJ Sets, remembered on this device.
-  let tab = $state<"playlists" | "sets">(readTab());
-  function readTab(): "playlists" | "sets" {
-    try { return localStorage.getItem("homeTab") === "sets" ? "sets" : "playlists"; } catch { return "playlists"; }
-  }
-  function pickTab(t: "playlists" | "sets") {
-    tab = t;
-    try { localStorage.setItem("homeTab", t); } catch { /* only a convenience */ }
-  }
-  // Which tab a playlist is on (§20.15): DJ sets and my own sets on Sets, with their own folders; §21: every folder
-  // there is a set folder (its sets, Liked songs and Liked sets; its saved DJ sets show inside Liked sets).
-  const tabOf = (kind?: string) => (kind && ["set", "mix", "liked", "likedsets"].includes(kind) ? "sets" : "playlists");
+  // One list (#116: no tabs): playlist folders and set folders (§21: a set folder holds its sets, Liked songs and
+  // Liked sets; its saved DJ sets show inside Liked sets) side by side, and the built-in Playlists. A playlist goes
+  // only in a playlist folder, a set only in a set folder; either can sit in Playlists (in no folder).
+  const kindOf = (kind?: string) => (kind && ["set", "mix", "liked", "likedsets"].includes(kind) ? "sets" : "playlists");
+  const fits = (id: number, sid: number) => {
+    const f = folders.find((x) => x.id === sid);
+    return !f || f.builtin || (f.tab ?? "playlists") === kindOf(lists.find((q) => q.id === id)?.kind);
+  };
   const fixed = (kind?: string) => kind === "liked" || kind === "likedsets";
   const setStatus = (j: Job) => j.state === "queued" ? "Waiting…"
     : j.progress?.total ? `Finding songs ${j.progress.done ?? 0} of ${j.progress.total}` : "Reading the set…";
@@ -129,11 +125,12 @@
         }
         if (!cardDrag) return;
         const head = el.closest("[data-head]") as HTMLElement | null;
-        if (head) { set({into: Number(head.dataset.head)}); return; }                       // into it, at its end
+        if (head) { const sid = Number(head.dataset.head); if (fits(cardDrag.id, sid)) set({into: sid}); else set({into: null}); return; }                       // into it, at its end
         const over = el.closest("[data-card]") as HTMLElement | null;
         if (over) {
           const sid = Number((over.closest("[data-section]") as HTMLElement).dataset.section);
           if (Number(over.dataset.card) === cardDrag.id) { set({section: cardDrag.from, index: cardDrag.fromIndex, into: null}); return; }
+          if (!fits(cardDrag.id, sid)) { set({into: null}); return; }
           const i = rest(sid).findIndex((q) => q.id === Number(over.dataset.card));
           const r = over.getBoundingClientRect();
           set({section: sid, index: i + (x > r.left + r.width / 2 ? 1 : 0), into: null});
@@ -142,7 +139,7 @@
         const grid = el.closest("[data-grid]") as HTMLElement | null;                       // empty space: its end
         if (grid) {
           const sid = Number(grid.dataset.grid);
-          if (sid !== cardDrag.section) set({section: sid, index: rest(sid).length, into: null});
+          if (sid !== cardDrag.section && fits(cardDrag.id, sid)) set({section: sid, index: rest(sid).length, into: null});
         } else if (cardDrag.into != null) set({into: null});
       },
       end: () => void finish(),
@@ -153,14 +150,13 @@
 
   // The sections in my order, each with its playlists (a dragged one shown where it would go).
   const base = $derived.by(() => {
-    const here = folders.filter((f) => (f.tab ?? "playlists") === tab);
+    const here = folders.filter((f) => !f.builtin || f.id === 0);
     const mine = new Set(here.filter((f) => !f.builtin).map((f) => f.id));
     return here
       .map((f, i) => ({...f, n: f.builtin ? 1000 : i}))
       .sort((x, y) => (Number(x.position == null) - Number(y.position == null)) || ((x.position ?? 0) - (y.position ?? 0)) || (x.n - y.n))
-      .map((f) => ({...f, lists: lists.filter((p) => tabOf(p.kind) === tab
-        && (f.builtin ? !mine.has(p.folder_id ?? -999) : p.folder_id === f.id)
-        && !(tab === "sets" && !f.builtin && p.kind === "set"))           // (saved DJ sets: inside Liked sets, §21)
+      .map((f) => ({...f, lists: lists.filter((p) => (f.builtin ? !mine.has(p.folder_id ?? -999) : p.folder_id === f.id)
+        && !(f.tab === "sets" && p.kind === "set"))                     // (saved DJ sets: inside Liked sets, §21)
         .sort((a, b) => Number(fixed(b.kind)) - Number(fixed(a.kind))       // Liked songs, Liked sets, then my sets
           || Number(b.kind === "liked") - Number(a.kind === "liked"))}));
   });
@@ -203,7 +199,7 @@
     // The whole page's order, sections and playlists together (a section's playlists after it).
     const items: {kind: string; id?: number}[] = [];
     for (const s of order) {
-      items.push(s.builtin ? {kind: s.id === -1 ? "loose_sets" : "loose"} : {kind: "folder", id: s.id});
+      items.push(s.builtin ? {kind: "loose"} : {kind: "folder", id: s.id});
       for (const p of s.lists) items.push({kind: "playlist", id: p.id});
     }
     const found = c ? (c.into ?? order.find((s) => s.lists.some((p) => p.id === c.id))?.id ?? 0) : null;
@@ -254,7 +250,7 @@
   }
 
   function folderMenu(el: HTMLElement, f: Folder) {
-    const setFolder = tab === "sets";
+    const setFolder = f.tab === "sets";
     menuAt(el, [
       ...(setFolder ? [{label: "New set", act: () => newSet(f.id)}] : []),
       {label: "Rename", act: async () => {
@@ -264,7 +260,7 @@
         void load();
       }},
       {label: "Delete folder", danger: true, act: async () => {
-        const detail = setFolder ? "Its sets and saved DJ sets stay; they move to Sets. Its Liked songs (with their Find "
+        const detail = setFolder ? "Its sets and saved DJ sets stay; they move to Playlists. Its Liked songs (with their Find "
           + "music) and its Liked sets list go, and songs in no other playlist lose their audio. This can't be undone."
           : "Its playlists stay; they move to Playlists.";
         if (!await ask(`Delete the folder "${f.name}"?`, {detail, ok: "Delete", danger: true})) return;
@@ -277,7 +273,7 @@
   // A folder's songs and their length, counting a song once however many of its playlists have it.
   const totalLine = (f: Folder) => {
     const mins = Math.round((f.duration_s || 0) / 60), k = f.tracks || 0;
-    const word = tab === "sets" ? "song" : "track";
+    const word = f.tab === "sets" ? "song" : "track";
     return `${k} ${word}${k === 1 ? "" : "s"} · ${mins >= 60 ? `${Math.floor(mins / 60)} hr ${mins % 60} min` : `${mins} min`}`;
   };
   const jobPct = (j: Job) => (j.progress?.total ? Math.round(100 * (j.progress.done ?? 0) / j.progress.total) : 0);
@@ -301,9 +297,10 @@
     try { go(`/playlist/${(await api<{playlist_id: number}>("/api/playlists", {name})).playlist_id}`); }
     catch (e) { error = `Couldn't create it: ${(e as Error).message}`; }
   }
-  async function newFolder() {
-    const name = await askText(tab === "sets" ? "New set folder" : "New folder", {placeholder: "Folder name", ok: "Create",
-      detail: tab === "sets" ? "It comes with an empty set, Liked songs and Liked sets." : undefined});
+  async function newFolder(tab: "playlists" | "sets") {
+    const sets = tab === "sets";
+    const name = await askText(sets ? "New set folder" : "New folder", {placeholder: "Folder name", ok: "Create",
+      detail: sets ? "It comes with an empty set, Liked songs and Liked sets." : undefined});
     if (!name) return;
     try { await api("/api/folders", {name, tab}); void load(); } catch (e) { error = (e as Error).message; }
   }
@@ -327,11 +324,7 @@
 
 <main bind:this={main} class:dragging-card={!!cardDrag || !!secDrag}>
   <Notices />
-  <div class="tabs" role="tablist">
-    <button role="tab" aria-selected={tab === "playlists"} class:on={tab === "playlists"} onclick={() => pickTab("playlists")}>Playlists</button>
-    <button role="tab" aria-selected={tab === "sets"} class:on={tab === "sets"} onclick={() => pickTab("sets")}>Sets</button>
-  </div>
-  <section class="home" aria-label={tab === "sets" ? "Your sets and folders" : "Your playlists and folders"}>
+  <section class="home" aria-label="Your playlists, sets and folders">
     {#each sections as f (f.id)}
       <div class="folder" class:closed={closed.has(String(f.id))} class:dragging={secDrag?.id === f.id}
            class:drop-here={cardDrag?.into === f.id || marker?.empty === f.id}
@@ -367,21 +360,14 @@
       {#if !error}<div class="empty">Loading…</div>{/if}
     {/each}
   </section>
-  {#if tab === "sets"}
-  <section class="add" aria-label="Add a set">
-    <div class="new-row"><button class="btn" onclick={newFolder}>New set folder</button><button class="btn" onclick={() => newSet()}>New set</button></div>
-    {#if error}<div class="error">{error}</div>{/if}
-  </section>
-  {:else}
   <section class="add" aria-label="Add a playlist">
     <form onsubmit={importLink}>
       <input type="url" bind:value={link} placeholder="Spotify playlist link — https://open.spotify.com/playlist/…" aria-label="Spotify playlist link" required>
       <button type="submit" class="btn" disabled={importing}>{importing ? "Reading…" : "Import"}</button>
     </form>
-    <div class="new-row"><button class="btn" onclick={newPlaylist}>New playlist</button><button class="btn" onclick={newFolder}>New folder</button></div>
+    <div class="new-row"><button class="btn" onclick={newPlaylist}>New playlist</button><button class="btn" onclick={() => newFolder("playlists")}>New folder</button><button class="btn" onclick={() => newFolder("sets")}>New set folder</button></div>
     {#if error}<div class="error">{error}</div>{/if}
   </section>
-  {/if}
   <Feedback />
 </main>
 
@@ -425,11 +411,6 @@
     .card .meta { font-size: 11px; }
   }
   .home { display: grid; gap: 6px; }
-  .tabs { display: flex; gap: 8px; margin: 4px 0 14px; }
-  .tabs button { border: 0; border-radius: 999px; padding: 7px 16px; font: 600 14px var(--body); cursor: pointer;
-    background: rgba(255, 255, 255, 0.07); color: var(--fg); }
-  .tabs button:hover { background: rgba(255, 255, 255, 0.12); }
-  .tabs button.on { background: var(--fg); color: #111; }
   .folder-head { display: flex; align-items: center; gap: 6px; padding: 6px 0; cursor: grab; user-select: none;
     -webkit-user-select: none; -webkit-touch-callout: none; border-radius: 6px; }
   .folder-toggle { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; min-width: 0; }

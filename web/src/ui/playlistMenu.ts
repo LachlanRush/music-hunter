@@ -99,7 +99,7 @@ function likedItems(p: Playlist, m: PlaylistModel, after: () => void): MenuItem[
   return items;
 }
 
-/** A DJ set's options (§20.11), and my own set's (§20.15): no Find music, Refresh or Merge; folders on the Sets tab. */
+/** A DJ set's options (§20.11), and my own set's (§20.15): no Find music, Refresh or Merge; only set folders to move into. */
 function setItems(p: Playlist, m: PlaylistModel, after: () => void, removed?: () => void): MenuItem[] {
   const sub = (items: MenuItem[]) => {
     const at = menu.get();
@@ -178,7 +178,7 @@ function folderItems(p: Playlist, m: PlaylistModel, after: () => void): MenuItem
       const r = await api<{folder_id: number}>("/api/folders", {name, tab});
       await move(r.folder_id)();
     }},
-    ...(p.folder_id ? ["hr", {label: tab === "sets" ? "Move to Sets" : "Move to Playlists", act: move(null)}] as MenuItem[] : []),
+    ...(p.folder_id ? ["hr", {label: "Move to Playlists", act: move(null)}] as MenuItem[] : []),
   ];
 }
 
