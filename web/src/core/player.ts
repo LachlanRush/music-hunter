@@ -6,7 +6,7 @@ import { asTrack, DOWN, FindDriver, findCopies, UP } from "./find";
 import { buildQueue, playable, ShuffleRound } from "./queue";
 import { currentLine, setTrack } from "./sets";
 import { Store } from "./store";
-import { playlistCopies, TempoFollower, type Known } from "./tempo";
+import { playlistCopies, TempoFollower, type Known, type TempoSource } from "./tempo";
 
 const STUCK_MS = 6000;   // a song started but silent this long is loaded again, then skipped
 
@@ -18,6 +18,7 @@ export interface Source {
   deleted?: boolean;     // playing through Recently deleted
   set?: boolean;         // a DJ set's own file (§20.11): the bar names the song playing in it
   mix?: boolean;         // one of my own sets (§20.15): its songs in order, each mixing into the next
+  preview?: string;      // a suggested DJ set's downloaded audio (thread #100; its video): played like a set's own file
 }
 
 /** How far B's speed may be pushed to keep it on A's beat through a mix (beyond it, the beats drift). */
@@ -59,6 +60,19 @@ const defaultHooks: Hooks = {
 export const SKIP_S = 10;
 
 const meta = (t: Track) => ({title: t.title, artist: t.artist, art: t.art});
+
+/** A preview has no copies to ask the Pi about (its own tempo, no EQ). */
+const NO_COPIES: TempoSource = {corrects: false, status: async () => ({state: "failed"})};
+
+/** A suggested DJ set to preview (thread #100): its downloaded audio, and its tracklist to name the song playing. */
+export interface Preview {
+  key: string;           // its YouTube video
+  pid: number;           // the Liked sets it's suggested on ("Playing from …" goes back there)
+  name: string;
+  image: string | null;
+  track: Track;
+  set: NonNullable<Playlist["set"]>;
+}
 
 const EMPTY: PlayerState = {
   source: null, track: null, pos: -1, length: 0, playing: false, loading: false, t: 0, d: 0, rate: 1, note: "",
@@ -126,6 +140,7 @@ export class Player {
       this.publish();
       return;
     }
+    if (this.source.preview) return;                // (a preview isn't one of the Liked sets page's songs)
     const filter = this.minStars;
     this.take(p);
     if (this.source.set) { this.setInfo = p.set ?? null; this.publish(); return; }
@@ -161,6 +176,35 @@ export class Player {
     this.queue = [t, ...this.upNext];
     this.upNext = [];
     void this.playAt(0, true, at);
+  }
+
+  /** A suggested DJ set's preview (thread #100), from `at` seconds: played like a saved set's own file (the bar names
+   *  the song playing in it, back / forward 10 s), without saving it. */
+  playPreview(pv: Preview, at = 0): void {
+    this.leaveFind();
+    if (this.isPreview(pv.key)) { this.engine.seek(at); if (this.engine.paused) void this.engine.play().catch(() => {}); return; }
+    this.source = {kind: "playlist", pid: pv.pid, name: pv.name, image: pv.image, set: true, preview: pv.key};
+    this.all = [pv.track];
+    this.setInfo = pv.set;
+    this.lineShown = null;
+    this.shuffle = false;
+    this.round = null;
+    this.tempo.setSource(NO_COPIES);
+    this.queue = [pv.track, ...this.upNext];
+    this.upNext = [];
+    void this.playAt(0, true, at);
+  }
+
+  /** The preview playing was added: it carries on as that saved set's own file (the Pi kept the same file). */
+  previewSaved(key: string, pid: number, name: string): void {
+    if (!this.isPreview(key) || !this.source) return;
+    this.source = {...this.source, pid, name, preview: undefined};
+    this.publish();
+  }
+
+  /** Whether this suggested set's preview is what's playing (or loaded). */
+  isPreview(key: string): boolean {
+    return this.source?.preview === key && this.pos === 0 && !!this.queue[0];
   }
 
   /** One of my own sets (§20.15): its songs in order from `first`, each mixing into the next. `at`: where to start in
@@ -466,11 +510,11 @@ export class Player {
     const t0 = performance.now();
     this.engine.pause();                                  // the song being left stops now (#53)
     this.held = {t: from, d: t.duration_s || 0};
-    if (i > 0 && this.source?.set) { this.source = {...this.source, set: false}; this.setInfo = null; }   // (queued after it)
+    if (i > 0 && this.source?.set) { this.source = {...this.source, set: false, preview: undefined}; this.setInfo = null; }   // (queued after it)
     this.publish({loading: true});
     this.engine.setGain(t.gain_db || 0, this.headroom);
     this.media(t);
-    if (this.source) this.hooks.played(this.source.pid);
+    if (this.source && !this.source.preview) this.hooks.played(this.source.pid);
     this.engine.setEq?.(FLAT, this.eqCfg, false);        // (the song being left's EQ isn't this one's)
     const src = await this.tempo.start(t.id, t.audio, this.rateOf(t), this.eqOf(t), this.fresh(t).copy);
     if (this.queue[this.pos] !== t) return;              // another song was chosen meanwhile
@@ -617,7 +661,7 @@ export class Player {
     this.ahead = null;
     this.aheadUrl = null;
     this.media(t);
-    if (this.source) this.hooks.played(this.source.pid);
+    if (this.source && !this.source.preview) this.hooks.played(this.source.pid);
     this.applyEq();
     this.publish({playing: true, loading: false});
     // (its copy at the set's Set to BPM wasn't made in time: it swaps in at the same place once it is)

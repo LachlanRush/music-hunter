@@ -575,3 +575,10 @@ shown = 3                    # suggestions listed at a time (thread #87, was 30)
 spare = 5                    # … from this many more sent with them
 min_found = 0.8              # shown only if this share of its tracklist is on YouTube Music (IDs and unreleased count
                              # as missing; each song searched on the Pi first, nothing downloaded; thread #91)
+# Thread #100 (2026-12-19): the sets shown, and a couple more, are downloaded (~130 kbps, as a set's audio is) before I
+# listen, so tapping one previews it in the app (YouTube doesn't play on my phone). Add keeps the file as the set's
+# audio, then fetches its M4A (~256 kbps where offered) and the tracklist's songs. Others' files go when they leave
+# the list (dismissed, or pushed down by better ones).
+preview = true
+preview_extra = 2            # downloaded beyond those shown, so the one replacing a dismissed set is ready too
+preview_retry_hours = 24     # a failed download is tried again after this long

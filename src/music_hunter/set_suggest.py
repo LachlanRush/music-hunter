@@ -27,6 +27,7 @@ import threading
 import time
 from collections import Counter
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from . import db, names
 from .config import CONFIG
@@ -307,6 +308,7 @@ def run_checks() -> None:
                     break
         except Exception as e:  # noqa: BLE001 — the next maintenance pass tries again
             db.log_event(lib, "set_check_failed", error=str(e)[:200])
+        run_previews()                                    # sets newly shown are downloaded for a preview
     _CHECKS["thread"] = threading.Thread(target=loop, daemon=True, name="set-check")
     _CHECKS["thread"].start()
 
@@ -582,7 +584,10 @@ def suggestions(lib, folder_id: int, limit: int | None = None) -> dict:
         items.append({"video_id": r["video_id"], "title": r["title"], "channel": r["channel"],
                       "duration_s": r["duration_s"], "url": f"https://www.youtube.com/watch?v={r['video_id']}",
                       "image": f"https://i.ytimg.com/vi/{r['video_id']}/mqdefault.jpg", "tracklist": r["tracklist"],
-                      "lines": len(ls), "found": r["found"], **parts})
+                      "lines": len(ls), "found": r["found"], "preview": _preview_state(lib, r),
+                      # (the bar names the song playing in a preview, as in a saved set)
+                      "tl": [{"s": ln.get("start_s"), "a": ln.get("artist"), "t": ln.get("title")} for ln in ls
+                             if not ln.get("is_id") and ln.get("start_s") is not None], **parts})
     items.sort(key=lambda x: (-x["songs"], -x["rest"], -x["artists"], x["video_id"]))
     counts = dict(lib.execute("SELECT state, count(*) FROM set_candidates GROUP BY state").fetchall())
     queued = lib.execute("SELECT count(*) FROM set_searches WHERE state IN ('queued', 'claimed')").fetchone()[0]
@@ -617,6 +622,7 @@ def add(lib, video_id: str, folder_id: int | None = None) -> int:
                     if h:
                         lib.execute("UPDATE set_lines SET hint = ? WHERE playlist_id = ? AND position = ?"
                                     " AND status = 'pending'", (json.dumps(h), pid, i))
+        _adopt_preview(lib, r, pid)
     with lib:
         lib.execute("UPDATE set_candidates SET state = 'added', playlist_id = ? WHERE video_id = ?", (pid, video_id))
         if folder_id is not None:
@@ -632,3 +638,210 @@ def dismiss(lib, video_id: str) -> None:
         n = lib.execute("UPDATE set_candidates SET state = 'dismissed' WHERE video_id = ?", (video_id,)).rowcount
     if n:
         db.log_event(lib, "set_dismissed", video_id=video_id)
+        drop_preview(lib, video_id)
+        run_previews()                                  # the one taking its place
+
+
+def set_deleted(lib, key: str) -> None:
+    """A saved DJ set deleted: if it came from the suggestions, it doesn't come back as one (deleting it says no)."""
+    with lib:
+        lib.execute("UPDATE set_candidates SET state = 'dismissed', playlist_id = NULL WHERE video_id = ?"
+                    " AND state = 'added'", (key,))
+
+
+def reenter_removed(lib) -> int:
+    """Once (thread #100, 2026-12-19): the DJ sets saved from the suggestions and deleted since (thread #116 removed
+    those in no folder) go back into the suggestions, shown again where they fit a set folder. Returns how many."""
+    if db.get_setting(lib, "removed_djsets_reentered"):
+        return 0
+    with lib:
+        n = lib.execute("UPDATE set_candidates SET state = 'read', playlist_id = NULL WHERE state = 'added'"
+                        " AND lines IS NOT NULL AND video_id NOT IN (SELECT key FROM sets)").rowcount
+    db.set_setting(lib, "removed_djsets_reentered", True, log=False)
+    if n:
+        db.log_event(lib, "djsets_reentered", sets=n)
+    return n
+
+
+# --- previews (thread #100) -------------------------------------------------------------------
+# YouTube doesn't play on my phone, so a suggested set is downloaded before I listen: the sets shown on a started
+# folder's Liked sets, and `preview_extra` more, one at a time, at the quality a set's audio is always fetched at
+# (~130 kbps, on the PC with the set's fingerprint, so Add needs nothing more for it). Tapping one plays it in the app.
+# Add keeps the file as the set's audio (its M4A, ~256 kbps where offered, then follows: db.SET_AUDIO); a set that
+# leaves the list (dismissed, added elsewhere, pushed down) loses its file.
+
+_PREVIEWS: dict = {"thread": None, "current": None, "again": False}
+
+
+def _preview_file(lib, track_id) -> str | None:
+    if not track_id:
+        return None
+    from .config import resolve
+    r = lib.execute("SELECT file_path FROM tracks WHERE id = ?", (track_id,)).fetchone()
+    return r["file_path"] if r and r["file_path"] and resolve(r["file_path"]).exists() else None
+
+
+def _preview_state(lib, r) -> dict:
+    """ready (with its track) · downloading · waiting · failed (tried again later) · off."""
+    if not CFG.get("preview", True):
+        return {"state": "off"}
+    tid = r["preview_track_id"]
+    if _preview_file(lib, tid):
+        g = lib.execute("SELECT gain_db, duration_s FROM tracks WHERE id = ?", (tid,)).fetchone()
+        return {"state": "ready", "track_id": tid, "gain_db": g["gain_db"], "duration_s": g["duration_s"]}
+    if _PREVIEWS["current"] == r["video_id"]:
+        return {"state": "downloading"}
+    if r["preview_error"]:
+        return {"state": "failed", "error": r["preview_error"]}
+    return {"state": "waiting"}
+
+
+def wanted_previews(lib) -> list[str]:
+    """The suggestions to have downloaded: those shown on each started set folder's Liked sets, and a couple more."""
+    n = CFG["shown"] + CFG.get("preview_extra", 2)
+    out: list[str] = []
+    for f in started_folders(lib):
+        for it in suggestions(lib, f, limit=n)["items"][:n]:
+            if it["video_id"] not in out:
+                out.append(it["video_id"])
+    return out
+
+
+def drop_preview(lib, video_id: str) -> None:
+    """A suggestion's downloaded audio goes (its track and fingerprint too: nothing else uses them)."""
+    from .config import resolve
+    r = lib.execute("SELECT preview_track_id FROM set_candidates WHERE video_id = ?", (video_id,)).fetchone()
+    tid = r and r["preview_track_id"]
+    if not tid:
+        return
+    t = lib.execute("SELECT file_path FROM tracks WHERE id = ?", (tid,)).fetchone()
+    with lib:
+        lib.execute("UPDATE set_candidates SET preview_track_id = NULL WHERE video_id = ?", (video_id,))
+        if not lib.execute("SELECT 1 FROM sets WHERE track_id = ?", (tid,)).fetchone():
+            lib.execute("DELETE FROM chunk_embeddings WHERE track_id = ?", (tid,))
+            lib.execute("DELETE FROM track_embeddings WHERE track_id = ?", (tid,))
+            lib.execute("DELETE FROM tracks WHERE id = ?", (tid,))
+    if t and t["file_path"] and not lib.execute("SELECT 1 FROM sets WHERE track_id = ?", (tid,)).fetchone():
+        resolve(t["file_path"]).unlink(missing_ok=True)
+    db.log_event(lib, "set_preview_dropped", video_id=video_id)
+
+
+def _prune(lib, wanted: list[str]) -> None:
+    for (vid,) in lib.execute("SELECT video_id FROM set_candidates WHERE preview_track_id IS NOT NULL").fetchall():
+        if vid not in wanted and vid != _PREVIEWS["current"]:
+            drop_preview(lib, vid)
+
+
+def preview_one(lib) -> bool:
+    """Download the next suggestion wanted and not downloaded yet. False when there's none."""
+    import shutil
+
+    from . import priority, sets
+    from .analysis import DownloadFailed, backend
+    from .config import path, relative
+
+    wanted = wanted_previews(lib)
+    _prune(lib, wanted)
+    retry = f"-{CFG.get('preview_retry_hours', 24)} hours"
+    for vid in wanted:
+        r = lib.execute("SELECT * FROM set_candidates WHERE video_id = ?", (vid,)).fetchone()
+        if r is None or _preview_file(lib, r["preview_track_id"]):
+            continue
+        if r["preview_error"] and r["preview_tried_at"] and lib.execute(
+                "SELECT ? > datetime('now', ?)", (r["preview_tried_at"], retry)).fetchone()[0]:
+            continue
+        priority.yield_to_player()
+        _PREVIEWS["current"] = vid
+        with lib:
+            lib.execute("UPDATE set_candidates SET preview_tried_at = datetime('now') WHERE video_id = ?", (vid,))
+        t0 = time.monotonic()
+        try:
+            res = backend().analyse(vid)
+        except DownloadFailed as e:
+            with lib:
+                lib.execute("UPDATE set_candidates SET preview_error = ? WHERE video_id = ?", (str(e)[:200], vid))
+            db.log_event(lib, "set_preview_failed", video_id=vid, error=str(e)[:200])
+            return True
+        finally:
+            _PREVIEWS["current"] = None
+        folder = path("library") / "sets"
+        folder.mkdir(parents=True, exist_ok=True)
+        dest = folder / f"preview-{sets.file_key(vid)}{res.file.suffix}"
+        shutil.move(res.file, dest)
+        if res.art:
+            Path(res.art).unlink(missing_ok=True)       # (the list shows YouTube's thumbnail)
+            res.art = None
+        res.bpm = None
+        r = lib.execute("SELECT * FROM set_candidates WHERE video_id = ?", (vid,)).fetchone()
+        if r["preview_track_id"] and lib.execute("SELECT 1 FROM tracks WHERE id = ?", (r["preview_track_id"],)).fetchone():
+            tid = r["preview_track_id"]                    # (a row left without its file)
+            with lib:
+                lib.execute("UPDATE tracks SET file_path = ?, gain_db = ?, loudness_lufs = ?, true_peak_db = ?,"
+                            " duration_s = ? WHERE id = ?",
+                            (relative(dest), res.gain, res.lufs, res.peak, res.duration_s, tid))
+        else:
+            from .library import store
+            tid = store(lib, res, dest, r["channel"] or "Set", r["title"] or "Set", "set", video_id=vid)
+        with lib:
+            lib.execute("UPDATE set_candidates SET preview_track_id = ?, preview_error = NULL WHERE video_id = ?",
+                        (tid, vid))
+        db.log_event(lib, "set_preview_ready", video_id=vid, track_id=tid, minutes=round(res.duration_s / 60, 1),
+                     seconds=round(time.monotonic() - t0))
+        if r["state"] != "read":                          # dismissed or added meanwhile
+            if r["state"] == "added" and r["playlist_id"]:
+                _adopt_preview(lib, r, r["playlist_id"])
+            else:
+                drop_preview(lib, vid)
+        return True
+    return False
+
+
+def run_previews() -> None:
+    """Download the suggestions wanted, in a background thread (one at a time; the PC does the work)."""
+    if not CFG["enabled"] or not CFG.get("preview", True):
+        return
+    t = _PREVIEWS["thread"]
+    if t is not None and t.is_alive():
+        _PREVIEWS["again"] = True                          # the list changed: looked at again when this one's done
+        return
+
+    def loop():
+        lib = db.connect_library()
+        try:
+            while True:
+                _PREVIEWS["again"] = False
+                if not preview_one(lib) and not _PREVIEWS["again"]:
+                    break
+        except Exception as e:  # noqa: BLE001 — the next maintenance pass tries again
+            db.log_event(lib, "set_preview_failed", error=str(e)[:200])
+        finally:
+            lib.close()
+    _PREVIEWS["thread"] = threading.Thread(target=loop, daemon=True, name="set-preview")
+    _PREVIEWS["thread"].start()
+
+
+def _adopt_preview(lib, r, pid: int) -> None:
+    """Add: the downloaded preview becomes the set's own audio (the set's job then skips downloading it)."""
+    import shutil
+
+    from . import sets
+    from .config import path, relative, resolve
+
+    tid = r["preview_track_id"]
+    rel = _preview_file(lib, tid)
+    if not rel:
+        return
+    s = lib.execute("SELECT track_id FROM sets WHERE playlist_id = ?", (pid,)).fetchone()
+    if s is None or (s["track_id"] and _preview_file(lib, s["track_id"])):
+        return
+    src = resolve(rel)
+    dest = path("library") / "sets" / f"set-{pid}-{sets.file_key(r['video_id'])}{src.suffix}"
+    shutil.move(src, dest)
+    d = lib.execute("SELECT duration_s FROM tracks WHERE id = ?", (tid,)).fetchone()["duration_s"]
+    with lib:
+        lib.execute("UPDATE tracks SET file_path = ? WHERE id = ?", (relative(dest), tid))
+        lib.execute("UPDATE sets SET track_id = ?, duration_s = coalesce(duration_s, ?) WHERE playlist_id = ?",
+                    (tid, d, pid))
+        lib.execute("UPDATE set_candidates SET preview_track_id = NULL WHERE video_id = ?", (r["video_id"],))
+        lib.execute("UPDATE playlists SET name = ? WHERE id = ? AND name = 'Loading set…'", (r["title"] or "Set", pid))
+    db.log_event(lib, "set_preview_kept", video_id=r["video_id"], playlist_id=pid, track_id=tid)

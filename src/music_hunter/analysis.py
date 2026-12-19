@@ -961,15 +961,21 @@ def claim(lib) -> dict | None:
     return {"id": w["id"], "video_id": w["video_id"], "bpm_prior": w["bpm_prior"]}
 
 
+# Due for its M4A: a playlist song not tried lately, or a saved DJ set's own audio not tried since the last sign-in
+# (thread #100; quality_retry clears quality_tried_at when a new sign-in works). One parameter: the retry age.
+_QUALITY_DUE = ("coalesce(t.quality, 0) < 2 AND ((t.id IN " + db.KEEPERS + " AND (t.quality_tried_at IS NULL"
+                " OR t.quality_tried_at < datetime('now', ?))) OR (t.id IN " + db.SET_AUDIO
+                + " AND t.quality_tried_at IS NULL))")
+
+
 def quality_claim(lib) -> dict | None:
     """The next track in a playlist still without its good M4A (not tried lately)."""
     db.set_setting(lib, "worker_seen", time.time(), log=False)
     with lib:
         w = lib.execute(
             "SELECT t.id, t.video_id FROM tracks t WHERE t.video_id IS NOT NULL AND t.file_path IS NOT NULL"
-            " AND t.id IN " + db.KEEPERS + " AND coalesce(t.quality, 0) < 2"
-            " AND (t.quality_tried_at IS NULL OR t.quality_tried_at < datetime('now', ?))"
-            " ORDER BY t.id LIMIT 1", (f"-{CONFIG['quality']['retry_hours']} hours",)).fetchone()
+            " AND " + _QUALITY_DUE + " ORDER BY t.id LIMIT 1",
+            (f"-{CONFIG['quality']['retry_hours']} hours",)).fetchone()
         if w is None:
             return None
         lib.execute("UPDATE tracks SET quality_tried_at = datetime('now') WHERE id = ?", (w["id"],))
@@ -1027,9 +1033,10 @@ def notices(lib) -> list[dict]:
     return out
 
 
-def quality_receive(lib, track_id: int, body: bytes, ext: str, quality: int, lufs: float, peak: float, gain: float,
-                    why: str = "") -> bool:
-    """A playlist track's M4A has come back: it replaces the track's audio (the fingerprint stays: same recording)."""
+def quality_receive(lib, track_id: int, body: bytes | Path, ext: str, quality: int, lufs: float, peak: float,
+                    gain: float, why: str = "") -> bool:
+    """A playlist track's M4A has come back: it replaces the track's audio (the fingerprint stays: same recording).
+    `body`: the file's bytes, or a file it was streamed to (a DJ set's 1–3 hours, thread #100), moved into place."""
     from .config import relative
 
     t = lib.execute("SELECT file_path, quality FROM tracks WHERE id = ?", (track_id,)).fetchone()
@@ -1041,7 +1048,13 @@ def quality_receive(lib, track_id: int, body: bytes, ext: str, quality: int, luf
     if dest == resolve(old):
         dest = dest.with_name(f"{dest.stem}.q{quality}{ext}")
     tmp = dest.with_name(dest.name + ".part")
-    tmp.write_bytes(body)
+    if isinstance(body, Path):
+        import shutil
+        shutil.move(body, tmp)
+        size = tmp.stat().st_size
+    else:
+        tmp.write_bytes(body)
+        size = len(body)
     tmp.replace(dest)
     with lib:
         lib.execute("UPDATE tracks SET file_path = ?, quality = ?, loudness_lufs = ?, true_peak_db = ?, gain_db = ?"
@@ -1050,7 +1063,7 @@ def quality_receive(lib, track_id: int, body: bytes, ext: str, quality: int, luf
         db.release_audio(lib, old)
     from . import tempo
     tempo.refresh_track(lib, track_id)                # its Set to BPM copies, from the new file
-    db.log_event(lib, "track_quality", track_id=track_id, quality=quality, bytes=len(body), why=why[:200] or None)
+    db.log_event(lib, "track_quality", track_id=track_id, quality=quality, bytes=size, why=why[:200] or None)
     if quality >= 2:
         signin_report(lib, "ok")
     elif why.startswith("signed out"):
@@ -1160,9 +1173,7 @@ def quality_waiting(lib) -> bool:
     """Whether a playlist track is due for its M4A (the app wakes the PC for it)."""
     return lib.execute(
         "SELECT 1 FROM tracks t WHERE t.video_id IS NOT NULL AND t.file_path IS NOT NULL"
-        " AND t.id IN " + db.KEEPERS + " AND coalesce(t.quality, 0) < 2"
-        " AND (t.quality_tried_at IS NULL OR t.quality_tried_at < datetime('now', ?)) LIMIT 1",
-        (f"-{CONFIG['quality']['retry_hours']} hours",)).fetchone() is not None
+        " AND " + _QUALITY_DUE + " LIMIT 1", (f"-{CONFIG['quality']['retry_hours']} hours",)).fetchone() is not None
 
 
 def release(lib, wid: int, pause_s: float) -> bool:

@@ -617,7 +617,11 @@ def delete(conn: sqlite3.Connection, playlist_id: int) -> None:
     """Delete a set: its playlist (songs in no other playlist lose their audio), its lines and its audio."""
     from .library import delete_playlist
 
-    s = conn.execute("SELECT track_id FROM sets WHERE playlist_id = ?", (playlist_id,)).fetchone()
+    from . import set_suggest
+
+    s = conn.execute("SELECT track_id, key FROM sets WHERE playlist_id = ?", (playlist_id,)).fetchone()
+    if s:
+        set_suggest.set_deleted(conn, s["key"])          # (from the suggestions: not suggested again, thread #100)
     with conn:
         conn.execute("DELETE FROM set_lines WHERE playlist_id = ?", (playlist_id,))
         conn.execute("DELETE FROM sets WHERE playlist_id = ?", (playlist_id,))

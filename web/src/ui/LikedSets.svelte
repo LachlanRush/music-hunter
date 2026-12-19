@@ -80,7 +80,7 @@
 </section>
 
 {#if p.find_sets && folder}
-  <SuggestedSets {folder} {refresh} />
+  <SuggestedSets {folder} {refresh} pid={p.id} name={p.name} />
 {/if}
 
 <style>

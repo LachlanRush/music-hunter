@@ -466,6 +466,10 @@ MIGRATIONS = [
     ("set_candidates", "found", "INTEGER"),            # lines found on YouTube Music (an upper bound if not searched)
     ("set_candidates", "checked_at", "TEXT"),
     ("set_lines", "hint", "TEXT"),                     # JSON {"v", "a", "t"}: found when the set was suggested
+    # thread #100: a suggested set's audio, downloaded (~130 kbps) before I listen, so it can be previewed in the app
+    ("set_candidates", "preview_track_id", "INTEGER"),  # its track (origin 'set', in library/sets/), once downloaded
+    ("set_candidates", "preview_error", "TEXT"),       # why the last download failed
+    ("set_candidates", "preview_tried_at", "TEXT"),    # … and when (tried again after preview_retry_hours)
     ("folders", "tab", "TEXT NOT NULL DEFAULT 'playlists'"),   # §20.15: the Home tab it's on: 'playlists' | 'sets'
     ("tracks", "grid_fix", "TEXT"),                    # §20.15: my fix to its beat grid, JSON {"beats": ±1–3, "ms": ±}
     ("playlists", "locked", "INTEGER NOT NULL DEFAULT 0"),   # §21: my set is complete (no adding, removing, reordering)
@@ -591,6 +595,11 @@ def setup_logging() -> None:
 KEEPERS = ("(SELECT pt.track_id FROM playlist_tracks pt JOIN playlists p ON p.id = pt.playlist_id"
            " WHERE p.kind != 'set' OR coalesce(pt.stars, 0) > 0"
            " OR EXISTS (SELECT 1 FROM settings s WHERE s.key = 'sync:' || p.id AND s.value = 'true'))")
+
+# A DJ set's own audio (thread #100): fetched again as M4A, ~256 kbps where YouTube offers it, once the set is saved.
+# Tried once per sign-in (a 1–3 hour file isn't fetched again every day for a format a DJ set rarely has); not for
+# Mixcloud sets (no M4A there). Not in KEEPERS: no extended-mix check for a set.
+SET_AUDIO = ("(SELECT s.track_id FROM sets s WHERE s.track_id IS NOT NULL AND s.source = 'youtube')")
 
 
 def get_setting(conn: sqlite3.Connection, key: str, default=None):

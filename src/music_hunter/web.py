@@ -14,6 +14,7 @@ import threading
 import time
 from contextlib import asynccontextmanager
 import traceback
+import uuid
 from pathlib import Path
 
 from fastapi import APIRouter, Body, Depends, FastAPI, HTTPException, Request, Response
@@ -98,6 +99,7 @@ async def lifespan(app):
     library.clean_descriptions(conn)                # Spotify's "Playlist · <owner> · N items" isn't a description
     library.ensure_set_folders(conn)                # §21: every set folder has its Liked songs and Liked sets
     library.remove_old_djsets(conn)                 # #116: the DJ sets saved before set folders (once)
+    set_suggest.reenter_removed(conn)               # #100: those from the suggestions go back into them (once)
     worker.start_if_needed()
 
     def resume_sessions():
@@ -1068,6 +1070,7 @@ def suggested_sets(folder_id: int) -> dict:
     songs, best first."""
     conn = db.connect_library()
     _set_folder_or_404(conn, folder_id)
+    set_suggest.run_previews()                         # the sets shown downloaded for a preview (thread #100)
     return set_suggest.suggestions(conn, folder_id)
 
 
@@ -1539,7 +1542,7 @@ def _maintenance() -> None:
                 db.log_event(lib, "pc_wake", reason="sets", problem=analysis.wake())
             if CONFIG["worker"]["mode"] != "remote" and set_suggest.waiting(lib):
                 set_suggest.run_local()
-            set_suggest.run_checks()
+            set_suggest.run_checks()                  # (then the previews of the sets shown, thread #100)
             analysis.wake_for_grids(lib)              # songs in my sets waiting for their beat grids (§20.15)
             # Playlist tracks due for their M4A (SPEC.md §19): the PC only wakes for work.
             if CONFIG["worker"]["mode"] == "remote" and analysis.quality_waiting(lib) \
@@ -1944,9 +1947,17 @@ def worker_cookies_saved(hash: str):
 @app.post("/api/worker/quality/{track_id}", dependencies=[Depends(worker_auth)])
 async def quality_file(track_id: int, request: Request, ext: str, quality: int, lufs: float, peak: float, gain: float,
                        why: str = ""):
-    body = await request.body()
-    if not analysis.quality_receive(db.connect_library(), track_id, body, ext, quality, lufs, peak, gain, why):
-        raise HTTPException(409, "Not wanted any more")
+    # Streamed to a file, not held in memory: a DJ set's M4A is 100–350 MB (thread #100), the Pi has ~1.5 GB free.
+    tmp = path("cache") / f"quality-{track_id}-{uuid.uuid4().hex[:8]}.part"
+    tmp.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with open(tmp, "wb") as f:
+            async for chunk in request.stream():
+                f.write(chunk)
+        if not analysis.quality_receive(db.connect_library(), track_id, tmp, ext, quality, lufs, peak, gain, why):
+            raise HTTPException(409, "Not wanted any more")
+    finally:
+        tmp.unlink(missing_ok=True)
     sync.request()                                    # now it can go to the laptop
     return {"ok": True}
 
