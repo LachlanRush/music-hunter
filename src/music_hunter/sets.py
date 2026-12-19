@@ -88,6 +88,8 @@ _NUMBER = re.compile(r"^(?:#?\d{1,3}[.):]?|\d{1,3}\s*/\s*\d{1,3})\s+")
 _ONLY_NUMBER = re.compile(r"^#?\d{1,3}[.)]?$")
 _BULLET = re.compile(r"^[-–—•*·>►▶|]+\s*")
 _SEP = re.compile(r"\s+[-–—]+\s+|\s+[-–—](?=\S)|(?<=\S)[–—]\s+")
+_SEP_LOOSE = re.compile(r"(?<=\S)-\s+")
+_IS = re.compile(r"^(?:is|=)\s+(?=\S)")         # (lower case: "Is This Love" is a title)
 _WITH = re.compile(r"^(?:w/|with\s+|\+\s*)", re.I)
 _LABEL = re.compile(r"\s*\[([^\]]*)\]\s*$")
 _KEEP_BRACKETS = re.compile(r"^(?:feat|ft|with|prod|vip|remix|edit|mix|bootleg|flip|rework|dub|vocal)\b|"
@@ -122,6 +124,7 @@ def parse_line(text: str) -> Line | None:
             s = s[r.end():]
         s = re.sub(r"^[\s:|.\-–—]+", "", s)
         s = _NUMBER.sub("", s)
+        s = _IS.sub("", s)                         # "2:15 is Make Me Wanna - The Trip" (a reply naming a song)
     else:
         m = _TRAIL_TIME.search(s)
         if m and m.start() > 0:
@@ -143,6 +146,8 @@ def parse_line(text: str) -> Line | None:
     if m := re.search(r"\s*[-–—]+$", s):            # "southstar - (unreleased)": the artist, title unknown
         return Line(start, raw, s[:m.start()].strip(), "", True, together, extra) if m.start() else None
     parts = _SEP.split(s, maxsplit=1)
+    if len(parts) != 2:                            # "unreleased- The Trip": a hyphen with a space after only
+        parts = _SEP_LOOSE.split(s, maxsplit=1)
     if len(parts) != 2:
         if start is not None and _is_unknown(s):
             return Line(start, raw, "", "", True, together, extra)
@@ -235,13 +240,64 @@ def choose(info: dict) -> tuple[str | None, list[Line], dict]:
                                  "uploader": bool(c.get("author_is_uploader"))})
     if best:
         found.append(("comment", best[1], best[2]))
-    for src, lines, details in found:            # in order of preference: the first with enough songs
-        if len(lines) >= CFG["min_lines"]:
-            return src, lines, details
-    if found:
-        src, lines, details = max(found, key=lambda f: len(f[1]))
-        return src, lines, details
-    return None, [], {}
+    pick = next(((src, lines, details) for src, lines, details in found     # in order of preference: the first
+                 if len(lines) >= CFG["min_lines"]), None)                   # with enough songs, else the longest
+    if pick is None and found:
+        pick = max(found, key=lambda f: len(f[1]))
+    if pick is None:
+        return None, [], {}
+    src, lines, details = pick
+    filled = fill_gaps(lines, info)
+    return src, lines, {**details, "gaps_checked": True, **({"filled": filled} if filled else {})}
+
+
+def _named_elsewhere(info: dict) -> list[tuple[Line, int]]:
+    """Every timed song line anywhere in the set's metadata (chapters, description, each comment), with its likes:
+    what other people say was played when."""
+    out = [(ln, 0) for ln in from_chapters(info.get("chapters"))]
+    out += [(ln, 0) for ln in parse(info.get("description") or "")]
+    for c in info.get("comments") or []:
+        out += [(ln, c.get("like_count") or 0) for ln in parse(c.get("text") or "")]
+    return [(ln, likes) for ln, likes in out if ln.start_s is not None and not ln.is_id and ln.artist and ln.title]
+
+
+def fill_gaps(lines: list[Line], info: dict) -> int:
+    """Lines the chosen tracklist leaves unnamed (ID, or "Unreleased - Sam Alfred") take the song another comment (or
+    the description, or chapters) names at about the same time: "37:27 Sam Alfred - No More" (thread #107). A line
+    with an artist only takes a song by that artist. The song most comments name wins, then likes. Returns how many
+    lines were filled (in place; their raw becomes the naming line, so re-reading it gives the same song)."""
+    gaps = [i for i, ln in enumerate(lines) if ln.is_id and ln.start_s is not None]
+    if not gaps:
+        return 0
+    named = _named_elsewhere(info)
+    key = lambda ln: frozenset({names.fold(strip(ln.artist)), names.fold(strip(ln.title))})
+    strip = lambda part: names.strip_versions(part)[0]
+    have = {key(ln) for ln in lines if not ln.is_id}
+    starts = sorted({ln.start_s for ln in lines if ln.start_s is not None})
+    nearest = lambda t: min(starts, key=lambda x: abs(x - t))
+    filled = 0
+    for i in gaps:
+        gap = lines[i]
+        votes: dict[tuple, list] = {}
+        for ln, likes in named:
+            if abs(ln.start_s - gap.start_s) > CFG["fill_within_s"] or nearest(ln.start_s) != gap.start_s:
+                continue                           # (closer to another line's time: that line's song)
+            a, t = names.split_artists(ln.artist), names.split_artists(ln.title)
+            if gap.artist and not _is_unknown(gap.artist) and not (names.split_artists(gap.artist) & (a | t)):
+                continue                           # not by the artist the line names
+            if key(ln) in have:
+                continue                           # a song the tracklist already has elsewhere
+            v = votes.setdefault(key(ln), [0, 0, ln])
+            v[0] += 1
+            v[1] += likes
+        if not votes:
+            continue
+        _, _, best = max(votes.values(), key=lambda v: (v[0], v[1]))
+        extra = {k: v for k, v in best.extra.items()}
+        lines[i] = Line(gap.start_s, best.raw, best.artist, best.title, False, gap.together,
+                        {**extra, "filled_from": gap.raw})
+        filled += 1
+    return filled
 
 
 # --- metadata -------------------------------------------------------------------------------
@@ -512,6 +568,9 @@ def run(conn: sqlite3.Connection, playlist_id: int, progress=None, pasted: str |
                          comments=len(info["comments"]), chapters=len(info["chapters"]))
         s = dict(conn.execute("SELECT * FROM sets WHERE playlist_id = ?", (playlist_id,)).fetchone())
 
+    if pasted is None and _needs_gap_fill(conn, playlist_id, s):
+        report(0, 0, "Reading the comments")
+        refill_gaps(conn, playlist_id, s)
     # Lines read as IDs before the parser knew white labels by catalogue number (thread #91) are looked for now
     for r in conn.execute("SELECT position, raw FROM set_lines WHERE playlist_id = ? AND status = 'id'",
                           (playlist_id,)).fetchall():
@@ -613,6 +672,38 @@ def run(conn: sqlite3.Connection, playlist_id: int, progress=None, pasted: str |
     return out
 
 
+def _needs_gap_fill(conn: sqlite3.Connection, playlist_id: int, s: dict) -> bool:
+    """A set whose tracklist was read before gaps were filled from other comments (thread #107), with timed gaps."""
+    if s["tracklist"] in (None, "none", "pasted") or json.loads(s["info"] or "{}").get("gaps_checked"):
+        return False
+    return conn.execute("SELECT 1 FROM set_lines WHERE playlist_id = ? AND status = 'id' AND start_s IS NOT NULL",
+                        (playlist_id,)).fetchone() is not None
+
+
+def refill_gaps(conn: sqlite3.Connection, playlist_id: int, s: dict) -> int:
+    """Read the set's comments again and name its gaps from them (fill_gaps); filled lines are then looked for."""
+    try:
+        meta = read_info(s["source"], s["url"], comments=True)
+    except Exception as e:  # noqa: BLE001 — not readable now: tried again on the next run
+        db.log_event(conn, "set_gaps_failed", playlist_id=playlist_id, error=str(e)[:200])
+        return 0
+    rows = [dict(r) for r in conn.execute("SELECT * FROM set_lines WHERE playlist_id = ? ORDER BY position",
+                                          (playlist_id,))]
+    lines = [Line(r["start_s"] if not r["estimated"] else None, r["raw"], r["artist"] or "", r["title"] or "",
+                  r["status"] == "id") for r in rows]
+    filled = fill_gaps(lines, meta)
+    with conn:
+        for r, ln in zip(rows, lines):
+            if r["status"] == "id" and not ln.is_id:
+                conn.execute("UPDATE set_lines SET raw = ?, artist = ?, title = ?, status = 'pending', reason = NULL,"
+                             " track_id = NULL, suggestion = NULL WHERE playlist_id = ? AND position = ?",
+                             (ln.raw, ln.artist, ln.title, playlist_id, r["position"]))
+        info = {**json.loads(s["info"] or "{}"), "gaps_checked": True, **({"filled": filled} if filled else {})}
+        conn.execute("UPDATE sets SET info = ? WHERE playlist_id = ?", (json.dumps(info), playlist_id))
+    db.log_event(conn, "set_gaps_filled", playlist_id=playlist_id, filled=filled)
+    return filled
+
+
 def requeue_new_finds(conn: sqlite3.Connection) -> list[int]:
     """At start-up: a set with lines read as IDs that the parser can now look for (white labels by catalogue number,
     thread #91) gets its job run again, so those songs are found without a tap on Try again."""
@@ -629,6 +720,18 @@ def requeue_new_finds(conn: sqlite3.Connection) -> list[int]:
         queued.append(pid)
     if queued:
         db.log_event(conn, "set_white_labels_requeued", playlists=queued)
+    # Sets read before gaps were named from other comments (thread #107): their job reads the comments again (once)
+    gapped = []
+    for r in conn.execute("SELECT * FROM sets").fetchall():
+        pid = r["playlist_id"]
+        if pid in queued or not _needs_gap_fill(conn, pid, dict(r)) or conn.execute(
+                "SELECT 1 FROM jobs WHERE playlist_id = ? AND state IN ('queued', 'running')", (pid,)).fetchone():
+            continue
+        jobs.enqueue(conn, "set", pid)
+        gapped.append(pid)
+    if gapped:
+        db.log_event(conn, "set_gaps_requeued", playlists=gapped)
+        queued += gapped
     # Once: sets with songs not found by name, looked for again with near names (thread #102)
     if not db.get_setting(conn, "set_near_names_requeued"):
         again = []

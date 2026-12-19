@@ -264,17 +264,20 @@ def test_worker_loop_does_one_item(lib, monkeypatch):
 
 
 def test_sets_with_too_many_missing_songs_are_not_suggested(lib, monkeypatch):
-    """Thread #91: Paradise City Festival had 13 of 20 songs on YouTube Music (3 IDs, 4 unreleased)."""
+    """Thread #91: Paradise City Festival had 13 of 20 songs on YouTube Music (3 IDs, 4 unreleased). Songs marked
+    unreleased with a title are looked for all the same (thread #107: many come out later)."""
     setup_mine(lib)
     monkeypatch.setitem(CONFIG["set_suggest"], "min_found", 0.8)
     named = [("X CLUB.", "At Night")] + [(f"N{i}", f"T{i}") for i in range(9)]
     unreleased = [{"start_s": 0.0, "raw": f"Someone - Song {i} [unreleased]", "artist": "Someone",
                    "title": f"Song {i}", "is_id": False} for i in range(4)]
     cases = {
-        "gappy000001": lines(*named) + unreleased + lines(("ID", "ID"), ("ID", "ID")),   # 10 of 16: not searched
+        "gappy000001": lines(*named) + lines(*[("ID", "ID")] * 6),       # 10 of 16: not searched
         "search00002": lines(*named),                                     # 10 named, 3 not on YouTube Music
         "good0000003": lines(("X CLUB.", "At Night"), *[(f"G{i}", f"S{i}") for i in range(9)], ("Late", "One")),
                                                                            # 11 named, 1 not on YouTube Music
+        "unrel000004": lines(("X CLUB.", "At Night"), *[(f"U{i}", f"S{i}") for i in range(9)]) + unreleased[:2],
+                                                                           # unreleased: Song 0 out now, Song 1 not
     }
     for vid, ls in cases.items():
         with lib:
@@ -282,13 +285,14 @@ def test_sets_with_too_many_missing_songs_are_not_suggested(lib, monkeypatch):
         set_suggest.receive_read(lib, vid, {"title": vid, "channel": "Ch", "duration": 3600, "source": "comment",
                                             "details": {}, "lines": ls})
     calls = []
-    find_all(monkeypatch, missing={"T0", "T1", "T2"} | {"One"})
+    find_all(monkeypatch, missing={"T0", "T1", "T2"} | {"One", "Song 1"})
     from music_hunter import sets
     real = sets.find_song
     monkeypatch.setattr(sets, "find_song", lambda *a, **k: calls.append(a[1:3]) or real(*a, **k))
     monkeypatch.setitem(CONFIG["set_suggest"], "min_found", 0.8)
     check_all(lib)
     found = dict(lib.execute("SELECT video_id, found FROM set_candidates"))
-    assert found == {"gappy000001": 10, "search00002": 7, "good0000003": 10}
-    assert not any(t.startswith("Song ") for _, t in calls)              # the gappy one was judged by its text
-    assert [x["video_id"] for x in set_suggest.suggestions(lib, FOLDER['id'])["items"]] == ["good0000003"]
+    assert found == {"gappy000001": 10, "search00002": 7, "good0000003": 10, "unrel000004": 11}
+    assert {t for _, t in calls if t.startswith("Song ")} == {"Song 0", "Song 1"}    # unreleased ones searched too
+    shown_ = {x["video_id"] for x in set_suggest.suggestions(lib, FOLDER['id'])["items"]}
+    assert shown_ == {"good0000003", "unrel000004"}

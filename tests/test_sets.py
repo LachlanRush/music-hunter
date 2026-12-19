@@ -299,3 +299,60 @@ def test_near_names_and_unreleased_titles():
         ln = sets.parse_line(raw)
         assert ln.is_id and ln.extra.get("unreleased") and ln.artist == "Bryson Hill", raw
     assert sets.parse_line("1:00 ID - Unreleased").is_id
+
+
+def test_gaps_named_by_other_comments():
+    """Thread #107: Sam Alfred at Paradise City. The tracklist comment has "37:27 - Unreleased - Sam Alfred" and
+    "33:22 - ID"; other comments name them: "37:27 Sam Alfred - No More [unreleased]", "33:22 keep on dancin' -
+    perpetual motion". "13:45 - unreleased- The Trip" (a hyphen with a space after only) is read too."""
+    src, lines, details = sets.choose(info("o7ZOoZx-xg4"))
+    assert src == "comment" and details["gaps_checked"] and details["filled"] == 2
+    by_time = {ln.start_s: ln for ln in lines}
+    assert {by_time[2247].artist, by_time[2247].title} == {"Sam Alfred", "No More"} and not by_time[2247].is_id
+    assert sets.parse_line(by_time[2247].raw).title == "No More"          # its raw re-reads as the same song
+    assert {by_time[2002].artist, by_time[2002].title} == {"keep on dancin", "perpetual motion"}
+    assert by_time[825].is_id and by_time[825].artist == "The Trip"       # nobody names it: stays unreleased
+    assert by_time[565].is_id and by_time[3031].is_id and by_time[4410].is_id
+    assert sets.parse_line("2:15 is Make Me Wanna (unreleased) - The Trip").artist == "Make Me Wanna"
+
+
+def test_gap_takes_only_the_lines_artist():
+    lines = sets.parse("0:00 A - One\n5:00 Unreleased - Sam Alfred\n10:00 B - Two")
+    meta = {"comments": [{"text": "5:10 Someone Else - Other", "like_count": 50},
+                         {"text": "4:50 Sam Alfred - No More", "like_count": 1},
+                         {"text": "9:40 Sam Alfred - Too Late", "like_count": 9}]}   # nearer 10:00: not this gap
+    assert sets.fill_gaps(lines, meta) == 1
+    assert (lines[1].artist, lines[1].title, lines[1].start_s) == ("Sam Alfred", "No More", 300)
+
+
+def test_saved_set_gaps_filled_once(scratch, monkeypatch):
+    """Thread #107: a set saved before gaps were named from other comments reads its comments again (once, queued at
+    start-up) and looks for the songs they name."""
+    root, conn = scratch
+    meta = {"title": "Paradise", "channel": "Radio", "duration": 900, "thumbnail": None, "chapters": [],
+            "description": "", "comments": [
+                {"text": "0:00 Alpha - One\n5:00 Unreleased - Sam Alfred\n10:00 Gamma - Three", "like_count": 9},
+                {"text": "5:02 Sam Alfred - No More [unreleased]", "like_count": 1}]}
+    reads = []
+    monkeypatch.setattr(sets, "read_info", lambda source, url, comments=True: reads.append(comments) or meta)
+    backend = FakeBackend(root, {"vidSET00000": [vec(0)] * 30, "alpha000001": [vec(0)] * 6,
+                                 "nomore00001": [vec(1)] * 6, "gamma000001": [vec(2)] * 6})
+    monkeypatch.setattr(analysis, "backend", lambda: backend)
+    yt = SearchYT([Item("Alpha", "One", "alpha000001"), Item("Sam Alfred", "No More", "nomore00001"),
+                   Item("Gamma", "Three", "gamma000001")])
+    monkeypatch.setattr("music_hunter.sources.YouTubeMusic", lambda *a, **k: yt)
+    pid = sets.create(conn, "https://www.youtube.com/watch?v=vidSET00000")
+    with conn:
+        conn.execute("UPDATE sets SET title = 'Paradise', tracklist = 'comment' WHERE playlist_id = ?", (pid,))
+    sets.save_lines(conn, pid, sets.parse(meta["comments"][0]["text"]), "comment", {"likes": 9})
+    assert sets.view(conn, pid)["lines"][1]["status"] == "id"
+    assert sets.requeue_new_finds(conn) == [pid]
+    sets.run(conn, pid)
+    ln = sets.view(conn, pid)["lines"][1]
+    assert ln["status"] == "found" and ln["title"] == "No More" and ln["start_s"] == 300 and reads == [True]
+    assert sets.view(conn, pid)["info"]["filled"] == 1
+    with conn:
+        conn.execute("UPDATE jobs SET state = 'done'")
+    assert sets.requeue_new_finds(conn) == []                              # once
+    sets.run(conn, pid)
+    assert reads == [True]

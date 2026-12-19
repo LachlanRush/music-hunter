@@ -550,6 +550,9 @@ default_song_s = 300       # a song's assumed length when nothing follows it (th
 # windows 0.81–0.99 (20 of 24 at 0.90+), the same songs against other windows of the set up to 0.87.
 sound_check = 0.90
 suggest_min = 0.93         # a gap (ID or not found) suggests an analysed song that sounds at least this close
+# A line the chosen tracklist leaves unnamed (ID, "Unreleased - Sam Alfred") takes the song another comment names
+# within this many seconds of its time (and nearer it than any other line's time; thread #107, 2026-12-19).
+fill_within_s = 45
 
 [set_suggest]
 # §20.13 (2026-12-15, thread #78): suggested DJ sets in the Sets tab. YouTube is searched for sets by the artists of my

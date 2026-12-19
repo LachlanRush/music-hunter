@@ -214,13 +214,12 @@ def shown(parts: dict) -> bool:
 # (sets.find_song: searches only, nothing downloaded) before the set is shown; it needs `min_found` of its lines.
 
 def _missing_in_text(lines: list[dict]) -> int:
-    """Lines the tracklist itself says won't be found: IDs, and songs marked unreleased / forthcoming / dub plate."""
-    from . import sets
-
+    """Lines the tracklist itself says can't be found: IDs and songs without a title. (Songs marked unreleased with a
+    title are looked for: many come out after the set; No More did, thread #107.)"""
     n = 0
     for ln in lines:
-        artist, title, is_id, unreleased = _read(ln)
-        if is_id or unreleased or not artist or not title:
+        artist, title, is_id, _ = _read(ln)
+        if is_id or not artist or not title:
             n += 1
     return n
 
@@ -264,8 +263,8 @@ def check_one(lib, yt) -> bool:
         return True
     checked = []
     for ln, hit in zip(ls, before):               # songs found at an earlier check aren't searched again
-        artist, title, is_id, unreleased = _read(ln)
-        if hit is None and not is_id and not unreleased and artist and title:
+        artist, title, is_id, _ = _read(ln)
+        if hit is None and not is_id and artist and title:
             parsed = sets.parse_line(ln.get("raw") or "")
             priority.yield_to_player()
             try:
@@ -660,6 +659,20 @@ def recheck_missed(lib) -> int:
                         ).rowcount
     db.set_setting(lib, "set_near_names_rechecked", True, log=False)
     db.log_event(lib, "set_near_names_rechecked", sets=n)
+    return n
+
+
+def recheck_unreleased(lib) -> int:
+    """Once (thread #107, 2026-12-19): suggestions checked when songs marked unreleased counted as missing unsearched
+    look for those now (many have come out since); songs found before are kept. Returns how many."""
+    if db.get_setting(lib, "set_unreleased_rechecked"):
+        return 0
+    with lib:
+        n = lib.execute("UPDATE set_candidates SET checked_at = NULL WHERE state = 'read' AND checked_at IS NOT NULL"
+                        " AND (lines LIKE '%nreleased%' OR lines LIKE '%orthcoming%' OR lines LIKE '%ub plate%'"
+                        " OR lines LIKE '%ubplate%')").rowcount
+    db.set_setting(lib, "set_unreleased_rechecked", True, log=False)
+    db.log_event(lib, "set_unreleased_rechecked", sets=n)
     return n
 
 
