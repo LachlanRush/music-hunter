@@ -29,6 +29,15 @@ class Song:
     def same_song(self, other: "Song") -> bool:
         return self.title == other.title and bool(self.artists & other.artists)
 
+    def near_song(self, other: "Song") -> bool:
+        """The same song allowing for a hand-written tracklist's slips (thread #102: "Backward Step" for "Backwards
+        Step"): a shared artist, and titles equal once plural s and spaces are ignored, or (8+ letters) one letter
+        apart, not a digit (so "Spaceman 1" isn't "Spaceman 2")."""
+        if not (self.artists & other.artists) or not self.title or not other.title:
+            return False
+        a, b = _loose(self.title), _loose(other.title)
+        return a == b or (min(len(a), len(b)) >= 8 and _one_letter_apart(a, b))
+
 
 def fold(text: str) -> str:
     """Lowercase, strip accents and punctuation, collapse spaces."""
@@ -36,6 +45,26 @@ def fold(text: str) -> str:
     text = "".join(c for c in text if not unicodedata.combining(c)).lower()
     text = re.sub(r"['’`]", "", text)
     return re.sub(r"[^a-z0-9]+", " ", text).strip()
+
+
+def _loose(folded: str) -> str:
+    return "".join(w[:-1] if len(w) > 3 and w.endswith("s") and not w.endswith("ss") else w for w in folded.split())
+
+
+def _one_letter_apart(a: str, b: str) -> bool:
+    """One letter changed, added or dropped (not a digit)."""
+    if abs(len(a) - len(b)) > 1 or a == b:
+        return False
+    i = 0
+    while i < min(len(a), len(b)) and a[i] == b[i]:
+        i += 1
+    if len(a) == len(b):
+        rest_same, changed = a[i + 1:] == b[i + 1:], a[i] + b[i]
+    elif len(a) > len(b):
+        rest_same, changed = a[i + 1:] == b[i:], a[i]
+    else:
+        rest_same, changed = a[i:] == b[i + 1:], b[i]
+    return rest_same and not any(c.isdigit() for c in changed)
 
 
 def _is_label(part: str) -> bool:

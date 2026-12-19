@@ -263,3 +263,39 @@ def test_white_labels_unreleased_and_hints(scratch, monkeypatch):
     with conn:
         conn.execute("UPDATE jobs SET state = 'done'")
     assert sets.requeue_new_finds(conn) == []
+
+
+class SearchYT:
+    """YouTube Music's answers for a query: every item whose artist is named in it (thread #102)."""
+
+    def __init__(self, songs, videos=()):
+        self.songs, self.videos, self.queries = songs, list(videos), []
+
+    def search_songs(self, q):
+        self.queries.append(("songs", q))
+        return [it for it in self.songs if it.artist.split(",")[0].lower() in q.lower()]
+
+    def search_videos(self, q):
+        self.queries.append(("videos", q))
+        return [it for it in self.videos if it.artist.split(",")[0].lower() in q.lower()]
+
+
+def test_near_names_and_unreleased_titles():
+    # "Backward Step - Sam Alfred" (title first, a letter short): found as Backwards Step, its extended mix preferred
+    yt = SearchYT([Item("Sam Alfred", "Backwards Step", "bs000000001"),
+                   Item("Sam Alfred", "Backwards Step (Extended Mix)", "bs000000002"),
+                   Item("Sam Alfred", "Spaceman", "sp000000001"), Item("Sam Alfred", "Spaceman 2", "sp000000002")])
+    ln = sets.parse_line("1:23:10 - Backward Step - Sam Alfred")
+    best, _ = sets.find_song(yt, ln.artist, ln.title)
+    assert best.video_id == "bs000000002"
+    assert sets.find_song(yt, "Sam Alfred", "Space Bear")[0] is None          # a different title isn't taken
+    assert sets.find_song(yt, "Sam Alfred", "Spaceman 3")[0] is None          # nor another number
+    # an exact name wins over a near one, and searches aren't repeated
+    yt = SearchYT([Item("X", "Feel The Pressures", "near0000001"), Item("X", "Feel The Pressure", "same0000001")])
+    assert sets.find_song(yt, "X", "Feel The Pressure")[0].video_id == "same0000001"
+    assert len(yt.queries) == len(set(yt.queries))
+    # "Unreleased - Bryson Hill": the artist's unreleased song, not a song called Unreleased
+    for raw in ("9:25 - Unreleased - Bryson Hill", "9:25 Bryson Hill - (unreleased)", "9:25 Bryson Hill - Unreleased"):
+        ln = sets.parse_line(raw)
+        assert ln.is_id and ln.extra.get("unreleased") and ln.artist == "Bryson Hill", raw
+    assert sets.parse_line("1:00 ID - Unreleased").is_id

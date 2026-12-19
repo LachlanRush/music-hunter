@@ -242,16 +242,18 @@ def check_one(lib, yt) -> bool:
 
     k = known(lib)
     best = None
-    for r in lib.execute("SELECT video_id, lines FROM set_candidates WHERE state = 'read' AND checked_at IS NULL"):
+    for r in lib.execute("SELECT video_id, lines, checked FROM set_candidates WHERE state = 'read'"
+                         " AND checked_at IS NULL"):
         ls = json.loads(r["lines"] or "[]")
         parts = score(k, ls)
         if shown(parts):
             key = (parts["songs"], parts["rest"], parts["artists"])
             if best is None or key > best[0]:
-                best = (key, r["video_id"], ls)
+                best = (key, r["video_id"], ls, json.loads(r["checked"] or "null"))
     if best is None:
         return False
-    _, video_id, ls = best
+    _, video_id, ls, before = best
+    before = before if isinstance(before, list) and len(before) == len(ls) else [None] * len(ls)
     total = len(ls)
     gaps = _missing_in_text(ls)
     if total == 0 or (total - gaps) / total < CFG["min_found"]:   # too many IDs and unreleased songs to bother
@@ -261,10 +263,9 @@ def check_one(lib, yt) -> bool:
         db.log_event(lib, "set_checked", video_id=video_id, found=total - gaps, total=total, searched=False)
         return True
     checked = []
-    for ln in ls:
-        hit = None
+    for ln, hit in zip(ls, before):               # songs found at an earlier check aren't searched again
         artist, title, is_id, unreleased = _read(ln)
-        if not is_id and not unreleased and artist and title:
+        if hit is None and not is_id and not unreleased and artist and title:
             parsed = sets.parse_line(ln.get("raw") or "")
             priority.yield_to_player()
             try:
@@ -647,6 +648,19 @@ def set_deleted(lib, key: str) -> None:
     with lib:
         lib.execute("UPDATE set_candidates SET state = 'dismissed', playlist_id = NULL WHERE video_id = ?"
                     " AND state = 'added'", (key,))
+
+
+def recheck_missed(lib) -> int:
+    """Once (thread #102, 2026-12-19): suggestions checked before near names were accepted ("Backward Step" for
+    "Backwards Step") look again for the songs they missed (only those; songs found are kept). Returns how many."""
+    if db.get_setting(lib, "set_near_names_rechecked"):
+        return 0
+    with lib:
+        n = lib.execute("UPDATE set_candidates SET checked_at = NULL WHERE state = 'read' AND checked LIKE '%null%'"
+                        ).rowcount
+    db.set_setting(lib, "set_near_names_rechecked", True, log=False)
+    db.log_event(lib, "set_near_names_rechecked", sets=n)
+    return n
 
 
 def reenter_removed(lib) -> int:

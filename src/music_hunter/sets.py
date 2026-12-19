@@ -93,6 +93,7 @@ _LABEL = re.compile(r"\s*\[([^\]]*)\]\s*$")
 _KEEP_BRACKETS = re.compile(r"^(?:feat|ft|with|prod|vip|remix|edit|mix|bootleg|flip|rework|dub|vocal)\b|"
                             r"\b(?:remix|edit|mix|bootleg|flip|rework|dub|vip)$", re.I)
 _UNRELEASED = re.compile(r"\s*[(\[]\s*(?:unreleased|forthcoming|out soon|tba|tbc|clip|dub ?plate)[^)\]]*[)\]]", re.I)
+_UNRELEASED_WORD = re.compile(r"\s*[(\[]?\s*(?:unreleased|forthcoming|dub ?plate)\s*[)\]]?\s*", re.I)
 _UNKNOWN = {"id", "ids", "unknown", "tba", "tbc", ""}
 
 
@@ -148,6 +149,11 @@ def parse_line(text: str) -> Line | None:
         return None
     artist, title = (p.strip(" \"'“”") for p in parts)
     title = _UNRELEASED.sub("", title).strip()
+    # "Unreleased - Bryson Hill" (either way round): the artist's unreleased song, title unknown (thread #102)
+    for word, other in ((title, artist), (artist, title)):
+        if _UNRELEASED_WORD.fullmatch(word) and other and not _is_unknown(other):
+            extra["unreleased"] = True
+            return Line(start, raw, other, "", True, together, extra)
     is_id = _is_unknown(artist) or _is_unknown(title)
     # A white label: "Unknown - Untitled A [STE001]" is a real record, found by its catalogue number (thread #91)
     if _anonymous(artist) and not _is_unknown(title) and names._CATALOGUE.match(extra.get("label", "")):
@@ -266,6 +272,9 @@ def read_info(source: str, url: str, comments: bool = True, proxy: str | None = 
 
 # --- finding songs --------------------------------------------------------------------------
 
+NOT_ON_YTM = "not on YouTube Music"
+
+
 def find_song(yt, artist: str, title: str, catalogue: str | None = None):
     """The song on YouTube Music by name, without a length check (songs in a mix are cut short): an extended version
     when there is one. Tries "Artist - Title" and, failing that, the other way round (some lists are "Title - Artist").
@@ -273,20 +282,28 @@ def find_song(yt, artist: str, title: str, catalogue: str | None = None):
     Returns (Item, None) or (None, reason)."""
     if catalogue and _anonymous(artist or ""):
         return _find_white_label(yt, title, catalogue)
+    searches: dict[tuple[str, str], list] = {}
+
+    def search(kind: str, query: str) -> list:
+        if (kind, query) not in searches:
+            found = yt.search_songs(query) if kind == "songs" else yt.search_videos(query)
+            searches[kind, query] = [r for r in found if r.video_id]
+        return searches[kind, query]
+
+    tries = []
     for a, t in ((artist, title), (title, artist)):
         target = names.song(a, t)
-        if not target.title or not target.artists:
-            continue
-        clean = names.strip_versions(t)[0]
-        query = f"{a} {clean}"
-        same = [r for r in yt.search_songs(query) if names.song(r.artist, r.title).same_song(target)]
-        if not same:
-            same = [r for r in yt.search_videos(query)
-                    if r.video_id and names.song(r.artist, r.title).same_song(target)]
-        if same:
-            ext = [r for r in same if names.song(r.artist, r.title).is_extended]
-            return (ext or same)[0], None
-    return None, "not on YouTube Music under this artist and title"
+        if target.title and target.artists:
+            tries.append((target, f"{a} {names.strip_versions(t)[0]}"))
+    # Exact names first, both ways round; then near names (a hand-written list's slips, thread #102)
+    for match in ("same_song", "near_song"):
+        for target, query in tries:
+            for kind in ("songs", "videos"):
+                same = [r for r in search(kind, query) if getattr(names.song(r.artist, r.title), match)(target)]
+                if same:
+                    ext = [r for r in same if names.song(r.artist, r.title).is_extended]
+                    return (ext or same)[0], None
+    return None, f"{NOT_ON_YTM} under this artist and title"
 
 
 def _find_white_label(yt, title: str, catalogue: str):
@@ -503,6 +520,14 @@ def run(conn: sqlite3.Connection, playlist_id: int, progress=None, pasted: str |
             with conn:
                 conn.execute("UPDATE set_lines SET status = 'pending', artist = ?, title = ? WHERE playlist_id = ?"
                              " AND position = ?", (again.artist, again.title, playlist_id, r["position"]))
+    # Lines not found by name are looked for again (near names, thread #102); ones now read as unreleased become IDs
+    for r in conn.execute("SELECT position, raw, reason FROM set_lines WHERE playlist_id = ? AND status = 'not_found'",
+                          (playlist_id,)).fetchall():
+        again = parse_line(r["raw"])
+        if again is not None and again.is_id:
+            _line(conn, playlist_id, r["position"], "id", None)
+        elif (r["reason"] or "").startswith(NOT_ON_YTM):
+            _line(conn, playlist_id, r["position"], "pending", None)
     pending = [dict(r) for r in conn.execute("SELECT * FROM set_lines WHERE playlist_id = ? AND status = 'pending'"
                                              " ORDER BY position", (playlist_id,))]
     total = len(pending) + 1
@@ -604,6 +629,20 @@ def requeue_new_finds(conn: sqlite3.Connection) -> list[int]:
         queued.append(pid)
     if queued:
         db.log_event(conn, "set_white_labels_requeued", playlists=queued)
+    # Once: sets with songs not found by name, looked for again with near names (thread #102)
+    if not db.get_setting(conn, "set_near_names_requeued"):
+        again = []
+        for pid in [r[0] for r in conn.execute(
+                "SELECT DISTINCT l.playlist_id FROM set_lines l JOIN sets s ON s.playlist_id = l.playlist_id"
+                " WHERE l.status = 'not_found' AND l.reason LIKE ?", (NOT_ON_YTM + "%",))]:
+            if pid in queued or conn.execute("SELECT 1 FROM jobs WHERE playlist_id = ? AND state IN"
+                                             " ('queued', 'running')", (pid,)).fetchone():
+                continue
+            jobs.enqueue(conn, "set", pid)
+            again.append(pid)
+        db.set_setting(conn, "set_near_names_requeued", True, log=False)
+        db.log_event(conn, "set_near_names_requeued", playlists=again)
+        queued += again
     return queued
 
 

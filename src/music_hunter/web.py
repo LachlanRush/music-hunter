@@ -100,6 +100,7 @@ async def lifespan(app):
     library.ensure_set_folders(conn)                # §21: every set folder has its Liked songs and Liked sets
     library.remove_old_djsets(conn)                 # #116: the DJ sets saved before set folders (once)
     set_suggest.reenter_removed(conn)               # #100: those from the suggestions go back into them (once)
+    set_suggest.recheck_missed(conn)                # #102: near names ("Backward Step"): missed songs looked for again (once)
     worker.start_if_needed()
 
     def resume_sessions():
