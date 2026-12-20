@@ -156,6 +156,64 @@ def phrases(y: np.ndarray, sr: int, downbeats: list[float], phrase_bars: int = 8
     return i0 + drop_bar, agree
 
 
+def end_phrases(y: np.ndarray, sr: int, downbeats: list[float], phrase_bars: int = 8,
+                window: int = 48) -> tuple[int, int | None] | None:
+    """Where the music ends, when the end of the track shows its own phrases, and where those phrases begin
+    (2026-12-20): a few songs put 2 or 4 extra bars in mid-song (Can't Wait On You's break, 234's), so their later
+    phrases sit off those counted from the start, and marks counted back from the end belong on the end's own phrase
+    lines, back to the extra bars only.
+
+    The music ends after the last bar still near the track's usual level, less a last hit dying away. Its line counts
+    only if the changes over the `window` bars before it (each beat of each bar against the bar before: fills and new
+    parts) fall mostly on bars that line up with it, or in the bar before those (the fills ending a phrase): a short
+    tail after the last phrase (Trentino's 4 bars) or a fade doesn't. The end's phrases then reach back to the line
+    (`split`) before which the changes line up better with other phrases (the start's); None: the whole track's
+    changes line up with the end's. Returns (end, split) as bar indices (end can be one past the last bar), or None."""
+    import librosa
+
+    if sr != SR:
+        y = librosa.resample(y, orig_sr=sr, target_sr=SR)
+    dur = len(y) / SR
+    idx = [i for i, t in enumerate(downbeats) if 0 <= t < dur]
+    if len(idx) < window + 2 * phrase_bars:
+        return None
+    i0, keep = idx[0], list(downbeats[idx[0]:idx[-1] + 1])
+    low, full, _ = _bands(y, SR)
+    beat = float(np.median(np.diff(keep))) / 4
+    beats = np.concatenate([[b + k * beat for k in range(4)] for b in keep])
+    fps = SR / HOP
+    lo = np.log(_per(low, beats, fps) + 1e-9).reshape(-1, 4)
+    fu = np.log(_per(full, beats, fps) + 1e-9).reshape(-1, 4)
+    level = fu.mean(1)
+    loud = np.flatnonzero(level > np.median(level) - 2.5)
+    if len(loud) == 0:
+        return None
+    end = int(loud[-1]) + 1
+    while end >= 2 and level[end - 1] < level[end - 2] - 1.0:   # (the last hit dying away: not a bar of music)
+        end -= 1
+    if end - window < phrase_bars:
+        return None
+    x = np.concatenate([lo, fu], 1)
+    change = np.r_[0, np.abs(np.diff(x, axis=0)).sum(1)][:end]
+    bar = np.arange(end)
+    on = lambda k: ((bar - k) % phrase_bars == 0) | ((bar - k) % phrase_bars == phrase_bars - 1)   # line or its fill
+    r = end % phrase_bars
+    tail = slice(end - window, end)
+    share = np.array([change[tail][on(k)[tail]].sum() for k in range(phrase_bars)]) / (change[tail].sum() or 1.0)
+    if share[r] < 0.5 or share[r] < share.max():
+        return None
+    # the end's phrases reach back to `split`: before it, the changes line up best with some other phrases
+    # (a quarter more of the changes on phrases than with the end's all through: on the Untitled set's 21 songs the
+    # three with bars added gained 93–150 %, the others at most 1 %, from their first bars)
+    best, split = 1.25 * change[on(r)].sum(), None
+    for line in range(r + phrase_bars, end - window + 1, phrase_bars):
+        before = max(change[:line][on(k)[:line]].sum() for k in range(phrase_bars) if k != r)
+        score = before + change[line:][on(r)[line:]].sum()
+        if score > best:
+            best, split = score, line
+    return i0 + end, (i0 + split if split is not None else None)
+
+
 def analyse(y: np.ndarray, sr: int, bpm_hint: float | None = None, phrase_bars: int = 8) -> Grid | None:
     import librosa
 

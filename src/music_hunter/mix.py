@@ -53,19 +53,26 @@ def load_fix(raw: str | None) -> dict:
 
 def grid_of(t) -> dict | None:
     """A song's bars: {bpm, bars: [start of each bar, s, in the song's own audio], anchor (a bar that starts an
-    8-bar phrase), source ('rekordbox' | 'ours'), fix}. None until a grid is known."""
+    8-bar phrase), end (the line where the music ends on the end's own phrases, grid.end_phrases; None: not found,
+    the start's phrases go on to the end), split (where the end's phrases begin; None: the whole song), source
+    ('rekordbox' | 'ours'), fix}. None until a grid is known."""
     from . import rekordbox
 
     dur = float(t["duration_s"] or 0)
     fix = load_fix(t["grid_fix"])
     rb = json.loads(t["rb_grid"]) if t["rb_grid"] else None
     ours = json.loads(t["grid"]) if t["grid"] else None
-    anchor_t, phrase = None, "ours"
+    anchor_t, phrase, ends_t = None, "ours", {}
     if rb and rekordbox.valid(rb, t["file_path"]):
         shift = rekordbox.shift_of(rb)
         bars = [b - shift for b in rekordbox.downbeats(rb, dur)]
         bpm = float(np.median([m[1] for m in rb["markers"]]))
         source = "rekordbox"
+        if ours and ours.get("rb") == rekordbox.key(rb) and bars:       # (grid.end_phrases, on these bars)
+            for k in ("end", "split"):
+                if ours.get(f"{k}_bar") is not None:
+                    i = int(ours[f"{k}_bar"])
+                    ends_t[k] = bars[i] if i < len(bars) else bars[-1] + (i - len(bars) + 1) * 240.0 / bpm
         if rb.get("phrase") is not None:                 # my cues' 8-bar spacing (2026-12-20)
             anchor_t = float(rb["phrase"]) - shift
             phrase = "cues"
@@ -105,10 +112,15 @@ def grid_of(t) -> dict | None:
     bars = [b for b in bars if b >= -0.02]
     if anchor_t is not None:
         anchor_t += shift
+    at = {}
+    for k, x in ends_t.items():                       # (on the bars as moved; the end can be one past the last)
+        x += shift
+        at[k] = (min(range(len(bars)), key=lambda i: abs(bars[i] - x)) if x < bars[-1] + bar / 2
+                 else len(bars) - 1 + round((x - bars[-1]) / bar))
     # (the bar nearest the phrase line, counted along the bars: Rekordbox's can skip a beat mid-song)
     anchor = min(range(len(bars)), key=lambda i: abs(bars[i] - anchor_t)) % 8 if anchor_t is not None and bars else 0
-    return {"bpm": round(float(bpm), 4), "bars": [round(max(0.0, float(b)), 4) for b in bars], "anchor": anchor, "source": source,
-            "phrase": phrase, "fix": fix}
+    return {"bpm": round(float(bpm), 4), "bars": [round(max(0.0, float(b)), 4) for b in bars], "anchor": anchor,
+            "end": at.get("end"), "split": at.get("split"), "source": source, "phrase": phrase, "fix": fix}
 
 
 def _at_bar(g: dict, i: int) -> float:
@@ -118,6 +130,16 @@ def _at_bar(g: dict, i: int) -> float:
         return bars[i]
     bar = 240.0 / g["bpm"]
     return bars[-1] + (i - len(bars) + 1) * bar if i >= len(bars) else bars[0] + i * bar
+
+
+def music_end(g: dict, duration: float) -> int:
+    """The phrase line where a song's music ends: the one found on its end's own phrases (grid.end_phrases: a song with
+    bars added mid-song), else the last 8-bar line counted from its start before the end of its last whole bar."""
+    end = last_bar(g, duration) + 1
+    if g.get("end") is not None and 0 < g["end"] <= end:
+        return int(g["end"])
+    k = g["anchor"] % 8
+    return k + 8 * ((end - k) // 8)
 
 
 def last_bar(g: dict, duration: float) -> int:
@@ -130,12 +152,11 @@ def last_bar(g: dict, duration: float) -> int:
 # --- transitions ------------------------------------------------------------------------------------------------------
 
 def auto(ga: dict, dur_a: float, gb: dict, bars: int | None = None) -> dict:
-    """The automatic transition: the overlap ends on the last 8-bar phrase line before A's music ends (its outro), and
-    B comes in at its first phrase line, `bars` bars before that."""
+    """The automatic transition: the overlap ends where A's music ends, on its end's phrases (music_end), and B comes in
+    at its first phrase line, `bars` bars before that."""
     bars = bars or _bars_default()
-    end = last_bar(ga, dur_a) + 1                     # the overlap's end: at most the end of A's last whole bar
-    k = ga["anchor"] % 8
-    e = k + 8 * ((end - k) // 8)
+    e = music_end(ga, dur_a)
+    end = last_bar(ga, dur_a) + 1
     if e - bars < 0:
         e = min(end, bars)
     a_out = max(0, e - bars)

@@ -240,3 +240,63 @@ def test_rekordbox_marks_from_both_ends():
     assert rekordbox.ends(g, 242.0) == [19, 35, 51, 67, 83, 99]
     # a song shorter than 16 bars gets none
     assert rekordbox.ends({**g, "anchor": 0}, 30.0) == []
+
+
+def _club(n_bars: int, fills: set, quiet: set = frozenset(), sr: int = 22050) -> np.ndarray:
+    """A made-up club track at 120 BPM (a bar = 2 s): a kick on every beat and hats off the beat; a fill (snare-ish
+    noise for the last two beats, no kick) in the bars in `fills`; the bars in `quiet` a soft pad only; then the last
+    kick dying away and silence."""
+    rng = np.random.default_rng(7)
+    beat = sr // 2
+    t = np.arange(beat) / sr
+    kick = np.sin(2 * np.pi * 55 * t) * np.exp(-t / 0.12)
+    hat = np.r_[np.zeros(beat // 2), rng.normal(0, 0.08, beat - beat // 2) * np.exp(-np.arange(beat - beat // 2) / 800)]
+    snare = rng.normal(0, 0.4, beat) * np.exp(-t / 0.15)
+    pad = 0.05 * np.sin(2 * np.pi * 440 * np.arange(4 * beat) / sr)
+    out = []
+    for b in range(n_bars):
+        if b in quiet:
+            out.append(pad)
+            continue
+        for k in range(4):
+            out.append(snare + hat if b in fills and k >= 2 else kick + hat)
+    out += [kick, np.zeros(4 * beat * 2)]
+    return np.concatenate(out).astype(np.float32)
+
+
+def test_end_line_on_the_ends_own_phrases():
+    """2026-12-20: Can't Wait On You has 4 bars added mid-song, so its later phrases (fills, the end) sit 4 bars off
+    those counted from the start: the end is found on its own phrases, and marks count back from there."""
+    from music_hunter import grid
+    beats = [2.0 * i for i in range(160)]
+    # 12 phrases, a 4-bar break (96–99), 6 more phrases ending on bar 148
+    fills = {b for b in range(7, 96, 8)} | {b for b in range(107, 148, 8)}
+    y = _club(148, fills, quiet=set(range(96, 100)))
+    assert grid.end_phrases(y, 22050, beats) == (148, 100)          # its phrases from the break's end
+    # the same with 4 more bars after the last phrase (Trentino's tail): the end isn't on the phrases, so not taken
+    assert grid.end_phrases(_club(152, fills, quiet=set(range(96, 100))), 22050, beats) is None
+    # no bars added: the end found is on the start's phrases, all the way through
+    assert grid.end_phrases(_club(144, {b for b in range(7, 144, 8)}), 22050, beats) == (144, None)
+
+
+def test_marks_and_transition_follow_the_found_end(scratch, monkeypatch):
+    """The end found (the grid's end_bar, on Rekordbox's bars) sets the marks counted back from the end and where an
+    automatic transition's overlap ends; without one, the start's phrases go on to the end."""
+    from music_hunter import rekordbox
+    _, conn = scratch
+    rb = {"markers": [[0.048, 120.0, 1]], "source": "library/x.webm", "shift": 0.048, "duration": 300.0}
+    ours = {"v": analysis.GRID_VERSION, "rb": rekordbox.key(rb), "anchor_bar": 8, "phrase_bars": 8, "agreement": 0.5,
+            "end_bar": 132, "split_bar": 100}                     # 4 bars added in 96–99
+    with conn:
+        t = conn.execute("INSERT INTO tracks (artist, title, duration_s, bpm, file_path, origin, grid, rb_grid)"
+                         " VALUES ('A', 'x', 300, 120, 'library/x.webm', 'library', ?, ?)",
+                         (json.dumps(ours), json.dumps(rb))).lastrowid
+    g = mix.grid_of(mix._track(conn, t))
+    assert g["source"] == "rekordbox" and g["anchor"] == 0 and g["end"] == 132 and g["split"] == 100
+    assert mix.music_end(g, 300.0) == 132                          # (the start's count would end on bar 144)
+    # the start's count up to the added bars (bar 96 is one of them), the end's from 100
+    assert rekordbox.ends(g, 300.0) == [16, 32, 48, 64, 80, 100, 116]
+    assert rekordbox.ends({**g, "split": None}, 300.0) == [16, 32, 48, 64, 80, 84, 100, 116]
+    assert mix.auto(g, 300.0, g, 16)["a_out_bar"] == 116
+    assert mix.music_end({**g, "end": None}, 300.0) == 144
+    assert rekordbox.ends({**g, "end": 144, "split": 8}, 300.0) == [16, 32, 48, 64, 80, 96, 112, 128]   # on the start's

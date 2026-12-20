@@ -739,14 +739,18 @@ def _grid_one(http, base: str, local) -> float:
             raise RuntimeError(f"audio {a.status_code if a is not None else '-'}")
         f.write_bytes(a.content)
         if item.get("downbeats"):                      # Rekordbox's bars: only the phrases to find
-            from .grid import phrases
+            from .grid import end_phrases, phrases
             with Local.gpu:
-                ph = phrases(audio_mod.decode(f, SR), SR, item["downbeats"])
+                y = audio_mod.decode(f, SR)
+                ph = phrases(y, SR, item["downbeats"])
+                end, split = (end_phrases(y, SR, item["downbeats"]) if ph is not None else None) or (None, None)
             out = None if ph is None else {"v": GRID_VERSION, "rb": item["rb"], "anchor_bar": ph[0],
-                                           "phrase_bars": 8, "agreement": round(ph[1], 3)}
+                                           "phrase_bars": 8, "agreement": round(ph[1], 3), "end_bar": end,
+                                           "split_bar": split}
             _post(http, f"{base}/grid/{item['track_id']}", json={"grid": out})
             print(f"  phrases for song {item['track_id']} on Rekordbox's grid: "
-                  + (f"drop at bar {ph[0]}" if ph else "none"), flush=True)
+                  + (f"drop at bar {ph[0]}, music ends on bar {end} (its phrases from bar {split})" if ph else "none"),
+                  flush=True)
             return 0
         with Local.gpu:                                # (shares the CPU-heavy turn with the analysis)
             g = analyse(audio_mod.decode(f, SR), SR, item.get("bpm"))
@@ -1071,8 +1075,9 @@ def quality_receive(lib, track_id: int, body: bytes | Path, ext: str, quality: i
     return True
 
 
-GRID_VERSION = 5   # grids worked out before this are done again (2: tempo read at the playlist's tempo; 4: 3:2 tempo check;
-#                    5: bar 1 on the first beat the low end comes in on, whole BPM taken more readily — 2026-12-20)
+GRID_VERSION = 6   # grids worked out before this are done again (2: tempo read at the playlist's tempo; 4: 3:2 tempo check;
+#                    5: bar 1 on the first beat the low end comes in on, whole BPM taken more readily; 6: where the
+#                    music ends, on the end's own phrases (grid.end_phrases) — 2026-12-20)
 
 
 def phrase_marks() -> bool:

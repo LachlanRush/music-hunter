@@ -256,16 +256,23 @@ def marks(rb: dict, g: dict | None, duration: float, rate: float = 1.0, lead: fl
 def ends(g: dict, duration: float) -> list[int]:
     """The bars that get a memory cue (2026-12-20, my choice): every [grid] cue_bars bars counted from the song's first
     phrase line and back from its last, [grid] cues_each_end each side, neither of those two lines marked. The last is
-    the last 8-bar phrase line before the music ends, as for a transition (mix.auto); counted back from it, a cue that
-    would fall on or before the start's last one is left out. Rekordbox keeps 10 memory cues a song, loops included
-    (2026-12-20: 28 written, 10 imported), shows no names on the waveform and drops their colours."""
+    where the music ends, on the end's own phrases when they're off the start's (mix.music_end, as for a transition);
+    counted back from it, a cue that would fall on or before the start's last one is left out. When the end's phrases
+    are off the start's (bars added mid-song: grid.end_phrases), they're counted back only to where they begin
+    (`split`), and the start's go on before that, less a line in the 8 bars before it (the added bars).
+    Rekordbox keeps 10 memory cues a song, loops included (2026-12-20: 28 written, 10 imported), shows no names on the
+    waveform and drops their colours."""
     from . import mix
 
     cfg = CONFIG.get("grid", {})
     step, each = int(cfg.get("cue_bars", 16)), int(cfg.get("cues_each_end", 5))
     first = g["anchor"] % 8
-    end = mix.last_bar(g, duration) + 1
-    last = first + 8 * ((end - first) // 8)
+    last = mix.music_end(g, duration)
+    split = g.get("split")
+    if split is not None and (last - first) % 8 and first < split < last:
+        lines = list(range(first + step, split - 7, step)) + list(range(last - step, split - 1, -step))[::-1]
+        head = lines[:each]
+        return head + [i for i in lines[-each:] if i > (head[-1] if head else first)]
     head = [i for i in (first + step * n for n in range(1, each + 1)) if i < last]
     tail = [i for i in (last - step * n for n in range(each, 0, -1)) if i > (head[-1] if head else first)]
     return head + tail
