@@ -2095,6 +2095,19 @@ def admin_syncthing(body: dict = Body(...)):
     return {"ok": True}
 
 
+@app.get("/api/admin/share-file", dependencies=[Depends(read_auth)])
+def admin_share_file_state(name: str) -> dict:
+    """Whether a file sent into "From the PC" has reached the laptop (the Pi's Syncthing, asked now)."""
+    rel = f"From the PC/{Path(name).name}"
+    sync.Laptop._fetch(db.get_setting(db.connect_library(), "syncthing_api_key") or "")
+    c = sync.Laptop.cache
+    if not c:
+        return {"file": rel, "on_pi": (Path(sync.CFG["folder"]) / rel).exists(), "laptop": None}
+    full = f"{c['prefix']}/{rel}" if c["prefix"] else rel
+    return {"file": rel, "on_pi": full in c["index"], "connected": c["connected"],
+            "laptop_has_it": full in c["index"] and full not in c["need"]}
+
+
 @app.post("/api/admin/share-file", dependencies=[Depends(worker_auth)])
 async def admin_share_file(request: Request, name: str):
     """A file sent from the PC into the Songs share's "From the PC" folder, so it reaches the laptop with the songs
