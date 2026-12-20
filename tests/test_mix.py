@@ -280,13 +280,13 @@ def test_end_line_on_the_ends_own_phrases():
 
 
 def test_marks_and_transition_follow_the_found_end(scratch, monkeypatch):
-    """The end found (the grid's end_bar, on Rekordbox's bars) sets the marks counted back from the end and where an
-    automatic transition's overlap ends; without one, the start's phrases go on to the end."""
+    """The end found (the grid's end_s and split_s: times, put on Rekordbox's bars) sets the marks counted back from
+    the end and where an automatic transition's overlap ends; without one, the start's phrases go on to the end."""
     from music_hunter import rekordbox
     _, conn = scratch
     rb = {"markers": [[0.048, 120.0, 1]], "source": "library/x.webm", "shift": 0.048, "duration": 300.0}
     ours = {"v": analysis.GRID_VERSION, "rb": rekordbox.key(rb), "anchor_bar": 8, "phrase_bars": 8, "agreement": 0.5,
-            "end_bar": 132, "split_bar": 100}                     # 4 bars added in 96–99
+            "end_s": 264.0, "split_s": 200.0}                     # bars 132 and 100 (2 s a bar); 4 added in 96–99
     with conn:
         t = conn.execute("INSERT INTO tracks (artist, title, duration_s, bpm, file_path, origin, grid, rb_grid)"
                          " VALUES ('A', 'x', 300, 120, 'library/x.webm', 'library', ?, ?)",

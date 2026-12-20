@@ -62,17 +62,13 @@ def grid_of(t) -> dict | None:
     fix = load_fix(t["grid_fix"])
     rb = json.loads(t["rb_grid"]) if t["rb_grid"] else None
     ours = json.loads(t["grid"]) if t["grid"] else None
-    anchor_t, phrase, ends_t = None, "ours", {}
+    anchor_t, phrase = None, "ours"
+    ends_t = {k: float(ours[f"{k}_s"]) for k in ("end", "split") if ours and ours.get(f"{k}_s") is not None}
     if rb and rekordbox.valid(rb, t["file_path"]):
         shift = rekordbox.shift_of(rb)
         bars = [b - shift for b in rekordbox.downbeats(rb, dur)]
         bpm = float(np.median([m[1] for m in rb["markers"]]))
         source = "rekordbox"
-        if ours and ours.get("rb") == rekordbox.key(rb) and bars:       # (grid.end_phrases, on these bars)
-            for k in ("end", "split"):
-                if ours.get(f"{k}_bar") is not None:
-                    i = int(ours[f"{k}_bar"])
-                    ends_t[k] = bars[i] if i < len(bars) else bars[-1] + (i - len(bars) + 1) * 240.0 / bpm
         if rb.get("phrase") is not None:                 # my cues' 8-bar spacing (2026-12-20)
             anchor_t = float(rb["phrase"]) - shift
             phrase = "cues"

@@ -716,6 +716,25 @@ def _lane_loop(lane: dict, server: str, base: str, http, local, once: bool, shar
         worked()
 
 
+def _ends(y, downbeats: list[float]) -> dict:
+    """Where the music ends on the end's own phrases and where those begin (grid.end_phrases), as times in the song's
+    audio ({end_s, split_s}; {} when not found): times, so they sit on whichever bars the app goes by."""
+    from .grid import SR, end_phrases
+
+    found = end_phrases(y, SR, downbeats)
+    if found is None:
+        return {}
+    bar = float(np.median(np.diff(downbeats)))
+    at = lambda i: round(float(downbeats[i] if i < len(downbeats) else downbeats[-1] + (i - len(downbeats) + 1) * bar), 3)
+    return {"end_s": at(found[0]), "split_s": at(found[1]) if found[1] is not None else None}
+
+
+def _said(ends: dict) -> str:
+    if not ends:
+        return ""
+    return f", music ends at {ends['end_s']:.1f} s" + (f" (its phrases from {ends['split_s']:.1f} s)" if ends["split_s"] else "")
+
+
 def _grid_one(http, base: str, local) -> float:
     """Work out one playlist song's beat grid from the Pi's copy of it. Returns seconds to wait before asking again."""
     from . import audio as audio_mod
@@ -739,26 +758,27 @@ def _grid_one(http, base: str, local) -> float:
             raise RuntimeError(f"audio {a.status_code if a is not None else '-'}")
         f.write_bytes(a.content)
         if item.get("downbeats"):                      # Rekordbox's bars: only the phrases to find
-            from .grid import end_phrases, phrases
+            from .grid import phrases
             with Local.gpu:
                 y = audio_mod.decode(f, SR)
                 ph = phrases(y, SR, item["downbeats"])
-                end, split = (end_phrases(y, SR, item["downbeats"]) if ph is not None else None) or (None, None)
+                ends = _ends(y, item["downbeats"]) if ph is not None else {}
             out = None if ph is None else {"v": GRID_VERSION, "rb": item["rb"], "anchor_bar": ph[0],
-                                           "phrase_bars": 8, "agreement": round(ph[1], 3), "end_bar": end,
-                                           "split_bar": split}
+                                           "phrase_bars": 8, "agreement": round(ph[1], 3), **ends}
             _post(http, f"{base}/grid/{item['track_id']}", json={"grid": out})
             print(f"  phrases for song {item['track_id']} on Rekordbox's grid: "
-                  + (f"drop at bar {ph[0]}, music ends on bar {end} (its phrases from bar {split})" if ph else "none"),
-                  flush=True)
+                  + (f"drop at bar {ph[0]}{_said(ends)}" if ph else "none"), flush=True)
             return 0
         with Local.gpu:                                # (shares the CPU-heavy turn with the analysis)
-            g = analyse(audio_mod.decode(f, SR), SR, item.get("bpm"))
+            y = audio_mod.decode(f, SR)
+            g = analyse(y, SR, item.get("bpm"))
+            ends = _ends(y, list(np.arange(g.first_beat, len(y) / SR, 240.0 / g.bpm))) if g is not None else {}
         out = None if g is None else {"v": GRID_VERSION, "bpm": round(g.bpm, 4), "first_beat": round(g.first_beat, 4),
                                       "drop": round(g.drop, 3), "phrase_bars": g.phrase_bars,
-                                      "agreement": round(g.agreement, 3)}
+                                      "agreement": round(g.agreement, 3), **ends}
         _post(http, f"{base}/grid/{item['track_id']}", json={"grid": out})
-        print(f"  grid for song {item['track_id']}: " + (f"{g.bpm:.2f} BPM, drop {g.drop:.1f} s" if g else "none"), flush=True)
+        print(f"  grid for song {item['track_id']}: "
+              + (f"{g.bpm:.2f} BPM, drop {g.drop:.1f} s{_said(ends)}" if g else "none"), flush=True)
         return 0
     except Exception as e:  # noqa: BLE001
         print(f"  grid for song {item['track_id']}: {str(e)[:120]}", flush=True)
@@ -1075,9 +1095,9 @@ def quality_receive(lib, track_id: int, body: bytes | Path, ext: str, quality: i
     return True
 
 
-GRID_VERSION = 6   # grids worked out before this are done again (2: tempo read at the playlist's tempo; 4: 3:2 tempo check;
-#                    5: bar 1 on the first beat the low end comes in on, whole BPM taken more readily; 6: where the
-#                    music ends, on the end's own phrases (grid.end_phrases) — 2026-12-20)
+GRID_VERSION = 7   # grids worked out before this are done again (2: tempo read at the playlist's tempo; 4: 3:2 tempo check;
+#                    5: bar 1 on the first beat the low end comes in on, whole BPM taken more readily; 6, 7: where the
+#                    music ends, on the end's own phrases (grid.end_phrases), in both kinds — 2026-12-20)
 
 
 def phrase_marks() -> bool:
