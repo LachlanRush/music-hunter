@@ -129,7 +129,7 @@ def test_same_bpm_render(lib):
     assert d["tempo"]["on"] is False and d["tracks"][0]["rate"] == 1 and d["tracks"][0]["bpm_shown"] == 94
     assert client.put(f"/api/playlists/{pid}/tempo", json={"on": True, "bpm": 145}).json()["target"] == 145
     tr = client.get(f"/api/playlists/{pid}").json()["tracks"][0]
-    assert tr["rate"] == round(145 / 140.4, 3) and tr["tempo_note"] == "Set to 145 BPM"
+    assert tr["rate"] == round(145 / 140.4, 5) and tr["tempo_note"] == "Set to 145 BPM"
 
     def wait(rate):
         for _ in range(100):
@@ -144,10 +144,10 @@ def test_same_bpm_render(lib):
     client.put(f"/api/playlists/{pid}/tempo", json={"on": True, "bpm": 138})       # new target: old copy gone
     rate2 = client.get(f"/api/playlists/{pid}").json()["tracks"][0]["rate"]
     assert wait(rate2)["state"] == "ready"
-    assert [p.name for p in folder.glob("*.webm")] == [f"pl{pid}-{t}-{rate2:.3f}.webm"]
+    assert [p.name for p in folder.glob("*.webm")] == [f"pl{pid}-{t}-{rate2:.5f}.webm"]
     off = client.put(f"/api/playlists/{pid}/tempo", json={"on": False}).json()      # off: the copy stays ready
     assert off["bpm"] == 138 and client.get(f"/api/playlists/{pid}").json()["tracks"][0]["rate"] == 1
-    assert [p.name for p in folder.glob("*.webm")] == [f"pl{pid}-{t}-{rate2:.3f}.webm"]
+    assert [p.name for p in folder.glob("*.webm")] == [f"pl{pid}-{t}-{rate2:.5f}.webm"]
     assert client.get(f"/tempo/{t}", params={"rate": 1.05}).status_code == 400      # which playlist?
     from music_hunter import tempo
     for _ in range(100):                                                            # nothing left rendering
@@ -196,7 +196,7 @@ def test_song_eq_is_rendered_into_its_copies(lib):
         if [p.name for p in (root / "cache" / "tempo").glob("*.webm")] == [f"pl{pid}-{t}-1.000-e6_0_-12.webm"]:
             break
         time.sleep(0.1)
-    assert [p.name for p in (root / "cache" / "tempo").glob("*.webm")] == [f"pl{pid}-{t}-1.000-e6_0_-12.webm"]
+    assert [p.name for p in (root / "cache" / "tempo").glob("*.webm")] == [f"pl{pid}-{t}-1.00000-e6_0_-12.webm"]
     client.put(f"/api/tracks/{t}/eq", json={})                                      # flat: the original again
     assert client.get(f"/tempo/{t}", params={"rate": 1, "pl": pid}).json()["url"] is None
     for _ in range(50):
@@ -251,7 +251,7 @@ def test_ready_copy_in_playlist_and_remade_after_a_swap(lib, monkeypatch):
         conn.execute("UPDATE tracks SET file_path = 'library/new.m4a' WHERE id = ?", (t,))
     tempo.refresh_track(conn, t)
     settle()
-    assert rendered[-1] == ("new.m4a", f"pl{pid}-{t}-1.050.webm")
+    assert rendered[-1] == ("new.m4a", f"pl{pid}-{t}-1.05000.webm")
     assert client.get(tr["copy"]["url"]).content == b"better"
     # A failed copy: failed for now, tried again once FAILED_RETRY_S has passed.
     dest = tempo.target("pl999", t, 1.2)
@@ -324,7 +324,7 @@ def test_no_tempo_copies_until_first_engaged(lib):
     assert tempo.rate_for(130.0, tempo.playlist_settings(conn, pid), ignore_off=True)[0] == 1
     tempo.save(conn, tempo.playlist_key(pid), True, 140)
     tempo.save(conn, tempo.playlist_key(pid), False, 140)                   # off again: copies kept ready
-    assert tempo.rate_for(130.0, tempo.playlist_settings(conn, pid), ignore_off=True)[0] == round(140 / 130, 3)
+    assert tempo.rate_for(130.0, tempo.playlist_settings(conn, pid), ignore_off=True)[0] == round(140 / 130, tempo.RATE_DP)
 
 
 def test_track_bpm_override(lib):
@@ -345,7 +345,7 @@ def test_track_bpm_override(lib):
     assert client.put(url, json={"bpm": 145}).json()["bpm_override"] == 145
     client.put(f"/api/playlists/{pid}/tempo", json={"on": True, "bpm": 142})
     tr = client.get(f"/api/playlists/{pid}").json()["tracks"][0]
-    assert tr["rate"] == round(145 / 140, 3) and tr["tempo_note"] == "Set to 145 BPM" and tr["bpm_override"] == 145
+    assert tr["rate"] == round(145 / 140, 5) and tr["tempo_note"] == "Set to 145 BPM" and tr["bpm_override"] == 145
     client.put(f"/api/playlists/{pid}/tempo", json={"on": False})                   # off: plays at its own tempo
     assert client.get(f"/api/playlists/{pid}").json()["tracks"][0]["rate"] == 1
     client.put(url, json={"bpm": 150})                                              # a new value replaces it
@@ -353,7 +353,7 @@ def test_track_bpm_override(lib):
     assert client.put(url, json={"bpm": None}).json()["bpm_override"] is None       # Reset BPM: cleared
     client.put(f"/api/playlists/{pid}/tempo", json={"on": True, "bpm": 142})
     tr = client.get(f"/api/playlists/{pid}").json()["tracks"][0]
-    assert tr["rate"] == round(142 / 140, 3) and tr["bpm_override"] is None         # the playlist's Set to BPM again
+    assert tr["rate"] == round(142 / 140, 5) and tr["bpm_override"] is None         # the playlist's Set to BPM again
 
 
 def test_recently_deleted(lib, monkeypatch):
@@ -520,7 +520,8 @@ def test_sync_keeps_a_tagged_m4a_folder_and_a_rekordbox_file(tmp_path, monkeypat
 def test_rekordbox_export_brings_its_grid_back_for_phrase_marks(tmp_path, monkeypatch):
     """2026-11-14 (#54): Rekordbox's collection export dropped in the Songs share is read for each synced song's grid
     and my cues, then deleted; the PC finds the phrases on those bars, and rekordbox.xml writes the grid and my cues
-    back as they were, plus memory cues every 16 bars from my hot cue A (else from the PC's drop)."""
+    back as they were, plus memory cues every 16 bars from my hot cue A (else from the PC's drop).
+    2026-12-20: the memory cues are every 8 bars, unnamed, on my cues' 8-bar spacing, and my hot cues aren't written."""
     import os
     import re
     import time as tm
@@ -528,6 +529,7 @@ def test_rekordbox_export_brings_its_grid_back_for_phrase_marks(tmp_path, monkey
     from music_hunter import analysis, rekordbox
     from music_hunter.config import CONFIG
     sync, conn, pid, track, m4a = _sync_setup(tmp_path, monkeypatch)
+    monkeypatch.setattr(rekordbox, "lead_in", lambda f: 0.048)     # (the usual songs' lead-in; read: test_mix)
     monkeypatch.setitem(CONFIG["sync"], "rekordbox_inbox", str(tmp_path / "Rekordbox export"))
     monkeypatch.setitem(CONFIG["grid"], "enabled", True)       # (dropped 2026-11-27, #147; kept working if turned on)
     monkeypatch.setitem(CONFIG["grid"], "write_xml", True)
@@ -580,15 +582,15 @@ def test_rekordbox_export_brings_its_grid_back_for_phrase_marks(tmp_path, monkey
     assert 'Name="Marks from rekordbox: 2 of 2 songs"' in xml               # the export I dropped in, back
     one = xml[xml.index('Name="One"'):xml.index('Name="Two"')]
     assert '<TEMPO Inizio="0.048" Bpm="120.00" Metro="4/4" Battito="2"/>' in one
-    assert 'Start="97.548" Num="0" Red="255"' in one                       # my hot cue A, as it was
+    assert 'Num="0"' not in one                                             # my hot cues aren't written
     mem = re.findall(r'Name="([^"]*)" Type="0" Start="([\d.]+)" Num="-1"', one)
-    # From my hot cue A (bar 48 at 97.548), not the PC's bar 3: every 16 bars = 32 s at 120 BPM.
-    assert mem == [("-48", "1.548"), ("-32", "33.548"), ("-16", "65.548"), ("Drop", "97.548"), ("+16", "129.548"),
-                   ("+32", "161.548"), ("+48", "193.548")]
+    # On my hot cue A's 8-bar spacing (bar 48 at 97.548: phrases on bars 0, 8 …), not the PC's bar 3: every 8 bars
+    # = 16 s at 120 BPM, unnamed.
+    assert mem == [("", f"{1.548 + 16 * k:.3f}") for k in range(13)]
     two = xml[xml.index('Name="Two"'):]
     assert two.count("<TEMPO") == 2
     mem = re.findall(r'Name="([^"]*)" Type="0" Start="([\d.]+)" Num="-1"', two)
-    assert mem[0] == ("0", "16.048") and ("+48", "111.548") in mem      # the PC's drop; counted across the shift
+    assert mem[0] == ("", "0.048") and ("", "111.548") in mem           # the PC's bar 8; counted across the shift
     # A song swapped for another version: Rekordbox's grid no longer fits, so no marks until it's analysed again.
     m4a("c.m4a")
     with conn:

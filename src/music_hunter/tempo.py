@@ -161,6 +161,11 @@ def settings(conn, key: str, default_target: float) -> dict:
     return {**s, "target": s["bpm"] or default_target, "auto": default_target}
 
 
+# A copy's stretch, to 5 decimals: to 3, a copy could land 0.03 BPM off its target (132 × 1.076 = 142.03; on the laptop,
+# Rekordbox read the Untitled set's copies at 141.84–142.07, 2026-12-20), ~70 ms out over six minutes.
+RATE_DP = 5
+
+
 def rate_for(bpm: float | None, s: dict, ignore_off: bool = False) -> tuple[float, str]:
     """(playback rate, note) for a track: the reading of its BPM closest to the target; 1 if off or too far.
     `ignore_off`: the rate its copy is made at (copies are kept ready even while Same BPM is off)."""
@@ -173,7 +178,7 @@ def rate_for(bpm: float | None, s: dict, ignore_off: bool = False) -> tuple[floa
     r = target / reading
     if abs(r - 1) > max_stretch:
         return 1.0, f"Own tempo ({round(reading)} BPM, too far from {target:g})"
-    return round(r, 3), f"Set to {target:g} BPM"
+    return round(r, RATE_DP), f"Set to {target:g} BPM"
 
 
 def playlist_key(pid: int) -> str:
@@ -209,7 +214,7 @@ def override_rate(bpm: float | None, override: float | None, around: float | Non
     it (its reading nearest the playlist's typical tempo, `around`), so a 2:3 misread doesn't change the meaning."""
     if not bpm or not override:
         return None
-    return round(override / nearest(bpm, around or override), 3)
+    return round(override / nearest(bpm, around or override), RATE_DP)
 
 
 # --- the copies -----------------------------------------------------------------------------------------------------
@@ -220,7 +225,7 @@ def scope_for(session: int | None, playlist: int | None) -> str:
 
 def target(scope: str, track_id: int, rate: float, eqt: str = "") -> Path:
     """A copy's file: the stretch, and the song's EQ if it has one (eq.tag; 2026-12-10)."""
-    return path("cache") / "tempo" / f"{scope}-{track_id}-{round(rate, 3):.3f}{f'-e{eqt}' if eqt else ''}.webm"
+    return path("cache") / "tempo" / f"{scope}-{track_id}-{round(rate, RATE_DP):.{RATE_DP}f}{f'-e{eqt}' if eqt else ''}.webm"
 
 
 NAME = re.compile(r"^(?P<scope>[a-z]+\d+)-(?P<track>\d+)-(?P<rate>[\d.]+)(?:-e(?P<eq>[-\d._]+))?\.webm$")
@@ -401,7 +406,7 @@ def _trim() -> None:
 def status(scope: str, track_id: int, source: str, rate: float, urgent: bool | int = True, eqt: str = "") -> str:
     """'ready', 'rendering' (queued now if needed) or 'failed'. `urgent`: True (the track playing), False (kept
     ready in the background), or a level (NOW, NEXT, LATER). `eqt`: the song's EQ (eq.tag), rendered in too."""
-    return RENDERER.submit(resolve(source), target(scope, track_id, rate, eqt), round(rate, 3), urgent, eqt)
+    return RENDERER.submit(resolve(source), target(scope, track_id, rate, eqt), round(rate, RATE_DP), urgent, eqt)
 
 
 def _prune(scope: str, wanted: set[tuple[int, float, str]]) -> None:

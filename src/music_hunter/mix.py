@@ -60,12 +60,16 @@ def grid_of(t) -> dict | None:
     fix = load_fix(t["grid_fix"])
     rb = json.loads(t["rb_grid"]) if t["rb_grid"] else None
     ours = json.loads(t["grid"]) if t["grid"] else None
-    anchor_t = None
+    anchor_t, phrase = None, "ours"
     if rb and rekordbox.valid(rb, t["file_path"]):
-        bars = [b - rekordbox._shift() for b in rekordbox.downbeats(rb, dur)]
+        shift = rekordbox.shift_of(rb)
+        bars = [b - shift for b in rekordbox.downbeats(rb, dur)]
         bpm = float(np.median([m[1] for m in rb["markers"]]))
         source = "rekordbox"
-        if ours and ours.get("rb") == rekordbox.key(rb) and ours.get("anchor_bar") is not None:
+        if rb.get("phrase") is not None:                 # my cues' 8-bar spacing (2026-12-20)
+            anchor_t = float(rb["phrase"]) - shift
+            phrase = "cues"
+        elif ours and ours.get("rb") == rekordbox.key(rb) and ours.get("anchor_bar") is not None:
             i = int(ours["anchor_bar"])
             anchor_t = bars[i] if 0 <= i < len(bars) else None
         elif ours and ours.get("drop") is not None:      # our own grid's drop: a phrase line on Rekordbox's bars
@@ -92,6 +96,7 @@ def grid_of(t) -> dict | None:
         tap = fix["tap"]
         shift = tap - min(bars, key=lambda b: abs(b - tap))
         anchor_t = tap - shift
+        phrase = "tap"
     else:
         shift = fix["beats"] * beat + fix["ms"] / 1000.0
     bars = [b + shift for b in bars]
@@ -100,9 +105,10 @@ def grid_of(t) -> dict | None:
     bars = [b for b in bars if b >= -0.02]
     if anchor_t is not None:
         anchor_t += shift
-    anchor = int(round((anchor_t - bars[0]) / bar)) % 8 if anchor_t is not None and bars else 0
+    # (the bar nearest the phrase line, counted along the bars: Rekordbox's can skip a beat mid-song)
+    anchor = min(range(len(bars)), key=lambda i: abs(bars[i] - anchor_t)) % 8 if anchor_t is not None and bars else 0
     return {"bpm": round(float(bpm), 4), "bars": [round(max(0.0, float(b)), 4) for b in bars], "anchor": anchor, "source": source,
-            "fix": fix}
+            "phrase": phrase, "fix": fix}
 
 
 def _at_bar(g: dict, i: int) -> float:
@@ -220,7 +226,42 @@ def set_fix(conn, track_id: int, beats: int, ms: float, tap: float | None = None
     if not n:
         raise ValueError("No such song")
     db.log_event(conn, "grid_fixed", track_id=track_id, beats=beats, ms=ms, tap=tap, bpm=bpm if tap is not None else None)
+    true_bpm(conn, track_id)
     return {"beats": beats, "ms": ms, "tap": tap, "bpm": bpm if tap is not None else None}
+
+
+def true_bpm(conn, track_id: int, resync: bool = True) -> float | None:
+    """A song's tempo is its beat grid's (Rekordbox's, my tapped one, else ours), not the first reading: that was up
+    to 0.16 BPM out, and Set to BPM's copies with it (2026-12-20: the Untitled set's copies for 142 read 141.84–142.07
+    in Rekordbox; the grids' tempos matched Rekordbox's on 43 of 44 songs). Its copies are made again at the new
+    speed (`resync`)."""
+    t = _track(conn, track_id)
+    g = grid_of(t) if t is not None else None
+    if not g or not g.get("bpm"):
+        return None
+    bpm = round(float(g["bpm"]), 3)
+    if t["bpm"] and abs(float(t["bpm"]) - bpm) < 0.0005:
+        return bpm
+    with conn:
+        conn.execute("UPDATE tracks SET bpm = ? WHERE id = ?", (bpm, track_id))
+    db.log_event(conn, "track_bpm_from_grid", track_id=track_id, was=t["bpm"], bpm=bpm, source=g["source"])
+    if resync:
+        from . import sync, tempo
+        for (pid,) in conn.execute("SELECT DISTINCT playlist_id FROM playlist_tracks WHERE track_id = ?",
+                                   (track_id,)).fetchall():
+            tempo.sync_playlist(conn, pid)
+        sync.request()
+    return bpm
+
+
+def true_bpms(conn) -> int:
+    """At start-up: every song with a grid gets its tempo (the copies follow in the start-up's own pass)."""
+    ids = [r[0] for r in conn.execute("SELECT id FROM tracks WHERE grid IS NOT NULL OR rb_grid IS NOT NULL")]
+    before = dict(conn.execute("SELECT id, bpm FROM tracks WHERE grid IS NOT NULL OR rb_grid IS NOT NULL").fetchall())
+    for i in ids:
+        true_bpm(conn, i, resync=False)
+    after = dict(conn.execute("SELECT id, bpm FROM tracks WHERE grid IS NOT NULL OR rb_grid IS NOT NULL").fetchall())
+    return sum(before[i] != after[i] for i in ids)
 
 
 def song_grid(conn, track_id: int) -> dict:
@@ -311,7 +352,7 @@ def compare(conn) -> dict:
         if not rekordbox.valid(rb, t["file_path"]) or not ours.get("bpm") or ours.get("first_beat") is None:
             continue
         dur = float(t["duration_s"] or 0)
-        rbars = [b - rekordbox._shift() for b in rekordbox.downbeats(rb, dur)]
+        rbars = [b - rekordbox.shift_of(rb) for b in rekordbox.downbeats(rb, dur)]
         rbpm = float(rb["markers"][0][1])
         beat = 60.0 / rbpm
         # Our beats and bars, against Rekordbox's, in the middle of the song (where both are settled).

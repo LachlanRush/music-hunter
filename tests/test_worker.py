@@ -321,7 +321,7 @@ def test_grid_from_the_pis_copy_into_rekordbox(remote, tmp_path, monkeypatch):
     # (Rekordbox's times include the M4A encoder's 48 ms lead-in, so everything is written 48 ms later)
     assert 'Inizio="0.548" Bpm="120.00"' in xml and 'Name="Drop" Type="0" Start="64.548" Num="0"' in xml
     starts = [float(x) for x in __import__("re").findall(r'Start="([\d.]+)" Num="-1"', xml)]
-    assert starts == [0.548, 32.548, 64.548, 96.548, 128.548, 160.548, 192.548]   # 16 bars = 32 s at 120 BPM
+    assert starts == [round(0.548 + 16 * k, 3) for k in range(13)]          # 8 bars = 16 s at 120 BPM (16 bars until 2026-12-20)
 
 
 def test_vocals_measured_after_the_track_is_sent(remote, monkeypatch):

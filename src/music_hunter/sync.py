@@ -244,7 +244,7 @@ def _plan(lib, pid: int, rows: list) -> dict:
             own = overrides.get(t["id"])
             rate = (own and tempo.override_rate(bpm, own, around)) or tempo.rate_for(bpm, s)[0]
             plays_at = (own or s["target"]) if rate != 1.0 else bpm and tempo.nearest(bpm, s["target"])
-        plan[str(t["id"])] = {"rate": round(rate, 3), "bpm": round(plays_at, 2) if plays_at else None,
+        plan[str(t["id"])] = {"rate": round(rate, tempo.RATE_DP), "bpm": round(plays_at, 2) if plays_at else None,
                               "eq": eq.tag(eq.load(t["eq"]))}
     return plan
 
@@ -328,7 +328,7 @@ def sync_playlist(lib, pid: int, name: str, parent: str | None = None, stop=lamb
                          error=(e.stderr or b"").decode(errors="replace")[-300:])
             continue
         kept[tid] = {"file": file, "source": src, "rate": p["rate"], "eq": p["eq"], "tags": PLAY_TAGS, **info(t),
-                     "bpm": p["bpm"], "size": (folder / file).stat().st_size}
+                     "bpm": p["bpm"], "size": (folder / file).stat().st_size, "exact": True}   # (5-decimal speed)
         save()                                                   # (kept song by song: a restart carries on)
     return {k: d for k, d in kept.items() if k in plan}
 
@@ -360,7 +360,8 @@ def _render(src: Path, art: Path | None, dest: Path, rate: float, title: str, ar
         tmp.unlink(missing_ok=True)
 
 
-def _marks(grid: dict | None, duration: float, rb: dict | None = None, source: str | None = None) -> str:
+def _marks(grid: dict | None, duration: float, rb: dict | None = None, source: str | None = None,
+           g_: dict | None = None, rate: float = 1.0, lead: float | None = None) -> str:
     """A track's beat grid and phrase marks for Rekordbox (feedback #54). On Rekordbox's own grid when it has sent it
     (rekordbox.py; [grid] only_on_rekordbox: only then); else our grid (TEMPO: the first bar's first beat and the
     tempo), a hot cue A on the drop, and memory cues every [grid] cue_bars bars counted from the drop, named by their
@@ -371,8 +372,8 @@ def _marks(grid: dict | None, duration: float, rb: dict | None = None, source: s
     if not g.get("write_xml", True):
         return ""
     if rekordbox.valid(rb, source):
-        return rekordbox.marks(rb, grid, duration)
-    if not grid or grid.get("rb") or g.get("only_on_rekordbox", False):
+        return rekordbox.marks(rb, g_, duration, rate, lead)
+    if not grid or grid.get("rb") or g.get("only_on_rekordbox", False) or rate != 1.0:
         return ""
     # Rekordbox counts time from the start of the M4A's audio including the encoder's lead-in (2112 samples, 48 ms),
     # which our decoder skips: measured on 32 songs, its beats sat 48 ms after ours (2026-11-14).
@@ -391,6 +392,22 @@ def _marks(grid: dict | None, duration: float, rb: dict | None = None, source: s
             f'\n      <POSITION_MARK Name="Drop" Type="0" Start="{grid["drop"]:.3f}" Num="0"/>\n' + "\n".join(cues) + "\n    ")
 
 
+def _lead(f: Path) -> float | None:
+    """A laptop file's lead-in (rekordbox.lead_in), read once per version of the file."""
+    from . import rekordbox
+    try:
+        st = f.stat()
+    except OSError:
+        return None
+    k = (str(f), st.st_size, st.st_mtime)
+    if k not in _LEADS:
+        _LEADS[k] = rekordbox.lead_in(f)
+    return _LEADS[k]
+
+
+_LEADS: dict = {}
+
+
 def _rekordbox(playlists: list[tuple], grids: dict | None = None, last: dict | None = None) -> str:
     """rekordbox.xml: every synced track with its stars (0, 51 … 255) and the playlists, inside their home page
     folders (as Rekordbox folders), for File > Import. `last`: the latest Rekordbox export read back (rekordbox.py),
@@ -404,6 +421,7 @@ def _rekordbox(playlists: list[tuple], grids: dict | None = None, last: dict | N
         for tid, d in tracks.items():
             if tid not in seen:
                 seen[tid] = str(len(seen) + 1)
+                d0 = d                                            # (the song's own length, for its marks)
                 if (d.get("rate") or 1) != 1:                     # (stretched to Set to BPM: its own length)
                     d = {**d, "duration_s": (d["duration_s"] or 0) / d["rate"], "bpm": d["bpm"]}
                 where = quote(f"{laptop}/{folder}/{d['file']}", safe="/:")
@@ -412,9 +430,10 @@ def _rekordbox(playlists: list[tuple], grids: dict | None = None, last: dict | N
                     f' Kind="M4A File" Size="{d["size"]}" TotalTime="{round(d["duration_s"] or 0)}"'
                     f' AverageBpm="{d["bpm"] or 0:.2f}" Rating="{(d["stars"] or 0) * 51}"'
                     f' Location="file://localhost/{where}"'
-                    + (f'>{marks}</TRACK>' if (d.get("rate") or 1) == 1 and (marks := _marks(
-                        (gr := (grids or {}).get(tid, (None, None)))[0], d["duration_s"] or 0, gr[1], d["source"]))
-                       else (marks := "") or '/>'))
+                    + (f'>{marks}</TRACK>' if (marks := _marks(
+                        (gr := (grids or {}).get(tid, (None, None, None)))[0], d0["duration_s"] or 0, gr[1],
+                        d["source"], gr[2], d.get("rate") or 1.0, _lead(Path(CFG["folder"]) / folder / d["file"])))
+                       else '/>'))
                 marked += 'Num="-1"' in marks
             keys.append(f'      <TRACK Key="{seen[tid]}"/>')
         node = (f'    <NODE Name={quoteattr(name)} Type="1" KeyType="0" Entries="{len(keys)}">\n'
@@ -461,8 +480,11 @@ def run_once(lib) -> None:
 def _write_xml(lib, done: list) -> None:
     xml = Path(CFG["folder"]) / "rekordbox.xml"
     tmp = _temp(xml)
-    grids = {str(r["id"]): (json.loads(r["grid"]) if r["grid"] else None, json.loads(r["rb_grid"]) if r["rb_grid"] else None)
-             for r in lib.execute("SELECT id, grid, rb_grid FROM tracks WHERE grid IS NOT NULL OR rb_grid IS NOT NULL")}
+    from . import mix
+    grids = {str(r["id"]): (json.loads(r["grid"]) if r["grid"] else None, json.loads(r["rb_grid"]) if r["rb_grid"] else None,
+                            mix.grid_of(r) if r["rb_grid"] else None)
+             for r in lib.execute("SELECT id, duration_s, bpm, file_path, grid, rb_grid, grid_fix FROM tracks"
+                                  " WHERE grid IS NOT NULL OR rb_grid IS NOT NULL")}
     tmp.write_text(_rekordbox(done, grids, db.get_setting(lib, "rekordbox_last_import")), encoding="utf-8")
     tmp.replace(xml)
 

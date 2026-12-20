@@ -93,7 +93,7 @@ def test_wide_tempo_playlist_isnt_folded():
 def test_find_music_prune_keeps_renders_in_flight(tmp_path, monkeypatch):
     """A copy being rendered for the pick just started was cancelled by the prune after a rating, deleted the moment
     it was made (404 in the player) and rendered again (2026-11-25)."""
-    dest = tmp_path / "find7-3719-1.044.webm"
+    dest = tmp_path / f"find7-3719-{142 / 136:.5f}.webm"
     with tempo.RENDERER.cv:
         tempo.RENDERER.running["test"] = dest
     try:

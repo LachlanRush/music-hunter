@@ -132,6 +132,11 @@ async def lifespan(app):
         db.log_event(conn, "set_requeue_failed", error=str(e)[:200])
     threading.Thread(target=_maintenance, daemon=True, name="maintenance").start()
     from . import rekordbox
+    try:                                            # (2026-12-20) each Rekordbox grid its own file's lead-in, and
+        rekordbox.fill_shifts(conn)                 # every song with a grid the grid's tempo, before the copies pass
+        mix.true_bpms(conn)
+    except Exception as e:  # noqa: BLE001 — never block start-up
+        db.log_event(conn, "true_bpm_failed", error=str(e)[:200])
     if CONFIG.get("grid", {}).get("enabled", True) or CONFIG.get("mix", {}).get("rekordbox_grids", True):
         rekordbox.start()                               # Rekordbox exports dropped in the Songs share (its grids: for
                                                         # mixing my sets, and to compare ours with, §20.15)

@@ -75,7 +75,7 @@ def _tempo_phase(kick: np.ndarray, bpm0: float, dur: float) -> tuple[float, floa
     p = 60.0 / whole
     phases = np.arange(0, p, 0.002)
     scores = [_mean_at(kick, x, p, dur) for x in phases]
-    if max(scores) >= 0.97 * s:
+    if max(scores) >= 0.85 * s:     # (0.97 until 2026-12-20: Rekordbox read two of ours at 131.96 as 132, fitting 0.88–0.95)
         return float(whole), float(phases[int(np.argmax(scores))])
     return bpm, t0
 
@@ -126,14 +126,16 @@ def _phrase(lowb: np.ndarray, fullb: np.ndarray, phrase_bars: int) -> tuple[int,
 def rekordbox_downbeats(markers: list, duration: float) -> list[float]:
     """Every bar's first beat from Rekordbox's grid: its TEMPO markers [(Inizio, Bpm, Battito)], each holding until
     the next (Rekordbox adds one where the bars shift mid-track); Battito is the beat's place in its bar (1–4).
-    Times as Rekordbox gives them."""
+    Times as Rekordbox gives them. A segment's bars stop half a beat before the next marker: its Inizio is rounded to
+    the ms, so a marker on a bar line would otherwise give that bar twice, numbering every later bar one too high
+    (2026-12-20: Feel The Pressure's marker at 69.392 s, I Believe's at 15 s)."""
     out = []
     ms = sorted(markers)
     for i, (start, bpm, beat) in enumerate(ms):
         end = ms[i + 1][0] if i + 1 < len(ms) else duration
         p = 60.0 / bpm
         t = start + ((5 - int(beat)) % 4) * p
-        while t < end - 1e-6:
+        while t < end - (p / 2 if i + 1 < len(ms) else 1e-6):
             out.append(round(t, 4))
             t += 4 * p
     return out
@@ -201,8 +203,15 @@ def analyse(y: np.ndarray, sr: int, bpm_hint: float | None = None, phrase_bars: 
     chord = np.r_[0, 1 - (C[:, 1:] * C[:, :-1]).sum(0)]
     bass = np.r_[0, np.abs(np.diff(np.log(per(low, beats_t) + 1e-9)))]
     z = lambda v: (v - v.mean()) / (v.std() + 1e-9)
-    r = int(np.argmax(z(np.array([chord[i::4].mean() for i in range(4)])) +
-                      z(np.array([bass[i::4].mean() for i in range(4)]))))
+    score = z(np.array([chord[i::4].mean() for i in range(4)])) + z(np.array([bass[i::4].mean() for i in range(4)]))
+    # Rekordbox starts bar 1 on the first beat the low end comes in on (2026-12-20, against Rekordbox's bars on 44
+    # songs: that beat alone was its bar 1 on 40, the notes and bass changes above on 37, both together on 41). It
+    # counts unless the changes above disagree strongly. (The beat just before t0 counts if the song starts on it.)
+    lead = t0 - period > -0.12
+    on = per(low, np.clip(np.r_[t0 - period, beats_t] if lead else beats_t, 0, None))
+    first = int(np.argmax(on > 0.1 * np.median(on))) - int(lead)   # (-20 dB under its typical level)
+    score[first % 4] += 4
+    r = int(np.argmax(score))
     bars_t = np.arange(t0 + r * period, dur - 4 * period, 4 * period)
     if len(bars_t) < 2 * phrase_bars:
         return None

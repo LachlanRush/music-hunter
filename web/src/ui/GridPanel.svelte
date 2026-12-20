@@ -92,7 +92,8 @@
   }
 
   const note = (g: Grid | null | undefined) => !g ? "No beat grid yet: the PC works it out next time it's on."
-    : `${Math.round(g.bpm * 100) / 100} BPM · ${g.fix.tap != null ? (g.fix.bpm ? "tapped (tempo too)" : "tapped") : g.fix.beats || g.fix.ms ? "fixed" : g.source === "rekordbox" ? "Rekordbox's grid" : "our grid"}`;
+    : `${Math.round(g.bpm * 100) / 100} BPM · ${g.fix.tap != null ? (g.fix.bpm ? "tapped (tempo too)" : "tapped") : g.fix.beats || g.fix.ms ? "fixed" : g.source === "rekordbox" ? "Rekordbox's grid" : "our grid"}`
+      + (g.fix.tap == null && g.phrase === "cues" ? " · 8 bars from my Rekordbox cues" : "");
   const status = $derived(!taps.length ? "" : `${taps.length} ${taps.length === 1 ? "tap" : "taps"}`
     + (fit?.bpm ? ` · ${fit.bpm} BPM` : "") + (fit?.off ? " · not 8 bars apart: only the first counts" : ""));
 </script>

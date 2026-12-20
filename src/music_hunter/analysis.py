@@ -1071,7 +1071,8 @@ def quality_receive(lib, track_id: int, body: bytes | Path, ext: str, quality: i
     return True
 
 
-GRID_VERSION = 4   # grids worked out before this are done again (2: tempo read at the playlist's tempo; 4: 3:2 tempo check)
+GRID_VERSION = 5   # grids worked out before this are done again (2: tempo read at the playlist's tempo; 4: 3:2 tempo check;
+#                    5: bar 1 on the first beat the low end comes in on, whole BPM taken more readily — 2026-12-20)
 
 
 def phrase_marks() -> bool:
@@ -1154,7 +1155,7 @@ def grid_claim(lib) -> dict | None:
     from . import rekordbox
     if phrase and rekordbox.valid(rb, w["file_path"]):   # phrases on Rekordbox's bars (in our time: without its lead-in)
         item["rb"] = rekordbox.key(rb)
-        item["downbeats"] = [round(t - rekordbox._shift(), 4) for t in rekordbox.downbeats(rb, w["duration_s"] or 0)]
+        item["downbeats"] = [round(t - rekordbox.shift_of(rb), 4) for t in rekordbox.downbeats(rb, w["duration_s"] or 0)]
     return item
 
 
@@ -1165,6 +1166,8 @@ def grid_receive(lib, track_id: int, grid: dict | None) -> None:
         lib.execute("UPDATE tracks SET grid = ? WHERE id = ?", (json.dumps(grid) if grid else None, track_id))
     db.log_event(lib, "track_grid", track_id=track_id,
                  **({k: grid[k] for k in ("bpm", "first_beat", "drop", "anchor_bar", "agreement") if k in grid} if grid else {}))
+    from . import mix
+    mix.true_bpm(lib, track_id)                      # the song's tempo is its grid's (Set to BPM's copies follow)
     if phrase_marks():
         sync.request()                               # rekordbox.xml gets its marks
 

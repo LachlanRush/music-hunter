@@ -497,14 +497,16 @@ similar_bpm_tolerance = 0.06   # Find similar: only songs within this share of t
 # Dropped 2026-11-27 (#147): no grid work on the PC, no grids, cues or phrase marks in rekordbox.xml, and the Rekordbox
 # export folder isn't read. rekordbox.xml keeps the playlists and stars.
 enabled = false
-write_xml = false
+# 2026-12-20 (my choice): back on: Rekordbox's grid and an unnamed memory cue every cue_bars bars, on my 8-bar spacing.
+write_xml = true
 # Phrase marks only on Rekordbox's own grid (2026-11-14, my choice): its bar 1 is right more often than ours, so a song
 # gets marks once Rekordbox's export has brought its grid back (rekordbox.py); Rekordbox's grid and my own cues are
 # written back unchanged. false: songs without it get our own grid and cues.
 only_on_rekordbox = true
-rekordbox_shift_s = 0.048          # Rekordbox's times include the M4A encoder's lead-in (2112 samples), ours don't
-cue_bars = 16
-max_memory_cues = 20
+rekordbox_shift_s = 0.048          # Rekordbox's times include the M4A encoder's lead-in, ours don't (when a file's can't be read)
+rekordbox_lag_s = 0.012            # and sit this much later still (2026-12-20: lead-in from the file's edit list + 12 ms)
+cue_bars = 8                       # (16 until 2026-12-20)
+max_memory_cues = 64
 
 [priority]
 # 2026-11-18 (priority.py): background work waits while the player asks for something (next song, audio, tempo copy,

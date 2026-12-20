@@ -162,3 +162,68 @@ def test_grid_claim_for_mix_songs(scratch):
     assert item["track_id"] == a and "downbeats" not in item
     assert analysis.grid_claim(conn) is None          # (a plain playlist's songs: not with the phrase marks off)
     assert not analysis.grids_waiting(conn)
+
+
+def test_rekordbox_bars_counted_once_across_a_marker():
+    """2026-12-20: a marker on a bar line (Rekordbox rounds Inizio to the ms) gave that bar twice, so every later bar
+    was numbered one too high (Feel The Pressure, 69.392 s)."""
+    from music_hunter.grid import rekordbox_downbeats
+    p = 60 / 141.86
+    bars = rekordbox_downbeats([[0.027, 141.86, 1], [round(0.027 + 164 * p, 3), 141.86, 1]], 100)
+    assert np.allclose(np.diff(bars), 4 * p, atol=0.002)
+
+
+def test_lead_in_from_the_m4a(tmp_path):
+    """Rekordbox's times are the file's edit-list lead-in + 12 ms later than ours (2026-12-20)."""
+    from music_hunter import rekordbox
+    f = tmp_path / "x.m4a"
+    subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=1",
+                    "-ar", "44100", "-c:a", "aac", str(f)], check=True)
+    assert rekordbox.lead_in(f) == pytest.approx(1024 / 44100 + 0.012, abs=1e-4)
+    (tmp_path / "y.m4a").write_bytes(b"not an mp4")
+    assert rekordbox.lead_in(tmp_path / "y.m4a") is None
+
+
+def test_rekordbox_export_of_a_sped_up_copy(scratch, monkeypatch):
+    """2026-12-20: the Untitled set's laptop copies are sped up to 142; the export's grid and cues are put back into
+    the original's time, my cues give the 8-bar spacing, the song's tempo becomes the grid's, and rekordbox.xml writes
+    the grid and the 8-bar marks back in the copy's time. An export of a copy made exactly for 142 but read at
+    another tempo is of the copy before it, and is left."""
+    from music_hunter import rekordbox
+    root, conn = scratch
+    sid = song(conn, "orig", bpm=135.07, grid=False)
+    rate = 1.05185
+    share = root / "share"
+    (share / "Set").mkdir(parents=True)
+    (share / "Set" / "x.m4a").write_bytes(b"x" * 100)
+    monkeypatch.setitem(config.CONFIG["sync"], "folder", str(share))
+    (root / "data" / "sync").mkdir(parents=True)
+    state = {"v": 2, "folder": "Set", "tracks": {str(sid): {"file": "x.m4a", "source": "library/orig.webm", "rate": rate,
+                                                           "bpm": 142.0, "size": 100, "exact": True}}}
+    (root / "data" / "sync" / "1.json").write_text(json.dumps(state))
+    monkeypatch.setattr(rekordbox, "lead_in", lambda f: 0.0352 if "share" in str(f) else 0.0483)
+    loc = "file://localhost/C:/Users/lachl/Music/Songs/Playlists/Set/x.m4a"
+    b = 60 / 142.0
+    hot = [0.0352 + (16 + 8 * k) * 4 * b for k in range(4)]             # E–H on bars 17, 25, 33, 41 of the copy
+    xml = (f'<DJ_PLAYLISTS><COLLECTION><TRACK Size="1" TotalTime="290" Location="{loc}">'
+           '<TEMPO Inizio="0.035" Bpm="{}" Metro="4/4" Battito="1"/>'
+           + "".join(f'<POSITION_MARK Name="" Type="0" Start="{t:.3f}" Num="{4 + k}"/>' for k, t in enumerate(hot))
+           + '</TRACK></COLLECTION></DJ_PLAYLISTS>')
+    f = root / "e.xml"
+    f.write_text(xml.format("141.88"))
+    assert rekordbox.import_file(conn, f)["stale"] == 1                  # Rekordbox's grid for the copy before
+    f.write_text(xml.format("142.00"))
+    assert rekordbox.import_file(conn, f) == {"songs": 1, "new_grids": 1, "stale": 0}
+    rb = json.loads(conn.execute("SELECT rb_grid FROM tracks WHERE id = ?", (sid,)).fetchone()[0])
+    assert rb["markers"] == [[pytest.approx(0.0483 - 0.0002 * rate, abs=1e-3), 135.0, 1]]   # 142 / 1.05185
+    assert rb["shift"] == 0.0483 and rb["duration"] == pytest.approx(290 * rate)
+    assert rb["phrase"] == pytest.approx(rb["markers"][0][0], abs=1e-3)  # bars 17, 25 … : phrases from bar 1
+    t = mix._track(conn, sid)
+    assert t["bpm"] == 135.0                                             # the song's tempo is its grid's
+    g = mix.grid_of(t)
+    assert g["source"] == "rekordbox" and g["anchor"] == 0 and g["bpm"] == 135.0
+    out = rekordbox.marks(rb, g, 300.0, rate, 0.0352)
+    assert '<TEMPO Inizio="0.035" Bpm="142.00"' in out and 'Num="4"' not in out
+    import re
+    starts = [float(x) for x in re.findall(r'Start="([\d.]+)"', out)]
+    assert starts[:3] == pytest.approx([0.035 + 32 * b * k for k in range(3)], abs=0.002)   # every 8 bars, the copy's time

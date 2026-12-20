@@ -154,6 +154,7 @@ export interface Grid {
   bars: number[];            // where each bar starts (s)
   anchor: number;            // a bar that starts an 8-bar phrase
   source: "rekordbox" | "ours";
+  phrase?: "tap" | "cues" | "ours";  // where the 8-bar lines come from: my tap, my Rekordbox cues' spacing, our analysis
   fix: {beats: number; ms: number; tap?: number | null; bpm?: number | null};   // tap: a tapped phrase line (s); bpm: tapped tempo
 }
 
