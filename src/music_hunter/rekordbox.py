@@ -262,35 +262,26 @@ def marks(rb: dict, g: dict | None, duration: float, rate: float = 1.0, lead: fl
     return "\n" + "\n".join(out) + "\n    "
 
 
-# Rekordbox keeps 10 memory cues and 8 hot cues (A–H) a song (2026-12-20: 28 memory cues written, 10 imported).
+# Rekordbox keeps 10 memory cues a song, loops included (2026-12-20: 28 written, 10 imported), and shows no names on
+# the waveform; hot cues aren't used (my choice, 2026-12-20: memory points only).
 STYLES = {
-    "plain": "unnamed memory cues",
-    "bars": "hot cues A–H then memory cues, named by bar (0, 8, 16 …), blue and orange taking turns",
-    "phrases": "hot cues A–H then memory cues, named by phrase (0, 1, 2 …), one colour",
-    "loops": "an 8-bar loop on every other 8 bars (memory loops, then hot cue loops), named by bar",
-    "hot16": "16 hot cues (if Rekordbox keeps more than A–H), then memory cues, named by bar, two colours",
+    "plain": "10 unnamed memory cues, every 8 bars from the first",
+    "colours": "10 memory cues every 8 bars, blue and orange taking turns",
+    "loops": "10 memory loops, 8 bars long, on every other 8 bars (a mark every 8 bars for 160 bars), colours taking turns",
 }
-_BLUE, _ORANGE, _AQUA = (48, 90, 255), (224, 100, 27), (69, 172, 219)
+_BLUE, _ORANGE = (48, 90, 255), (224, 100, 27)
 
 
 def _styled(style: str, blocks: list[float], step: int, span: float, at) -> list[str]:
     """POSITION_MARKs on the phrase starts `blocks` (our time; `at` gives the copy's, as text), `span` s long."""
-    cfg = CONFIG.get("grid", {})
-    mem = int(cfg.get("max_memory_cues", 10))
-    rgb = lambda c: f' Red="{c[0]}" Green="{c[1]}" Blue="{c[2]}"'
-    if style == "plain" or style not in STYLES:
-        return [f'<POSITION_MARK Name="" Type="0" Start="{at(t)}" Num="-1"/>' for t in blocks[:mem]]
-    hot = 16 if style == "hot16" else 8
+    mem = int(CONFIG.get("grid", {}).get("max_memory_cues", 10))
+    rgb = lambda k: ' Red="%d" Green="%d" Blue="%d"' % (_BLUE if k % 2 == 0 else _ORANGE)
+    if style == "colours":
+        return [f'<POSITION_MARK Name="" Type="0" Start="{at(t)}" Num="-1"{rgb(k)}/>' for k, t in enumerate(blocks[:mem])]
     if style == "loops":
-        ks = list(range(0, len(blocks), 2))[:mem + hot]
-        return [f'<POSITION_MARK Name="{step * k}" Type="4" Start="{at(blocks[k])}" End="{at(blocks[k] + span)}"'
-                f' Num="{-1 if n < mem else n - mem}"{rgb(_BLUE)}/>' for n, k in enumerate(ks)]
-    out = []
-    for k, t in enumerate(blocks[:hot + mem]):
-        name = k if style == "phrases" else step * k
-        c = _AQUA if style == "phrases" else (_BLUE if k % 2 == 0 else _ORANGE)
-        out.append(f'<POSITION_MARK Name="{name}" Type="0" Start="{at(t)}" Num="{k if k < hot else -1}"{rgb(c)}/>')
-    return out
+        return [f'<POSITION_MARK Name="" Type="4" Start="{at(blocks[k])}" End="{at(blocks[k] + span)}" Num="-1"{rgb(n)}/>'
+                for n, k in enumerate(list(range(0, len(blocks), 2))[:mem])]
+    return [f'<POSITION_MARK Name="" Type="0" Start="{at(t)}" Num="-1"/>' for t in blocks[:mem]]
 
 
 def check() -> None:

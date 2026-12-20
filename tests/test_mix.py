@@ -230,17 +230,13 @@ def test_rekordbox_export_of_a_sped_up_copy(scratch, monkeypatch):
 
 
 def test_rekordbox_mark_styles():
-    """The marks' styles to choose from (2026-12-20): Rekordbox keeps 10 memory cues and 8 hot cues a song."""
+    """The marks' styles to choose from (2026-12-20): memory points only, 10 a song (Rekordbox's cap)."""
     from music_hunter import rekordbox
     blocks = [16.0 * k for k in range(30)]
-    at = lambda t: f"{t:.3f}"
-    st = lambda s: rekordbox._styled(s, blocks, 8, 16.0, at)
-    assert len(st("plain")) == 10 and all('Num="-1"' in m and 'Name=""' in m for m in st("plain"))
-    bars = st("bars")
-    assert len(bars) == 18 and 'Name="0"' in bars[0] and 'Num="7"' in bars[7] and 'Num="-1"' in bars[8]
-    assert 'Name="136"' in bars[17] and bars[0].split("Red=")[1] != bars[1].split("Red=")[1]     # colours take turns
-    assert 'Name="17"' in st("phrases")[17]
+    st = lambda s: rekordbox._styled(s, blocks, 8, 16.0, lambda t: f"{t:.3f}")
+    assert len(st("plain")) == 10 and all('Num="-1"' in m and 'Name=""' in m and "Red" not in m for m in st("plain"))
+    c = st("colours")
+    assert len(c) == 10 and all('Num="-1"' in m for m in c) and c[0].split("Red=")[1] != c[1].split("Red=")[1]
     loops = st("loops")
-    assert len(loops) == 15 and 'Type="4" Start="0.000" End="16.000"' in loops[0] and 'Start="32.000"' in loops[1]
-    assert 'Num="-1"' in loops[9] and 'Num="0"' in loops[10]
-    assert len(st("hot16")) == 26 and 'Num="15"' in st("hot16")[15]
+    assert len(loops) == 10 and all('Num="-1"' in m for m in loops)
+    assert 'Type="4" Start="0.000" End="16.000"' in loops[0] and 'Start="32.000"' in loops[1] and 'Start="288.000"' in loops[9]
