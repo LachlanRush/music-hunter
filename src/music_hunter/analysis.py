@@ -1193,8 +1193,8 @@ def grid_receive(lib, track_id: int, grid: dict | None) -> None:
                  **({k: grid[k] for k in ("bpm", "first_beat", "drop", "anchor_bar", "agreement") if k in grid} if grid else {}))
     from . import mix
     mix.true_bpm(lib, track_id)                      # the song's tempo is its grid's (Set to BPM's copies follow)
-    if phrase_marks():
-        sync.request()                               # rekordbox.xml gets its marks
+    if phrase_marks() or CONFIG.get("grid", {}).get("write_xml", True):
+        sync.request()                               # rekordbox.xml gets its marks (they follow the grid, mix.grid_of)
 
 
 def quality_waiting(lib) -> bool:
