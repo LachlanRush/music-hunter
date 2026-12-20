@@ -2097,14 +2097,17 @@ def admin_syncthing(body: dict = Body(...)):
 
 @app.get("/api/admin/share-file", dependencies=[Depends(read_auth)])
 def admin_share_file_state(name: str) -> dict:
-    """Whether a file sent into "From the PC" has reached the laptop (the Pi's Syncthing, asked now)."""
-    rel = f"From the PC/{Path(name).name}"
+    """Whether a file sent into "From the PC" (or the share's own rekordbox.xml) has reached the laptop (the Pi's
+    Syncthing, asked now), and when the Pi's was last written."""
+    rel = "rekordbox.xml" if name == "rekordbox.xml" else f"From the PC/{Path(name).name}"
+    f = Path(sync.CFG["folder"]) / rel
+    written = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(f.stat().st_mtime)) if f.exists() else None
     sync.Laptop._fetch(db.get_setting(db.connect_library(), "syncthing_api_key") or "")
     c = sync.Laptop.cache
     if not c:
-        return {"file": rel, "on_pi": (Path(sync.CFG["folder"]) / rel).exists(), "laptop": None}
+        return {"file": rel, "written": written, "laptop": None}
     full = f"{c['prefix']}/{rel}" if c["prefix"] else rel
-    return {"file": rel, "on_pi": full in c["index"], "connected": c["connected"],
+    return {"file": rel, "written": written, "on_pi": full in c["index"], "connected": c["connected"],
             "laptop_has_it": full in c["index"] and full not in c["need"]}
 
 

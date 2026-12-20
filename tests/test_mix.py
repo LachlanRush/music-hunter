@@ -227,3 +227,20 @@ def test_rekordbox_export_of_a_sped_up_copy(scratch, monkeypatch):
     import re
     starts = [float(x) for x in re.findall(r'Start="([\d.]+)"', out)]
     assert starts[:3] == pytest.approx([0.035 + 32 * b * k for k in range(3)], abs=0.002)   # every 8 bars, the copy's time
+
+
+def test_rekordbox_mark_styles():
+    """The marks' styles to choose from (2026-12-20): Rekordbox keeps 10 memory cues and 8 hot cues a song."""
+    from music_hunter import rekordbox
+    blocks = [16.0 * k for k in range(30)]
+    at = lambda t: f"{t:.3f}"
+    st = lambda s: rekordbox._styled(s, blocks, 8, 16.0, at)
+    assert len(st("plain")) == 10 and all('Num="-1"' in m and 'Name=""' in m for m in st("plain"))
+    bars = st("bars")
+    assert len(bars) == 18 and 'Name="0"' in bars[0] and 'Num="7"' in bars[7] and 'Num="-1"' in bars[8]
+    assert 'Name="136"' in bars[17] and bars[0].split("Red=")[1] != bars[1].split("Red=")[1]     # colours take turns
+    assert 'Name="17"' in st("phrases")[17]
+    loops = st("loops")
+    assert len(loops) == 15 and 'Type="4" Start="0.000" End="16.000"' in loops[0] and 'Start="32.000"' in loops[1]
+    assert 'Num="-1"' in loops[9] and 'Num="0"' in loops[10]
+    assert len(st("hot16")) == 26 and 'Num="15"' in st("hot16")[15]

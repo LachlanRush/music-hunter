@@ -506,6 +506,9 @@ only_on_rekordbox = true
 rekordbox_shift_s = 0.048          # Rekordbox's times include the M4A encoder's lead-in, ours don't (when a file's can't be read)
 rekordbox_lag_s = 0.012            # and sit this much later still (2026-12-20: lead-in from the file's edit list + 12 ms)
 cue_bars = 8                       # (16 until 2026-12-20)
+mark_style = "plain"               # rekordbox.STYLES: plain, bars, phrases, loops, hot16
+# 2026-12-20: one Untitled set song in each style, to choose from (234, Can't Wait On You, La Musica, Blazing Freedom)
+mark_styles = { "182" = "bars", "209" = "phrases", "38" = "loops", "45" = "hot16" }
 max_memory_cues = 10              # Rekordbox keeps 10 per song (2026-12-20: 28 written, 10 imported)
 
 [priority]

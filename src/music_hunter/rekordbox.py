@@ -236,11 +236,12 @@ def key(rb: dict) -> str:
     return json.dumps(rb["markers"])
 
 
-def marks(rb: dict, g: dict | None, duration: float, rate: float = 1.0, lead: float | None = None) -> str:
+def marks(rb: dict, g: dict | None, duration: float, rate: float = 1.0, lead: float | None = None,
+          style: str = "plain") -> str:
     """rekordbox.xml's part for one song, as its copy on the laptop plays (sped up by `rate`; `lead`: that file's
-    lead-in, lead_in()): Rekordbox's grid, and an unnamed memory cue on every [grid] cue_bars-th bar of the song's
-    phrases as the app has them (g: mix.grid_of, my 8-bar spacing from my cues, or my tap in the app), at most
-    [grid] max_memory_cues. My hot cues aren't written (2026-12-20, my choice: only the 8-bar marks)."""
+    lead-in, lead_in()): Rekordbox's grid, and marks on every [grid] cue_bars-th bar of the song's phrases as the app
+    has them (g: mix.grid_of, my 8-bar spacing from my cues, or my tap in the app), in a `style` (STYLES). My hot cues
+    aren't written (2026-12-20, my choice: only the 8-bar marks)."""
     cfg = CONFIG.get("grid", {})
     s_o = shift_of(rb)
     s_c = s_o if lead is None or rate == 1.0 else lead
@@ -251,13 +252,45 @@ def marks(rb: dict, g: dict | None, duration: float, rate: float = 1.0, lead: fl
         step = int(cfg.get("cue_bars", 8))
         bar = 240.0 / g["bpm"]
         bars = g["bars"]                                          # (our time: Rekordbox's less its lead-in)
-        n = 0
+        blocks = []
         for i in range(g["anchor"] % step, len(bars), step):
-            if bars[i] + bar > duration or n >= cfg.get("max_memory_cues", 64):
+            if bars[i] + bar > duration:
                 break
-            out.append(f'      <POSITION_MARK Name="" Type="0" Start="{bars[i] / rate + s_c:.3f}" Num="-1"/>')
-            n += 1
+            blocks.append(bars[i])
+        at = lambda t: f"{t / rate + s_c:.3f}"
+        out += ["      " + m for m in _styled(style, blocks, step, step * bar, at)]
     return "\n" + "\n".join(out) + "\n    "
+
+
+# Rekordbox keeps 10 memory cues and 8 hot cues (A–H) a song (2026-12-20: 28 memory cues written, 10 imported).
+STYLES = {
+    "plain": "unnamed memory cues",
+    "bars": "hot cues A–H then memory cues, named by bar (0, 8, 16 …), blue and orange taking turns",
+    "phrases": "hot cues A–H then memory cues, named by phrase (0, 1, 2 …), one colour",
+    "loops": "an 8-bar loop on every other 8 bars (memory loops, then hot cue loops), named by bar",
+    "hot16": "16 hot cues (if Rekordbox keeps more than A–H), then memory cues, named by bar, two colours",
+}
+_BLUE, _ORANGE, _AQUA = (48, 90, 255), (224, 100, 27), (69, 172, 219)
+
+
+def _styled(style: str, blocks: list[float], step: int, span: float, at) -> list[str]:
+    """POSITION_MARKs on the phrase starts `blocks` (our time; `at` gives the copy's, as text), `span` s long."""
+    cfg = CONFIG.get("grid", {})
+    mem = int(cfg.get("max_memory_cues", 10))
+    rgb = lambda c: f' Red="{c[0]}" Green="{c[1]}" Blue="{c[2]}"'
+    if style == "plain" or style not in STYLES:
+        return [f'<POSITION_MARK Name="" Type="0" Start="{at(t)}" Num="-1"/>' for t in blocks[:mem]]
+    hot = 16 if style == "hot16" else 8
+    if style == "loops":
+        ks = list(range(0, len(blocks), 2))[:mem + hot]
+        return [f'<POSITION_MARK Name="{step * k}" Type="4" Start="{at(blocks[k])}" End="{at(blocks[k] + span)}"'
+                f' Num="{-1 if n < mem else n - mem}"{rgb(_BLUE)}/>' for n, k in enumerate(ks)]
+    out = []
+    for k, t in enumerate(blocks[:hot + mem]):
+        name = k if style == "phrases" else step * k
+        c = _AQUA if style == "phrases" else (_BLUE if k % 2 == 0 else _ORANGE)
+        out.append(f'<POSITION_MARK Name="{name}" Type="0" Start="{at(t)}" Num="{k if k < hot else -1}"{rgb(c)}/>')
+    return out
 
 
 def check() -> None:
