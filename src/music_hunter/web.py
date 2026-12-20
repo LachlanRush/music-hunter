@@ -2095,6 +2095,23 @@ def admin_syncthing(body: dict = Body(...)):
     return {"ok": True}
 
 
+@app.post("/api/admin/share-file", dependencies=[Depends(worker_auth)])
+async def admin_share_file(request: Request, name: str):
+    """A file sent from the PC into the Songs share's "From the PC" folder, so it reaches the laptop with the songs
+    (2026-12-20: a test rekordbox.xml; the laptop shares nothing else with the PC)."""
+    safe = Path(name).name
+    if not safe or safe.startswith(".") or Path(safe).suffix.lower() not in (".xml", ".txt"):
+        raise HTTPException(400, "an .xml or .txt file name")
+    folder = Path(sync.CFG["folder"]) / "From the PC"
+    folder.mkdir(parents=True, exist_ok=True)
+    body = await request.body()
+    tmp = folder / f".{safe}.part"
+    tmp.write_bytes(body)
+    tmp.replace(folder / safe)
+    db.log_event(db.connect_library(), "share_file", file=safe, bytes=len(body))
+    return {"ok": True, "path": f"From the PC/{safe}", "bytes": len(body)}
+
+
 @app.post("/api/admin/rekordbox", dependencies=[Depends(worker_auth)])
 async def admin_rekordbox(request: Request):
     """A Rekordbox collection export sent from the PC, read like one dropped in the Songs share's inbox (rekordbox.py):
