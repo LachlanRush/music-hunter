@@ -249,14 +249,16 @@ def _plan(lib, pid: int, rows: list) -> dict:
     return plan
 
 
-def sync_playlist(lib, pid: int, name: str, parent: str | None = None, stop=lambda: False) -> dict:
+def sync_playlist(lib, pid: int, name: str, parent: str | None = None, stop=lambda: False,
+                  made=lambda tracks: None) -> dict:
     """Bring one playlist's folders up to date (inside its home page folder's, if it's in one: `parent`):
     - <playlist>/: each song as it plays in the playlist: stretched to Set to BPM while that's ticked (pitch kept),
       with its EQ; a song needing neither is a plain copy of the original;
     - Originals/<same path>/: every song's original (2026-12-10).
     Plain copies go first (quick); stretched / EQ'd songs are rendered after (slow on the Pi), `stop()` asked between
     them, what's done kept for the next pass. Until a song's version is made, the version already there (if any)
-    stays. Returns the playlist folder's list: {track id: details}."""
+    stays. `made(list)`: called after each song rendered, with the list so far. Returns the playlist folder's list:
+    {track id: details}."""
     from . import eq
 
     root = Path(CFG["folder"])
@@ -330,6 +332,7 @@ def sync_playlist(lib, pid: int, name: str, parent: str | None = None, stop=lamb
         kept[tid] = {"file": file, "source": src, "rate": p["rate"], "eq": p["eq"], "tags": PLAY_TAGS, **info(t),
                      "bpm": p["bpm"], "size": (folder / file).stat().st_size, "exact": True}   # (5-decimal speed)
         save()                                                   # (kept song by song: a restart carries on)
+        made({k: d for k, d in kept.items() if k in plan})
     return {k: d for k, d in kept.items() if k in plan}
 
 
@@ -470,8 +473,13 @@ def run_once(lib) -> None:
         return
     _write_xml(lib, done)
     for i, (p, parent) in enumerate(on):
+        def made(tracks, i=i, p=p, parent=parent):
+            # rekordbox.xml follows each copy as it's made (2026-12-20: written only at the pass's end, it lagged the
+            # copies by the whole render queue; imported then, 9 songs got the old copies' tempo on the new files).
+            done[i] = (p["name"], _load(p["id"])["folder"], tracks, parent)
+            _write_xml(lib, done)
         done[i] = (p["name"], _load(p["id"])["folder"], sync_playlist(lib, p["id"], p["name"], parent,
-                                                                       stop=lambda: _again), parent)
+                                                                       stop=lambda: _again, made=made), parent)
         if _again:
             break
     _write_xml(lib, done)

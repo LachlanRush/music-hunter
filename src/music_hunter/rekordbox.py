@@ -183,9 +183,10 @@ def import_file(lib, f: Path) -> dict:
         raw = [[float(m.get("Inizio")), float(m.get("Bpm")), int(m.get("Battito", "1"))] for m in t.iterfind("TEMPO")]
         if not raw:
             continue                                 # not analysed in Rekordbox yet
-        if rate != 1.0 and made_for and abs(sorted(m[1] for m in raw)[len(raw) // 2] - made_for) > 0.03:
+        if rate != 1.0 and made_for and abs(sorted(m[1] for m in raw)[len(raw) // 2] - made_for) > 0.005:
             # A copy made to the exact tempo, read at another: Rekordbox's grid is still the one for the copy before
             # (made again since, at another speed). Its Size isn't a guide: Rekordbox kept the old one (Planet Groove).
+            # An exact copy reads exactly its tempo (written as 142.00); 2026-12-20's stale ones read 141.84–142.03.
             stale += 1
             continue
         if tid in seen:

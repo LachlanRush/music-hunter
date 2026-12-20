@@ -506,7 +506,7 @@ only_on_rekordbox = true
 rekordbox_shift_s = 0.048          # Rekordbox's times include the M4A encoder's lead-in, ours don't (when a file's can't be read)
 rekordbox_lag_s = 0.012            # and sit this much later still (2026-12-20: lead-in from the file's edit list + 12 ms)
 cue_bars = 8                       # (16 until 2026-12-20)
-max_memory_cues = 64
+max_memory_cues = 10              # Rekordbox keeps 10 per song (2026-12-20: 28 written, 10 imported)
 
 [priority]
 # 2026-11-18 (priority.py): background work waits while the player asks for something (next song, audio, tempo copy,

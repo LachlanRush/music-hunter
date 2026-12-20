@@ -586,7 +586,7 @@ def test_rekordbox_export_brings_its_grid_back_for_phrase_marks(tmp_path, monkey
     mem = re.findall(r'Name="([^"]*)" Type="0" Start="([\d.]+)" Num="-1"', one)
     # On my hot cue A's 8-bar spacing (bar 48 at 97.548: phrases on bars 0, 8 …), not the PC's bar 3: every 8 bars
     # = 16 s at 120 BPM, unnamed.
-    assert mem == [("", f"{1.548 + 16 * k:.3f}") for k in range(13)]
+    assert mem == [("", f"{1.548 + 16 * k:.3f}") for k in range(10)]   # Rekordbox keeps 10
     two = xml[xml.index('Name="Two"'):]
     assert two.count("<TEMPO") == 2
     mem = re.findall(r'Name="([^"]*)" Type="0" Start="([\d.]+)" Num="-1"', two)
@@ -895,7 +895,13 @@ def test_sync_playlist_folder_plays_as_in_the_playlist_and_originals_at_the_top(
     assert abs(length(folder / "Art - Two.m4a") - length(orig / "Art - Two.m4a")) < 0.05    # not ticked: as it is
 
     tempo.save(conn, tempo.playlist_key(pid), True, 140.0, typed=True)
+    writes, write = [], sync._write_xml
+    monkeypatch.setattr(sync, "_write_xml", lambda lib, done: (writes.append([dict(t) for _, _, t, _ in done]),
+                                                               write(lib, done)))
     sync.run_once(conn)
+    # rekordbox.xml follows each copy as it's made, not only at the pass's end: the write after Two's render has it
+    assert len(writes) == 3 and writes[1][0][str(b)]["rate"] == round(140 / 133, 5) != writes[0][0][str(b)].get("rate")
+    monkeypatch.setattr(sync, "_write_xml", write)
     assert abs(length(folder / "Art - One.m4a") - length(orig / "Art - One.m4a")) < 0.05    # already at 140
     assert length(folder / "Art - Two.m4a") < length(orig / "Art - Two.m4a") * 0.97         # 133 → 140: shorter
     xml = (share / "rekordbox.xml").read_text()
