@@ -80,12 +80,13 @@ def _tempo_phase(kick: np.ndarray, bpm0: float, dur: float) -> tuple[float, floa
     return bpm, t0
 
 
-def _fine_phase(env: np.ndarray, t0: float, p: float, dur: float) -> float:
+def _fine_phase(env: np.ndarray, t0: float, p: float, dur: float, reach: float | None = None) -> float:
     """The exact beat position: where the whole sound's attacks line up best, within a quarter beat of the kicks'
     (the kick's low end peaks ~35 ms after its attack; searching only near the kicks keeps off-beat hats out)."""
     xs = np.arange(len(env)) * HOP / SR
     best = (-1.0, t0)
-    for o in np.arange(-p / 4, p / 4, 0.001):
+    reach = p / 4 if reach is None else reach
+    for o in np.arange(-reach, reach, 0.001):
         t = np.arange(t0 + o, dur, p)
         t = t[t >= 0]
         s = float(np.interp(t, xs, env).mean())
@@ -219,13 +220,49 @@ def analyse(y: np.ndarray, sr: int, bpm_hint: float | None = None, phrase_bars: 
 
     if sr != SR:
         y = librosa.resample(y, orig_sr=sr, target_sr=SR)
-        sr = SR
-    low, full, chroma = _bands(y, sr)
-    fps = sr / HOP
-    dur = len(y) / sr
+    f = features(y)
     if not bpm_hint:
-        onset = librosa.onset.onset_strength(y=y, sr=sr, hop_length=HOP)
-        bpm_hint = float(np.atleast_1d(librosa.feature.tempo(onset_envelope=onset, sr=sr, hop_length=HOP))[0])   # (librosa.beat.tempo: gone in 1.0)
+        onset = librosa.onset.onset_strength(y=y, sr=SR, hop_length=HOP)
+        bpm_hint = float(np.atleast_1d(librosa.feature.tempo(onset_envelope=onset, sr=SR, hop_length=HOP))[0])   # (librosa.beat.tempo: gone in 1.0)
+    return decide(f, bpm_hint, phrase_bars)
+
+
+def features(y: np.ndarray) -> dict:
+    """What the grid is worked out from (audio at SR), kept apart so it can be measured once and tried many ways."""
+    import librosa
+
+    S = np.abs(librosa.stft(y, n_fft=2048, hop_length=HOP))
+    f = librosa.fft_frequencies(sr=SR, n_fft=2048)
+    band = lambda a, b: S[(f >= a) & (f < b)].sum(0)
+    return {"low": band(30, 150), "lowmid": band(150, 400), "mid": band(400, 2000), "full": S.sum(0),
+            "chroma": librosa.feature.chroma_stft(S=S ** 2, sr=SR), "dur": len(y) / SR}
+
+
+def _on_the_beat(f: dict, t0: float, p: float, dur: float) -> float:
+    """The beat or the off-beat half a beat on, whichever the kick's body sits on: the level at 150–400 Hz and
+    400–2000 Hz, not the low end (2026-12-20). Hard techno's bass hits between the kicks and pulled the grid onto
+    it; against Rekordbox's beats on 173 songs this level picked the beat over the off-beat on 151, the low end's
+    attacks on 136 (a weighting of 12 such measures fitted to those songs did no better: 150, each judged by a fit
+    without it). Grids matching Rekordbox's (tempo, every beat within 25 ms, bar 1): 118 → 121 of 173."""
+    if "lowmid" not in f:
+        return t0
+    def lean(t):                                 # > 0: the kick's body is on t rather than half a beat on
+        out = 0.0
+        for k in ("lowmid", "mid"):
+            env = np.log1p(f[k] * 10)
+            on, off = _mean_at(env, t % p, p, dur), _mean_at(env, (t + p / 2) % p, p, dur)
+            out += (on - off) / (abs(on) + abs(off) + 1e-9)
+        return out
+    if lean(t0) >= 0:
+        return t0
+    return _fine_phase(_flux(f["full"]), t0 + p / 2, p, dur, reach=p / 8)
+
+
+def decide(f: dict, bpm_hint: float | None, phrase_bars: int = 8) -> Grid | None:
+    """The grid from features(): tempo, beats, bar 1 and phrases."""
+    low, full, chroma, dur = f["low"], f["full"], f["chroma"], f["dur"]
+    sr = SR
+    fps = sr / HOP
     if dur < 30 or not bpm_hint:
         return None
     # The beats (2026-11-14, against Rekordbox's grids on 32 songs): tempo and which beat from the kick, the exact
@@ -250,6 +287,7 @@ def analyse(y: np.ndarray, sr: int, bpm_hint: float | None = None, phrase_bars: 
     bpm, t0 = best[1], best[2]
     period = 60.0 / bpm
     t0 = _fine_phase(_flux(full), t0, period, dur)
+    t0 = _on_the_beat(f, t0, period, dur)
     per = lambda x, times: _per(x, times, fps)
     # Bar 1: the beat where the notes change most (chords move on the bar) and the low end changes most, beat by
     # beat. Against Rekordbox's bar 1 on 32 songs (2026-11-14): 27 the same, against 21 from bar-level loudness.

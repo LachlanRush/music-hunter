@@ -1095,9 +1095,10 @@ def quality_receive(lib, track_id: int, body: bytes | Path, ext: str, quality: i
     return True
 
 
-GRID_VERSION = 7   # grids worked out before this are done again (2: tempo read at the playlist's tempo; 4: 3:2 tempo check;
+GRID_VERSION = 8   # grids worked out before this are done again (2: tempo read at the playlist's tempo; 4: 3:2 tempo check;
 #                    5: bar 1 on the first beat the low end comes in on, whole BPM taken more readily; 6, 7: where the
-#                    music ends, on the end's own phrases (grid.end_phrases), in both kinds — 2026-12-20)
+#                    music ends, on the end's own phrases (grid.end_phrases), in both kinds; 8: the beat or the off-beat
+#                    by the kick's body (grid._on_the_beat) — 2026-12-20)
 
 
 def phrase_marks() -> bool:
