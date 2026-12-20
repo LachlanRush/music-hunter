@@ -363,15 +363,8 @@ def _render(src: Path, art: Path | None, dest: Path, rate: float, title: str, ar
         tmp.unlink(missing_ok=True)
 
 
-def _style(tid: str) -> str:
-    """The marks' style for a song in rekordbox.xml (rekordbox.STYLES): [grid] mark_style, or mark_styles' for it
-    (2026-12-20: four songs of the Untitled set, one style each, to choose from)."""
-    g = CONFIG.get("grid", {})
-    return (g.get("mark_styles") or {}).get(str(tid), g.get("mark_style", "plain"))
-
-
 def _marks(grid: dict | None, duration: float, rb: dict | None = None, source: str | None = None,
-           g_: dict | None = None, rate: float = 1.0, lead: float | None = None, style: str = "plain") -> str:
+           g_: dict | None = None, rate: float = 1.0, lead: float | None = None) -> str:
     """A track's beat grid and phrase marks for Rekordbox (feedback #54). On Rekordbox's own grid when it has sent it
     (rekordbox.py; [grid] only_on_rekordbox: only then); else our grid (TEMPO: the first bar's first beat and the
     tempo), a hot cue A on the drop, and memory cues every [grid] cue_bars bars counted from the drop, named by their
@@ -382,7 +375,7 @@ def _marks(grid: dict | None, duration: float, rb: dict | None = None, source: s
     if not g.get("write_xml", True):
         return ""
     if rekordbox.valid(rb, source):
-        return rekordbox.marks(rb, g_, duration, rate, lead, style)
+        return rekordbox.marks(rb, g_, duration, rate, lead)
     if not grid or grid.get("rb") or g.get("only_on_rekordbox", False) or rate != 1.0:
         return ""
     # Rekordbox counts time from the start of the M4A's audio including the encoder's lead-in (2112 samples, 48 ms),
@@ -442,8 +435,7 @@ def _rekordbox(playlists: list[tuple], grids: dict | None = None, last: dict | N
                     f' Location="file://localhost/{where}"'
                     + (f'>{marks}</TRACK>' if (marks := _marks(
                         (gr := (grids or {}).get(tid, (None, None, None)))[0], d0["duration_s"] or 0, gr[1],
-                        d["source"], gr[2], d.get("rate") or 1.0, _lead(Path(CFG["folder"]) / folder / d["file"]),
-                        _style(tid)))
+                        d["source"], gr[2], d.get("rate") or 1.0, _lead(Path(CFG["folder"]) / folder / d["file"])))
                        else '/>'))
                 marked += 'Num="-1"' in marks
             keys.append(f'      <TRACK Key="{seen[tid]}"/>')

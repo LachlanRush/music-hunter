@@ -4,15 +4,15 @@ lines passed through 12 of 14 on its bars, 9 on ours).
 
 I export Rekordbox's collection (File > Export Collection in xml format) into a folder in my Songs share; Syncthing
 brings it to the Pi, which reads each synced song's grid and cues from it and deletes the file. The PC then finds the
-phrases on those bars (grid.phrases), and rekordbox.xml carries memory cues every [grid] cue_bars bars, counted from
-my own hot cue A when I've set one on a downbeat (my drop), else from the drop the PC found. Rekordbox's grid and my
-own cues are written back as they were, so importing rekordbox.xml doesn't change them.
+phrases on those bars (grid.phrases), and rekordbox.xml carries memory cues on them (ends()): on my own cues' phrases
+when I've set some, else on those the PC found. Rekordbox's grid and my own cues are written back as they were, so
+importing rekordbox.xml doesn't change them.
 
 2026-12-20: the laptop's files are each song as it plays in its playlist, so a set at 142 BPM sends Rekordbox copies
 sped up to 142: an export's times and tempos are converted back to the original's (the grid is kept once per song, in
 the original's time, and read at whatever speed it's played). My cues give the 8-bar phrases (only their spacing: a
-hot cue on bar 25 means phrases start on bars 1, 9, 17 …), and rekordbox.xml carries Rekordbox's grid and an unnamed
-memory cue on every 8th bar, my hot cues left out.
+hot cue on bar 25 means phrases start on bars 1, 9, 17 …), and rekordbox.xml carries Rekordbox's grid and unnamed
+memory cues every 16 bars, 5 from the start and 5 back from the end (ends()), my hot cues left out.
 """
 import mmap
 import struct
@@ -236,52 +236,39 @@ def key(rb: dict) -> str:
     return json.dumps(rb["markers"])
 
 
-def marks(rb: dict, g: dict | None, duration: float, rate: float = 1.0, lead: float | None = None,
-          style: str = "plain") -> str:
+def marks(rb: dict, g: dict | None, duration: float, rate: float = 1.0, lead: float | None = None) -> str:
     """rekordbox.xml's part for one song, as its copy on the laptop plays (sped up by `rate`; `lead`: that file's
-    lead-in, lead_in()): Rekordbox's grid, and marks on every [grid] cue_bars-th bar of the song's phrases as the app
-    has them (g: mix.grid_of, my 8-bar spacing from my cues, or my tap in the app), in a `style` (STYLES). My hot cues
-    aren't written (2026-12-20, my choice: only the 8-bar marks)."""
-    cfg = CONFIG.get("grid", {})
+    lead-in, lead_in()): Rekordbox's grid, and unnamed memory cues every [grid] cue_bars bars on the song's phrases as
+    the app has them (g: mix.grid_of, my 8-bar spacing from my cues, or my tap in the app), ends() of them. My hot cues
+    aren't written (2026-12-20, my choice)."""
     s_o = shift_of(rb)
     s_c = s_o if lead is None or rate == 1.0 else lead
     back = lambda t: (t - s_o) / rate + s_c                   # the original's Rekordbox time → the copy's
     out = [f'      <TEMPO Inizio="{max(0.0, back(m[0])):.3f}" Bpm="{m[1] * rate:.2f}" Metro="4/4" Battito="{m[2]}"/>'
            for m in rb["markers"]]
     if g and g.get("bars"):
-        step = int(cfg.get("cue_bars", 8))
-        bar = 240.0 / g["bpm"]
         bars = g["bars"]                                          # (our time: Rekordbox's less its lead-in)
-        blocks = []
-        for i in range(g["anchor"] % step, len(bars), step):
-            if bars[i] + bar > duration:
-                break
-            blocks.append(bars[i])
-        at = lambda t: f"{t / rate + s_c:.3f}"
-        out += ["      " + m for m in _styled(style, blocks, step, step * bar, at)]
+        out += [f'      <POSITION_MARK Name="" Type="0" Start="{bars[i] / rate + s_c:.3f}" Num="-1"/>'
+                for i in ends(g, duration)]
     return "\n" + "\n".join(out) + "\n    "
 
 
-# Rekordbox keeps 10 memory cues a song, loops included (2026-12-20: 28 written, 10 imported), and shows no names on
-# the waveform; hot cues aren't used (my choice, 2026-12-20: memory points only).
-STYLES = {
-    "plain": "10 unnamed memory cues, every 8 bars from the first",
-    "colours": "10 memory cues every 8 bars, blue and orange taking turns",
-    "loops": "10 memory loops, 8 bars long, on every other 8 bars (a mark every 8 bars for 160 bars), colours taking turns",
-}
-_BLUE, _ORANGE = (48, 90, 255), (224, 100, 27)
+def ends(g: dict, duration: float) -> list[int]:
+    """The bars that get a memory cue (2026-12-20, my choice): every [grid] cue_bars bars counted from the song's first
+    phrase line and back from its last, [grid] cues_each_end each side, neither of those two lines marked. The last is
+    the last 8-bar phrase line before the music ends, as for a transition (mix.auto); counted back from it, a cue that
+    would fall on or before the start's last one is left out. Rekordbox keeps 10 memory cues a song, loops included
+    (2026-12-20: 28 written, 10 imported), shows no names on the waveform and drops their colours."""
+    from . import mix
 
-
-def _styled(style: str, blocks: list[float], step: int, span: float, at) -> list[str]:
-    """POSITION_MARKs on the phrase starts `blocks` (our time; `at` gives the copy's, as text), `span` s long."""
-    mem = int(CONFIG.get("grid", {}).get("max_memory_cues", 10))
-    rgb = lambda k: ' Red="%d" Green="%d" Blue="%d"' % (_BLUE if k % 2 == 0 else _ORANGE)
-    if style == "colours":
-        return [f'<POSITION_MARK Name="" Type="0" Start="{at(t)}" Num="-1"{rgb(k)}/>' for k, t in enumerate(blocks[:mem])]
-    if style == "loops":
-        return [f'<POSITION_MARK Name="" Type="4" Start="{at(blocks[k])}" End="{at(blocks[k] + span)}" Num="-1"{rgb(n)}/>'
-                for n, k in enumerate(list(range(0, len(blocks), 2))[:mem])]
-    return [f'<POSITION_MARK Name="" Type="0" Start="{at(t)}" Num="-1"/>' for t in blocks[:mem]]
+    cfg = CONFIG.get("grid", {})
+    step, each = int(cfg.get("cue_bars", 16)), int(cfg.get("cues_each_end", 5))
+    first = g["anchor"] % 8
+    end = mix.last_bar(g, duration) + 1
+    last = first + 8 * ((end - first) // 8)
+    head = [i for i in (first + step * n for n in range(1, each + 1)) if i < last]
+    tail = [i for i in (last - step * n for n in range(each, 0, -1)) if i > (head[-1] if head else first)]
+    return head + tail
 
 
 def check() -> None:

@@ -226,17 +226,17 @@ def test_rekordbox_export_of_a_sped_up_copy(scratch, monkeypatch):
     assert '<TEMPO Inizio="0.035" Bpm="142.00"' in out and 'Num="4"' not in out
     import re
     starts = [float(x) for x in re.findall(r'Start="([\d.]+)"', out)]
-    assert starts[:3] == pytest.approx([0.035 + 32 * b * k for k in range(3)], abs=0.002)   # every 8 bars, the copy's time
+    assert starts[:3] == pytest.approx([0.035 + 64 * b * k for k in (1, 2, 3)], abs=0.002)  # every 16 bars, the copy's time
 
 
-def test_rekordbox_mark_styles():
-    """The marks' styles to choose from (2026-12-20): memory points only, 10 a song (Rekordbox's cap)."""
+def test_rekordbox_marks_from_both_ends():
+    """Memory cues every 16 bars, 5 from the first phrase line and 5 back from the last before the music ends, neither
+    of those marked (2026-12-20, my choice: Rekordbox keeps 10)."""
     from music_hunter import rekordbox
-    blocks = [16.0 * k for k in range(30)]
-    st = lambda s: rekordbox._styled(s, blocks, 8, 16.0, lambda t: f"{t:.3f}")
-    assert len(st("plain")) == 10 and all('Num="-1"' in m and 'Name=""' in m and "Red" not in m for m in st("plain"))
-    c = st("colours")
-    assert len(c) == 10 and all('Num="-1"' in m for m in c) and c[0].split("Red=")[1] != c[1].split("Red=")[1]
-    loops = st("loops")
-    assert len(loops) == 10 and all('Num="-1"' in m for m in loops)
-    assert 'Type="4" Start="0.000" End="16.000"' in loops[0] and 'Start="32.000"' in loops[1] and 'Start="288.000"' in loops[9]
+    g = {"bpm": 120.0, "bars": [1.0 + 2.0 * i for i in range(300)], "anchor": 3}   # phrases on bars 3, 11 …
+    # 200 whole bars (to 401 s): the last phrase line before the end is bar 195
+    assert rekordbox.ends(g, 402.0) == [19, 35, 51, 67, 83, 115, 131, 147, 163, 179]
+    # 120 bars: those counted back that fall on or before the start's last (83) are left out
+    assert rekordbox.ends(g, 242.0) == [19, 35, 51, 67, 83, 99]
+    # a song shorter than 16 bars gets none
+    assert rekordbox.ends({**g, "anchor": 0}, 30.0) == []

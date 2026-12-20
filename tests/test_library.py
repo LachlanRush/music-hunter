@@ -584,13 +584,14 @@ def test_rekordbox_export_brings_its_grid_back_for_phrase_marks(tmp_path, monkey
     assert '<TEMPO Inizio="0.048" Bpm="120.00" Metro="4/4" Battito="2"/>' in one
     assert 'Num="0"' not in one                                             # my hot cues aren't written
     mem = re.findall(r'Name="([^"]*)" Type="0" Start="([\d.]+)" Num="-1"', one)
-    # On my hot cue A's 8-bar spacing (bar 48 at 97.548: phrases on bars 0, 8 …), not the PC's bar 3: every 8 bars
-    # = 16 s at 120 BPM, unnamed.
-    assert mem == [("", f"{1.548 + 16 * k:.3f}") for k in range(10)]   # Rekordbox keeps 10
+    # On my hot cue A's 8-bar spacing (bar 48 at 97.548: phrases on bars 0, 8 …), not the PC's bar 3: every 16 bars
+    # = 32 s at 120 BPM, unnamed; the song's 99 bars leave no room for any counted back from its end (bar 96).
+    assert mem == [("", f"{1.548 + 32 * k:.3f}") for k in range(1, 6)]
     two = xml[xml.index('Name="Two"'):]
     assert two.count("<TEMPO") == 2
     mem = re.findall(r'Name="([^"]*)" Type="0" Start="([\d.]+)" Num="-1"', two)
-    assert mem[0] == ("", "0.048") and ("", "111.548") in mem           # the PC's bar 8; counted across the shift
+    # the PC's bar 8 (phrases on bars 0, 8 …); bars 16, 32, 48 before the shift at 100.548, 64 and 80 counted across it
+    assert [t for _, t in mem] == ["32.048", "64.048", "96.048", "127.548", "159.548"]
     # A song swapped for another version: Rekordbox's grid no longer fits, so no marks until it's analysed again.
     m4a("c.m4a")
     with conn:

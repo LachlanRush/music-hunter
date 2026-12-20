@@ -497,7 +497,7 @@ similar_bpm_tolerance = 0.06   # Find similar: only songs within this share of t
 # Dropped 2026-11-27 (#147): no grid work on the PC, no grids, cues or phrase marks in rekordbox.xml, and the Rekordbox
 # export folder isn't read. rekordbox.xml keeps the playlists and stars.
 enabled = false
-# 2026-12-20 (my choice): back on: Rekordbox's grid and an unnamed memory cue every cue_bars bars, on my 8-bar spacing.
+# 2026-12-20 (my choice): back on: Rekordbox's grid and unnamed memory cues on my phrases (cue_bars below).
 write_xml = true
 # Phrase marks only on Rekordbox's own grid (2026-11-14, my choice): its bar 1 is right more often than ours, so a song
 # gets marks once Rekordbox's export has brought its grid back (rekordbox.py); Rekordbox's grid and my own cues are
@@ -505,11 +505,11 @@ write_xml = true
 only_on_rekordbox = true
 rekordbox_shift_s = 0.048          # Rekordbox's times include the M4A encoder's lead-in, ours don't (when a file's can't be read)
 rekordbox_lag_s = 0.012            # and sit this much later still (2026-12-20: lead-in from the file's edit list + 12 ms)
-cue_bars = 8                       # (16 until 2026-12-20)
-mark_style = "plain"               # rekordbox.STYLES: plain, colours, loops
-# 2026-12-20: Untitled set songs in the other styles, to choose from (234: colours, La Musica: loops)
-mark_styles = { "182" = "colours", "38" = "loops" }
-max_memory_cues = 10              # Rekordbox keeps 10 per song (2026-12-20: 28 written, 10 imported)
+# 2026-12-20 (my choice): a memory cue every 16 bars, 5 from the start and 5 back from the end (rekordbox.ends): Rekordbox
+# keeps 10 a song and drops memory cues' colours, so every 8 bars can't cover a whole song.
+cue_bars = 16
+cues_each_end = 5
+max_memory_cues = 10              # (our own grid's marks, rekordbox.xml without Rekordbox's grid)
 
 [priority]
 # 2026-11-18 (priority.py): background work waits while the player asks for something (next song, audio, tempo copy,
