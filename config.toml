@@ -499,10 +499,11 @@ similar_bpm_tolerance = 0.06   # Find similar: only songs within this share of t
 enabled = false
 # 2026-12-20 (my choice): back on: Rekordbox's grid and unnamed memory cues on my phrases (cue_bars below).
 write_xml = true
-# Phrase marks only on Rekordbox's own grid (2026-11-14, my choice): its bar 1 is right more often than ours, so a song
-# gets marks once Rekordbox's export has brought its grid back (rekordbox.py); Rekordbox's grid and my own cues are
-# written back unchanged. false: songs without it get our own grid and cues.
-only_on_rekordbox = true
+# Phrase marks only on Rekordbox's own grid (2026-11-14, my choice: its bar 1 was right more often than ours). Off
+# 2026-12-20: ours now matches Rekordbox's tempo, beats and bar 1 on 41 of 44 songs and my cues' phrases on 19 of 21,
+# so songs without Rekordbox's grid get the same marks on ours (sync._marks); Rekordbox's grid wins when an export
+# brings it.
+only_on_rekordbox = false
 rekordbox_shift_s = 0.048          # Rekordbox's times include the M4A encoder's lead-in, ours don't (when a file's can't be read)
 rekordbox_lag_s = 0.012            # and sit this much later still (2026-12-20: lead-in from the file's edit list + 12 ms)
 # 2026-12-20 (my choice): a memory cue every 16 bars, 5 from the start and 5 back from the end (rekordbox.ends): Rekordbox

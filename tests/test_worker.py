@@ -298,30 +298,40 @@ def test_two_addresses_share_the_queue(remote, monkeypatch):
 
 def test_grid_from_the_pis_copy_into_rekordbox(remote, tmp_path, monkeypatch):
     """2026-11-13 (#54): the PC asks for a playlist song without a beat grid, works it out from the Pi's copy, and
-    rekordbox.xml carries the grid, a hot cue on the drop and memory cues every 16 bars counted from it."""
-    from music_hunter import analysis, db, sync
+    rekordbox.xml carries it. 2026-12-20: on our own grid when Rekordbox hasn't sent its, with the same marks as on
+    Rekordbox's (no hot cue on the drop); songs synced to the laptop get grids for it."""
+    from music_hunter import analysis, db, library, mix, sync
 
-    from music_hunter import library
     lib = db.connect_library()
     tid = _library_track(lib, tmp_path)
+    from music_hunter.config import CONFIG
+    monkeypatch.setitem(CONFIG["grid"], "only_on_rekordbox", True)
     assert analysis.grid_claim(lib) is None                          # §20.15: only songs in my own sets (or Rekordbox's)
-    library.add_to_mix(lib, library.create_mix(lib, "s"), tid)
-    item = analysis.grid_claim(lib)
+    sync.set_on(lib, lib.execute("SELECT id FROM playlists WHERE name = 'p'").fetchone()[0], True)
+    assert analysis.grid_claim(lib) is None                          # synced, but marks only on Rekordbox's grid
+    monkeypatch.setitem(CONFIG["grid"], "only_on_rekordbox", False)
+    item = analysis.grid_claim(lib)                                  # synced to the laptop: marks on our grid
     assert item["track_id"] == tid and item["audio"] == f"/audio/{tid}"
     assert analysis.grid_claim(lib) is None                          # asked once
     analysis.grid_receive(lib, tid, {"bpm": 120.0, "first_beat": 0.5, "drop": 64.5, "phrase_bars": 8, "agreement": 0.5})
+    with lib:
+        lib.execute("UPDATE tracks SET duration_s = 200 WHERE id = ?", (tid,))
     grid = json.loads(lib.execute("SELECT grid FROM tracks WHERE id = ?", (tid,)).fetchone()[0])
-    from music_hunter.config import CONFIG
+    g = mix.grid_of(mix._track(lib, tid))
     monkeypatch.setitem(CONFIG["grid"], "write_xml", False)
-    assert sync._marks(grid, 200) == ""                              # off while compared with Rekordbox's (2026-11-14)
+    assert sync._marks(grid, 200, g_=g) == ""                        # off while compared with Rekordbox's (2026-11-14)
     monkeypatch.setitem(CONFIG["grid"], "write_xml", True)
-    assert sync._marks(grid, 200) == ""                              # only on Rekordbox's own grid (2026-11-14)
+    monkeypatch.setitem(CONFIG["grid"], "only_on_rekordbox", True)
+    assert sync._marks(grid, 200, g_=g) == ""                        # only on Rekordbox's own grid (2026-11-14)
     monkeypatch.setitem(CONFIG["grid"], "only_on_rekordbox", False)
-    xml = sync._marks(grid, 200)
+    xml = sync._marks(grid, 200, g_=g)
     # (Rekordbox's times include the M4A encoder's 48 ms lead-in, so everything is written 48 ms later)
-    assert 'Inizio="0.548" Bpm="120.00"' in xml and 'Name="Drop" Type="0" Start="64.548" Num="0"' in xml
+    assert '<TEMPO Inizio="0.548" Bpm="120.00" Metro="4/4" Battito="1"/>' in xml and 'Num="0"' not in xml
     starts = [float(x) for x in __import__("re").findall(r'Start="([\d.]+)" Num="-1"', xml)]
-    assert starts == [round(0.548 + 32 * k, 3) for k in range(7)]           # 16 bars = 32 s at 120 BPM, to the song's end
+    # phrases on the drop's (bar 32: from bar 0); every 16 bars = 32 s at 120 BPM, the 99 bars leaving none from the end
+    assert starts == [round(0.548 + 32 * k, 3) for k in range(1, 6)]
+    xml = sync._marks(grid, 200, g_=g, rate=1.25, lead=0.0352)       # a copy sped up to 150: its own times
+    assert '<TEMPO Inizio="0.435" Bpm="150.00"' in xml and 'Start="26.035"' in xml   # (bar 16: 32.5 s / 1.25 + its lead-in)
 
 
 def test_vocals_measured_after_the_track_is_sent(remote, monkeypatch):

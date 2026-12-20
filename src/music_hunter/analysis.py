@@ -1120,13 +1120,18 @@ def _grid_due(phrase: bool) -> str:
                " OR (t.grid IS NOT NULL AND json_extract(t.grid, '$.bpm') IS NULL))"))
 
 
-def _grid_scope(phrase: bool) -> str:
+def _grid_scope(phrase: bool, synced: list[int] = ()) -> str:
     """Which songs get grids: every playlist song for the phrase marks; else (§20.15) the songs in my own sets, then
-    songs with Rekordbox's grid (ours beside it, to compare: mix.compare)."""
+    songs with Rekordbox's grid (ours beside it, to compare: mix.compare), and (2026-12-20) the songs synced to the
+    laptop while rekordbox.xml's marks can be on our own grid ([grid] only_on_rekordbox off)."""
     if phrase:
         return "t.id IN (SELECT track_id FROM playlist_tracks)"
+    g = CONFIG.get("grid", {})
+    own = g.get("write_xml", True) and not g.get("only_on_rekordbox", False) and synced
     return ("(t.id IN (SELECT pt.track_id FROM playlist_tracks pt JOIN playlists p ON p.id = pt.playlist_id"
-            " WHERE p.kind = 'mix') OR t.rb_grid IS NOT NULL)")
+            " WHERE p.kind = 'mix') OR t.rb_grid IS NOT NULL"
+            + (f" OR t.id IN (SELECT track_id FROM playlist_tracks WHERE playlist_id IN"
+               f" ({','.join(str(int(i)) for i in synced)}))" if own else "") + ")")
 
 
 def grids_waiting(lib) -> bool:
@@ -1164,7 +1169,7 @@ def grid_claim(lib) -> dict | None:
             f" EXISTS (SELECT 1 FROM playlist_tracks pt WHERE pt.track_id = t.id AND pt.playlist_id IN"
             f"  ({','.join('?' * len(synced))})) AS synced"
             " FROM tracks t WHERE t.file_path IS NOT NULL AND t.merged_into IS NULL"
-            f" AND {_grid_scope(phrase)} AND {_grid_due(phrase)}"
+            f" AND {_grid_scope(phrase, synced)} AND {_grid_due(phrase)}"
             " ORDER BY in_mix DESC, synced DESC, t.id LIMIT 1", synced).fetchone()
         if w is None:
             return None

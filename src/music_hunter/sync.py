@@ -365,10 +365,10 @@ def _render(src: Path, art: Path | None, dest: Path, rate: float, title: str, ar
 
 def _marks(grid: dict | None, duration: float, rb: dict | None = None, source: str | None = None,
            g_: dict | None = None, rate: float = 1.0, lead: float | None = None) -> str:
-    """A track's beat grid and phrase marks for Rekordbox (feedback #54). On Rekordbox's own grid when it has sent it
-    (rekordbox.py; [grid] only_on_rekordbox: only then); else our grid (TEMPO: the first bar's first beat and the
-    tempo), a hot cue A on the drop, and memory cues every [grid] cue_bars bars counted from the drop, named by their
-    distance from it ("-16", "Drop", "+16" …), at most [grid] max_memory_cues."""
+    """A track's beat grid and phrase marks for Rekordbox (feedback #54; rekordbox.marks). On Rekordbox's own grid when
+    it has sent it (rekordbox.py); else, unless [grid] only_on_rekordbox, on ours (g_: mix.grid_of), as one tempo
+    marker on our first bar. 2026-12-20: ours matched Rekordbox's tempo, every beat (25 ms) and bar 1 on 41 of 44
+    songs, and its phrases started where my cues put them on 19 of 21."""
     from . import rekordbox
 
     g = CONFIG.get("grid", {})
@@ -376,23 +376,11 @@ def _marks(grid: dict | None, duration: float, rb: dict | None = None, source: s
         return ""
     if rekordbox.valid(rb, source):
         return rekordbox.marks(rb, g_, duration, rate, lead)
-    if not grid or grid.get("rb") or g.get("only_on_rekordbox", False) or rate != 1.0:
+    if not grid or not grid.get("bpm") or not g_ or not g_.get("bars") or g.get("only_on_rekordbox", False):
         return ""
-    # Rekordbox counts time from the start of the M4A's audio including the encoder's lead-in (2112 samples, 48 ms),
-    # which our decoder skips: measured on 32 songs, its beats sat 48 ms after ours (2026-11-14).
-    shift = g.get("rekordbox_shift_s", 0.048)
-    grid = {**grid, "first_beat": grid["first_beat"] + shift, "drop": grid["drop"] + shift}
-    bar = 60.0 / grid["bpm"] * 4
-    step = bar * g.get("cue_bars", 16)
-    first = grid["drop"] - step * int(grid["drop"] // step)
-    cues = []
-    t = first
-    while t < duration - bar and len(cues) < g.get("max_memory_cues", 10):
-        n = round((t - grid["drop"]) / bar)
-        cues.append(f'      <POSITION_MARK Name="{"Drop" if n == 0 else f"{n:+d}"}" Type="0" Start="{t:.3f}" Num="-1"/>')
-        t += step
-    return (f'\n      <TEMPO Inizio="{grid["first_beat"]:.3f}" Bpm="{grid["bpm"]:.2f}" Metro="4/4" Battito="1"/>'
-            f'\n      <POSITION_MARK Name="Drop" Type="0" Start="{grid["drop"]:.3f}" Num="0"/>\n' + "\n".join(cues) + "\n    ")
+    # Our times, as Rekordbox's in the copy: plus its lead-in (rekordbox.lead_in; at its usual 48 ms when unread).
+    s = lead if lead is not None else rekordbox._shift()
+    return rekordbox.marks({"markers": [[g_["bars"][0] + s, g_["bpm"], 1]], "shift": s}, g_, duration, rate, lead)
 
 
 def _lead(f: Path) -> float | None:
@@ -490,7 +478,7 @@ def _write_xml(lib, done: list) -> None:
     tmp = _temp(xml)
     from . import mix
     grids = {str(r["id"]): (json.loads(r["grid"]) if r["grid"] else None, json.loads(r["rb_grid"]) if r["rb_grid"] else None,
-                            mix.grid_of(r) if r["rb_grid"] else None)
+                            mix.grid_of(r))
              for r in lib.execute("SELECT id, duration_s, bpm, file_path, grid, rb_grid, grid_fix FROM tracks"
                                   " WHERE grid IS NOT NULL OR rb_grid IS NOT NULL")}
     tmp.write_text(_rekordbox(done, grids, db.get_setting(lib, "rekordbox_last_import")), encoding="utf-8")

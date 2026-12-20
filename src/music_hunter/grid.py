@@ -225,7 +225,7 @@ def analyse(y: np.ndarray, sr: int, bpm_hint: float | None = None, phrase_bars: 
     dur = len(y) / sr
     if not bpm_hint:
         onset = librosa.onset.onset_strength(y=y, sr=sr, hop_length=HOP)
-        bpm_hint = float(np.atleast_1d(librosa.beat.tempo(onset_envelope=onset, sr=sr, hop_length=HOP))[0])
+        bpm_hint = float(np.atleast_1d(librosa.feature.tempo(onset_envelope=onset, sr=sr, hop_length=HOP))[0])   # (librosa.beat.tempo: gone in 1.0)
     if dur < 30 or not bpm_hint:
         return None
     # The beats (2026-11-14, against Rekordbox's grids on 32 songs): tempo and which beat from the kick, the exact
