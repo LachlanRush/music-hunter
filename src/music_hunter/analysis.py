@@ -614,6 +614,9 @@ def run_worker(server: str, once: bool = False, http=None, local=None) -> int:
     if not once and CONFIG.get("set_suggest", {}).get("enabled"):     # suggested DJ sets' searches (§20.13)
         threads.append(threading.Thread(target=_setfind_loop, args=(session(), base, shared), daemon=True,
                                         name="setfind"))
+    if not once and CONFIG.get("shazam", {}).get("enabled"):          # Shazam for the gaps in DJ sets (§20.17)
+        threads.append(threading.Thread(target=_shazam_loop, args=(session(), base, shared), daemon=True,
+                                        name="shazam"))
     if not once and hasattr(local, "vocals_later") and local.folder:   # vocals measured after each track is sent
         later = VocalsLater(local.folder / "vocals", session(), base)
         local.vocals_later = later.add
@@ -823,6 +826,54 @@ def _setfind_one(http, base: str, lane: dict) -> float:
     print(f"  {what} ({lane['name']})", flush=True)
     if result.get("retry"):
         return CFG["blocked_pause_minutes"][0] * 60
+    return 0
+
+
+def _shazam_loop(http, base: str, shared: dict) -> None:
+    """Shazam for the gaps in DJ sets (§20.17): a set's clips heard (from the Pi), or a set the Pi doesn't have
+    downloaded (through PIA when it's set up, at that address's pace), its clips cut and sent back, its audio deleted."""
+    lane = next((x for x in lanes() if x["name"] == "pia"), HOME)
+    while True:
+        try:
+            pause = _shazam_one(http, base, lane)
+        except Exception as e:  # noqa: BLE001 — never stops the worker
+            print(f"  Shazam: {str(e)[:120]}", flush=True)
+            pause = 300
+        if pause == 0:
+            shared["last_work"] = time.monotonic()
+        time.sleep(pause or 1)
+
+
+def _shazam_one(http, base: str, lane: dict) -> float:
+    """One claimed item. Returns seconds to wait before asking again (0: straight away)."""
+    from . import shazam
+
+    try:
+        r = http.post(f"{base}/shazam/claim", timeout=60)
+    except requests.RequestException:
+        return 60
+    if r.status_code == 404:
+        return 3600                                      # an app that doesn't do this yet (or it's off there)
+    if r.status_code == 204:
+        return 300
+    r.raise_for_status()
+    item = r.json()
+    root = base.rsplit("/api/worker", 1)[0]
+
+    def fetch(url: str) -> bytes:
+        g = http.get(root + url, timeout=60)
+        g.raise_for_status()
+        return g.content
+    result = shazam.do(item, fetch, path("cache") / "worker" / "shazam", lane)
+    _post(http, f"{base}/shazam/done", json={"item": item, "result": result})
+    heard = sum(len(g.get("tries") or []) for g in result.get("gaps") or [])
+    got = sum(1 for g in result.get("gaps") or [] for t in g.get("tries") or [] if t.get("match"))
+    print(f"  Shazam {item['kind']} {item['key']}: " + (result.get("error", "")[:80] or
+                                                     f"{heard} clips, {got} named") + f" ({lane['name']})", flush=True)
+    if result.get("blocked"):
+        return CONFIG["shazam"].get("blocked_pause_minutes", 30) * 60
+    if result.get("error"):
+        return CFG["blocked_pause_minutes"][0] * 60 if result.get("retry") else 60
     return 0
 
 

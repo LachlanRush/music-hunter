@@ -161,6 +161,8 @@ def score(k: Known, lines: list[dict]) -> dict:
     matched, seen, known_artists = [], set(), set()
     fits = Counter()
     for ln in lines:
+        if ln.get("shazam"):                       # named by Shazam (§20.17)
+            ln = {**ln, "artist": ln["shazam"].get("a") or "", "title": ln["shazam"].get("t") or "", "is_id": False}
         if ln.get("is_id") or not ln.get("artist") or not ln.get("title"):
             continue
         # both ways round, as sets.find_song (some lists are "Title - Artist")
@@ -613,8 +615,9 @@ def suggestions(lib, folder_id: int, limit: int | None = None) -> dict:
                       "lines": len(ls), "found": r["found"], "value": round(value(parts, r["found"], len(ls)), 3),
                       "preview": _preview_state(lib, r),
                       # (the bar names the song playing in a preview, as in a saved set)
-                      "tl": [{"s": ln.get("start_s"), "a": ln.get("artist"), "t": ln.get("title")} for ln in ls
-                             if not ln.get("is_id") and ln.get("start_s") is not None], **parts})
+                      "tl": [{"s": ln.get("start_s"), "a": (ln.get("shazam") or {}).get("a") or ln.get("artist"),
+                              "t": (ln.get("shazam") or {}).get("t") or ln.get("title")} for ln in ls
+                             if (ln.get("shazam") or not ln.get("is_id")) and ln.get("start_s") is not None], **parts})
     items.sort(key=lambda x: (-x["value"], -x["artists"], x["video_id"]))
     counts = dict(lib.execute("SELECT state, count(*) FROM set_candidates GROUP BY state").fetchall())
     queued = lib.execute("SELECT count(*) FROM set_searches WHERE state IN ('queued', 'claimed')").fetchone()[0]
@@ -649,6 +652,8 @@ def add(lib, video_id: str, folder_id: int | None = None) -> int:
                     if h:
                         lib.execute("UPDATE set_lines SET hint = ? WHERE playlist_id = ? AND position = ?"
                                     " AND status = 'pending'", (json.dumps(h), pid, i))
+            from . import shazam
+            shazam.carry(lib, video_id)                # gaps Shazam named while it was a suggestion (§20.17)
         _adopt_preview(lib, r, pid)
     with lib:
         lib.execute("UPDATE set_candidates SET state = 'added', playlist_id = ? WHERE video_id = ?", (pid, video_id))
@@ -884,6 +889,8 @@ def run_previews() -> None:
             db.log_event(lib, "set_preview_failed", error=str(e)[:200])
         finally:
             lib.close()
+        from . import shazam
+        shazam.run_plan()                                  # gaps clipped from the previews downloaded (§20.17)
     _PREVIEWS["thread"] = threading.Thread(target=loop, daemon=True, name="set-preview")
     _PREVIEWS["thread"].start()
 

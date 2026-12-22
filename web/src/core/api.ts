@@ -189,6 +189,7 @@ export interface SetLine {
   heard: boolean;            // the sound check heard it in the set
   unreleased?: boolean;      // the tracklist says it is unreleased (thread #91)
   suggestion: {track_id: number; artist: string; title: string; similarity: number} | null;
+  shazam?: {a: string | null; t: string; isrc?: string | null; n?: number} | null;   // named by Shazam (§20.17)
 }
 
 export interface SetInfo {

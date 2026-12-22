@@ -606,3 +606,31 @@ rest_weight = 0.3            # ranked by (my songs + this × lines by artists I 
 preview = true
 preview_extra = 2            # downloaded beyond those shown, so the one replacing a dismissed set is ready too
 preview_retry_hours = 24     # a failed download is tried again after this long
+
+[shazam]
+# SPEC.md §20.17 (2026-12-22, thread #106): Shazam (through shazamio, unofficial, free) for the gaps in DJ sets — IDs,
+# unreleased lines (with or without a title), songs not on YouTube Music — in saved sets and every suggested set that
+# fits a set folder (shown or not), best-fitting first. Recognised on the PC worker; a match found on YouTube Music
+# counts as found (the share found, Liked songs' Find music; a saved set downloads it and checks it by sound).
+enabled = true
+clip_s = 12                  # Shazam's own window (2026-12-22: 15 s or more gets no match)
+clips = 3                    # clips per gap, spread over its stretch (the middle one heard first)
+edge_s = 20                  # … this far in from the line's time and the next one's (where the songs are mixed)
+tight_edge_s = 4             # … closer for a short stretch (two clips); shorter still, one in the middle
+clip_bitrate = "32k"         # clips kept on the Pi (16 kHz mono Opus, ~50 KB): 32k named the songs as WAV did
+min_agree = 2                # clips that must hear the same song at consistent places in it (or one, if the line's
+                             # own text names that song). 2026-12-22: Feel The Pressure heard twice as Jeff Mills –
+                             # Late Night, the second clip 85 s further back in it
+offset_slack_s = 3           # … consistent: the later clip further into the song (within this), by no more than the
+max_rate_change = 0.3        # set moved on (plus this share: the DJ's speed) — not exactly as far, since Shazam often
+                             # knows the edit while the DJ plays a longer version (Bryson Hill – I Want You: 73 s
+                             # apart in the set, 61 s in the song) …
+skew_slack = 0.03            # … and both heard at the same speed (Shazam's time skew within this)
+request_gap_s = 20           # at least this long between Shazam requests (2026-12-22: ~13 requests a few seconds apart
+                             # got HTTP 429 for ~10 min)
+requests_per_day = 600
+blocked_pause_minutes = 30   # after a 429
+sets_per_day = 20            # sets whose audio isn't on the Pi (hidden suggestions) downloaded for their clips
+recheck_days = 30            # an unmatched gap heard again (from its kept clips); a match not on YouTube Music looked
+                             # for again; a failed set download tried again
+claim_timeout_minutes = 60

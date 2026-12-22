@@ -24,7 +24,7 @@ from pydantic import BaseModel
 
 from fastapi.staticfiles import StaticFiles
 
-from . import analysis, db, find, jobs, library, mix, priority, ratings, reweight, set_suggest, sets, sync, veto
+from . import analysis, db, find, jobs, library, mix, priority, ratings, reweight, set_suggest, sets, shazam, sync, veto
 from .config import CONFIG, path, resolve
 from .results import results as results_data
 from .scoring import pool_tracks
@@ -1577,6 +1577,7 @@ def _maintenance() -> None:
             if CONFIG["worker"]["mode"] != "remote" and set_suggest.waiting(lib):
                 set_suggest.run_local()
             set_suggest.run_checks()                  # (then the previews of the sets shown, thread #100)
+            shazam.run_plan()                         # gaps in DJ sets to Shazam, matches applied (§20.17)
             analysis.wake_for_grids(lib)              # songs in my sets waiting for their beat grids (§20.15)
             # Playlist tracks due for their M4A (SPEC.md §19): the PC only wakes for work.
             if CONFIG["worker"]["mode"] == "remote" and analysis.quality_waiting(lib) \
@@ -1918,6 +1919,34 @@ def setfind_done(body: dict) -> dict:
     if item["kind"] == "read":
         set_suggest.run_checks()                 # its songs looked for on YouTube Music before it's shown (#91)
     return {"ok": True}
+
+
+@app.post("/api/worker/shazam/claim", dependencies=[Depends(worker_auth)])
+def shazam_claim():
+    """The next set's gaps to Shazam, or a set to download for its clips (§20.17)."""
+    lib = db.connect_library()
+    db.set_setting(lib, "worker_seen", time.time(), log=False)
+    if not shazam.enabled():
+        return Response(status_code=404)
+    item = shazam.claim(lib)
+    return item if item else Response(status_code=204)
+
+
+@app.get("/api/worker/shazam/clip", dependencies=[Depends(worker_auth)])
+def shazam_clip(file: str):
+    f = shazam.clip_ok(file)
+    if f is None:
+        raise HTTPException(404, "No such clip")
+    return FileResponse(f, media_type="audio/ogg")
+
+
+@app.post("/api/worker/shazam/done", dependencies=[Depends(worker_auth)])
+def shazam_done(body: dict) -> dict:
+    """What Shazam heard ({"item": …, "result": …}); matches are looked for on YouTube Music in the background."""
+    item, result = body.get("item") or {}, body.get("result") or {}
+    if item.get("kind") not in ("recognise", "download"):
+        raise HTTPException(400, "Unknown item")
+    return shazam.receive(db.connect_library(), item, result)
 
 
 @app.post("/api/worker/quality/claim", dependencies=[Depends(worker_auth)])

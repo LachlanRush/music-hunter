@@ -71,6 +71,7 @@
   const isId = (x: string | null | undefined) => !x || /^(id|\?+)$/i.test(x.trim());
   function lineNote(l: NonNullable<typeof st>["lines"][number]): string {
     if (l.status === "pending") return busy(p?.job) ? "Finding…" : "Not looked for yet";
+    if (l.shazam && l.status === "not_found" && l.reason?.startsWith("not on")) return "Named by Shazam · not on YouTube Music";
     if (l.status === "id") return l.unreleased ? "Unreleased" : "Unreleased or unknown";
     if (l.status === "not_found" && l.unreleased) return "Unreleased";
     if (l.status === "not_found") return l.reason?.startsWith("not on") ? "Not on YouTube Music" : (l.reason ?? "Not found");

@@ -405,13 +405,16 @@ def orient(rows: list[tuple[str, tuple[str, str] | None]]) -> tuple[list[tuple[s
 
 def orient_set(conn: sqlite3.Connection, playlist_id: int) -> int:
     """Turn a saved set's lines the right way round (orient), from the songs found so far. Returns how many changed."""
-    rows = conn.execute("SELECT l.position, l.raw, l.artist, l.title, t.artist AS fa, t.title AS ft FROM set_lines l"
+    rows = conn.execute("SELECT l.position, l.raw, l.artist, l.title, l.shazam, t.artist AS fa, t.title AS ft"
+                        " FROM set_lines l"
                         " LEFT JOIN tracks t ON t.id = l.track_id AND l.status = 'found'"
                         " WHERE l.playlist_id = ? ORDER BY l.position", (playlist_id,)).fetchall()
     ways, title_first = orient([(r["raw"], (r["fa"], r["ft"]) if r["fa"] is not None else None) for r in rows])
     changed = 0
     with conn:
         for r, w in zip(rows, ways):
+            if r["shazam"]:                        # named by Shazam (§20.17), not by the tracklist's text
+                continue
             if w and w != (r["artist"] or "", r["title"] or ""):
                 conn.execute("UPDATE set_lines SET artist = ?, title = ? WHERE playlist_id = ? AND position = ?",
                              (w[0], w[1], playlist_id, r["position"]))
@@ -645,18 +648,18 @@ def run(conn: sqlite3.Connection, playlist_id: int, progress=None, pasted: str |
         report(0, 0, "Reading the comments")
         refill_gaps(conn, playlist_id, s)
     # Lines read as IDs before the parser knew white labels by catalogue number (thread #91) are looked for now
-    for r in conn.execute("SELECT position, raw FROM set_lines WHERE playlist_id = ? AND status = 'id'",
-                          (playlist_id,)).fetchall():
+    for r in conn.execute("SELECT position, raw FROM set_lines WHERE playlist_id = ? AND status = 'id'"
+                          " AND shazam IS NULL", (playlist_id,)).fetchall():
         again = parse_line(r["raw"])
         if again is not None and not again.is_id:
             with conn:
                 conn.execute("UPDATE set_lines SET status = 'pending', artist = ?, title = ? WHERE playlist_id = ?"
                              " AND position = ?", (again.artist, again.title, playlist_id, r["position"]))
     # Lines not found by name are looked for again (near names, thread #102); ones now read as unreleased become IDs
-    for r in conn.execute("SELECT position, raw, reason FROM set_lines WHERE playlist_id = ? AND status = 'not_found'",
-                          (playlist_id,)).fetchall():
+    for r in conn.execute("SELECT position, raw, reason, shazam FROM set_lines WHERE playlist_id = ?"
+                          " AND status = 'not_found'", (playlist_id,)).fetchall():
         again = parse_line(r["raw"])
-        if again is not None and again.is_id:
+        if again is not None and again.is_id and not r["shazam"]:   # (a line Shazam named keeps its name, §20.17)
             _line(conn, playlist_id, r["position"], "id", None)
         elif (r["reason"] or "").startswith(NOT_ON_YTM):
             _line(conn, playlist_id, r["position"], "pending", None)
@@ -743,6 +746,8 @@ def run(conn: sqlite3.Connection, playlist_id: int, progress=None, pasted: str |
     report(total, total, "Checking by sound")
     sound_check(conn, playlist_id)
     report(total, total, "Done")
+    from . import shazam
+    shazam.run_plan()                              # its gaps, for Shazam (§20.17)
     return out
 
 
@@ -838,6 +843,8 @@ def delete(conn: sqlite3.Connection, playlist_id: int) -> None:
     s = conn.execute("SELECT track_id, key FROM sets WHERE playlist_id = ?", (playlist_id,)).fetchone()
     if s:
         set_suggest.set_deleted(conn, s["key"])          # (from the suggestions: not suggested again, thread #100)
+        from . import shazam
+        shazam.forget(conn, s["key"])
     with conn:
         conn.execute("DELETE FROM set_lines WHERE playlist_id = ?", (playlist_id,))
         conn.execute("DELETE FROM sets WHERE playlist_id = ?", (playlist_id,))
@@ -863,7 +870,8 @@ def view(conn: sqlite3.Connection, playlist_id: int) -> dict | None:
                       "reason": r["reason"], "track_id": r["track_id"], "similarity": r["similarity"],
                       "heard": r["similarity"] is not None and r["similarity"] >= CFG["sound_check"],
                       "unreleased": bool((parse_line(r["raw"]) or Line(None, "")).extra.get("unreleased")),
-                      "suggestion": json.loads(r["suggestion"]) if r["suggestion"] else None})
+                      "suggestion": json.loads(r["suggestion"]) if r["suggestion"] else None,
+                      "shazam": json.loads(r["shazam"]) if r["shazam"] else None})
     return {"source": s["source"], "url": s["url"], "title": s["title"], "channel": s["channel"],
             "duration_s": s["duration_s"], "track_id": s["track_id"] if s["file_path"] else None,
             "gain_db": s["gain_db"], "tracklist": s["tracklist"], "info": json.loads(s["info"] or "{}"),

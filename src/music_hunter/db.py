@@ -308,6 +308,39 @@ CREATE TABLE IF NOT EXISTS set_candidates (
     playlist_id INTEGER                 -- the set made from it (Add)
 );
 
+-- §20.17 (2026-12-22, thread #106): Shazam for the gaps in DJ sets (saved and suggested), one row per gap, keyed by the
+-- set (its YouTube / Mixcloud key) and the line's time, so a suggestion's results carry over when it is added.
+CREATE TABLE IF NOT EXISTS shazam_gaps (
+    key        TEXT NOT NULL,
+    at         INTEGER NOT NULL,        -- the line's time in the set (s)
+    end_s      REAL,                    -- the end of its stretch (the next line's time)
+    raw        TEXT,                    -- the line as written
+    near       TEXT,                    -- JSON [[artist, title]]: the songs either side (a mix running in isn't a match)
+    text       TEXT,                    -- JSON [artist, title] the line names, if any
+    rank       INTEGER,                 -- the set's place in the order sets are listened to
+    state      TEXT NOT NULL,           -- new (no clips yet) | ready | claimed | matched | unmatched
+    clips      TEXT,                    -- JSON [{start, file}]: kept while unmatched, for the monthly check
+    matches    TEXT,                    -- JSON: every answer so far [{start, at, k, a, t, isrc, offset, skew}]
+    result     TEXT,                    -- JSON {k, a, t, isrc, n}: the song, once matched
+    tries      INTEGER NOT NULL DEFAULT 0,
+    claimed_at TEXT,
+    tried_at   TEXT,
+    next_at    TEXT,                    -- unmatched: when it's heard again
+    yt         TEXT,                    -- JSON {v, a, t, by}: the match on YouTube Music ({} = not there)
+    yt_at      TEXT,                    -- … looked for when
+    PRIMARY KEY (key, at)
+);
+
+-- … and the sets whose audio isn't on the Pi (hidden suggestions): downloaded by the PC for their clips, then deleted.
+CREATE TABLE IF NOT EXISTS shazam_sets (
+    key        TEXT PRIMARY KEY,
+    rank       INTEGER,
+    state      TEXT NOT NULL,           -- queued | claimed | done | failed
+    claimed_at TEXT,
+    tried_at   TEXT,
+    error      TEXT
+);
+
 -- v5: notes sent from the feedback box at the bottom of every page, for later review.
 CREATE TABLE IF NOT EXISTS feedback (
     id      INTEGER PRIMARY KEY,
@@ -466,6 +499,7 @@ MIGRATIONS = [
     ("set_candidates", "found", "INTEGER"),            # lines found on YouTube Music (an upper bound if not searched)
     ("set_candidates", "checked_at", "TEXT"),
     ("set_lines", "hint", "TEXT"),                     # JSON {"v", "a", "t"}: found when the set was suggested
+    ("set_lines", "shazam", "TEXT"),                   # JSON {"a", "t", "isrc", "n"}: named by Shazam (§20.17)
     # thread #100: a suggested set's audio, downloaded (~130 kbps) before I listen, so it can be previewed in the app
     ("set_candidates", "preview_track_id", "INTEGER"),  # its track (origin 'set', in library/sets/), once downloaded
     ("set_candidates", "preview_error", "TEXT"),       # why the last download failed
