@@ -276,11 +276,40 @@ def check_one(lib, yt) -> bool:
                 hit = {"v": item.video_id, "a": item.artist, "t": item.title}
         checked.append(hit)
     found = sum(1 for h in checked if h)
+    _orient(ls, checked)                          # "Title - Artist" lists turned the right way round (thread #104)
     with lib:
-        lib.execute("UPDATE set_candidates SET checked = ?, found = ?, checked_at = datetime('now') WHERE video_id = ?",
-                    (json.dumps(checked), found, video_id))
+        lib.execute("UPDATE set_candidates SET checked = ?, found = ?, lines = ?, checked_at = datetime('now')"
+                    " WHERE video_id = ?", (json.dumps(checked), found, json.dumps(ls), video_id))
     db.log_event(lib, "set_checked", video_id=video_id, found=found, total=total, searched=True)
     return True
+
+
+def _orient(ls: list[dict], checked: list) -> int:
+    """A stored tracklist's lines turned the right way round from the songs found for them (sets.orient), in place.
+    Returns how many changed."""
+    from . import sets
+
+    hits = checked if isinstance(checked, list) and len(checked) == len(ls) else [None] * len(ls)
+    ways, _ = sets.orient([(ln.get("raw") or "", (h["a"], h["t"]) if h else None) for ln, h in zip(ls, hits)])
+    changed = 0
+    for ln, w in zip(ls, ways):
+        if w and w != (ln.get("artist") or "", ln.get("title") or ""):
+            ln["artist"], ln["title"] = w
+            changed += 1
+    return changed
+
+
+def orient_all(lib) -> int:
+    """Every suggestion checked so far, its lines turned the right way round (once, from sets.orient_all)."""
+    n = 0
+    for r in lib.execute("SELECT video_id, lines, checked FROM set_candidates WHERE lines IS NOT NULL"
+                         " AND checked IS NOT NULL").fetchall():
+        ls = json.loads(r["lines"] or "[]")
+        if _orient(ls, json.loads(r["checked"] or "null")):
+            with lib:
+                lib.execute("UPDATE set_candidates SET lines = ? WHERE video_id = ?", (json.dumps(ls), r["video_id"]))
+            n += 1
+    return n
 
 
 def fits_youtube(found, total) -> bool:

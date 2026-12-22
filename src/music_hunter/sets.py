@@ -362,6 +362,79 @@ def find_song(yt, artist: str, title: str, catalogue: str | None = None):
     return None, f"{NOT_ON_YTM} under this artist and title"
 
 
+# --- which way round (thread #104) ------------------------------------------------------------
+# Some tracklists write "Title - Artist" (Sam Alfred – Paradise City's comment). find_song tries both ways, so the songs
+# are found, but the lines kept the names the wrong way round wherever a line itself is shown: the player bar and lock
+# screen while the set plays ("Bryson Hill" by "Unreleased"), songs not found, the suggestions' lists. Each found song
+# says which way its line was written; lines not found follow the tracklist's majority.
+
+def _way(artist: str, title: str, found_artist: str, found_title: str) -> int:
+    """+1 if the song found matches the line as written (artist - title), -1 the other way round, 0 neither or both."""
+    got = names.song(found_artist or "", found_title or "")
+
+    def fits(a: str, t: str) -> bool:
+        s = names.song(a, t)
+        return bool(s.title and s.artists) and (got.same_song(s) or got.near_song(s))
+    straight, turned = fits(artist, title), fits(title, artist)
+    return int(straight and not turned) - int(turned and not straight)
+
+
+def _turnable(raw: str) -> Line | None:
+    """The line as its text reads, if it names an artist and a title that could be either way round (not IDs, an
+    artist's unreleased song with no title, or white labels)."""
+    p = parse_line(raw or "")
+    if p is None or p.is_id or not p.artist or not p.title or p.extra.get("catalogue"):
+        return None
+    return p
+
+
+def orient(rows: list[tuple[str, tuple[str, str] | None]]) -> tuple[list[tuple[str, str] | None], bool]:
+    """rows: each line's text and the song found for it ((artist, title), or None). Returns each line's (artist,
+    title) the right way round (None: leave the line as it is), and whether the tracklist writes titles first."""
+    parsed = [_turnable(raw) for raw, _ in rows]
+    votes = [_way(p.artist, p.title, *found) if p and found else 0 for p, (_, found) in zip(parsed, rows)]
+    title_first = sum(v < 0 for v in votes) > sum(v > 0 for v in votes)
+    out = []
+    for p, v in zip(parsed, votes):
+        if p is None:
+            out.append(None)
+        else:
+            out.append((p.title, p.artist) if v < 0 or (v == 0 and title_first) else (p.artist, p.title))
+    return out, title_first
+
+
+def orient_set(conn: sqlite3.Connection, playlist_id: int) -> int:
+    """Turn a saved set's lines the right way round (orient), from the songs found so far. Returns how many changed."""
+    rows = conn.execute("SELECT l.position, l.raw, l.artist, l.title, t.artist AS fa, t.title AS ft FROM set_lines l"
+                        " LEFT JOIN tracks t ON t.id = l.track_id AND l.status = 'found'"
+                        " WHERE l.playlist_id = ? ORDER BY l.position", (playlist_id,)).fetchall()
+    ways, title_first = orient([(r["raw"], (r["fa"], r["ft"]) if r["fa"] is not None else None) for r in rows])
+    changed = 0
+    with conn:
+        for r, w in zip(rows, ways):
+            if w and w != (r["artist"] or "", r["title"] or ""):
+                conn.execute("UPDATE set_lines SET artist = ?, title = ? WHERE playlist_id = ? AND position = ?",
+                             (w[0], w[1], playlist_id, r["position"]))
+                changed += 1
+    if changed:
+        db.log_event(conn, "set_lines_turned", playlist_id=playlist_id, lines=changed, title_first=title_first)
+    return changed
+
+
+def orient_all(conn: sqlite3.Connection) -> int:
+    """Once (thread #104, 2026-12-22): every saved set's lines and every checked suggestion's turned the right way
+    round. Returns how many sets changed."""
+    from . import set_suggest
+
+    if db.get_setting(conn, "set_lines_oriented"):
+        return 0
+    n = sum(1 for (pid,) in conn.execute("SELECT playlist_id FROM sets").fetchall() if orient_set(conn, pid))
+    n += set_suggest.orient_all(conn)
+    db.set_setting(conn, "set_lines_oriented", True, log=False)
+    db.log_event(conn, "set_lines_oriented", sets=n)
+    return n
+
+
 def _find_white_label(yt, title: str, catalogue: str):
     """An upload whose video title holds both the title and the catalogue number, as whole words (thread #91:
     "Unknown ─ Untitled A [STE001]" on soundBots' channel)."""
@@ -666,6 +739,7 @@ def run(conn: sqlite3.Connection, playlist_id: int, progress=None, pasted: str |
         _sync_members(conn, playlist_id)
         db.log_event(conn, "set_song_found", playlist_id=playlist_id, track_id=tid, video_id=best.video_id)
     _sync_members(conn, playlist_id)
+    orient_set(conn, playlist_id)                  # "Title - Artist" lists: names the right way round (thread #104)
     report(total, total, "Checking by sound")
     sound_check(conn, playlist_id)
     report(total, total, "Done")

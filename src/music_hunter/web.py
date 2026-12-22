@@ -128,6 +128,7 @@ async def lifespan(app):
     try:
         from . import sets as sets_mod
         sets_mod.requeue_new_finds(conn)            # ID lines now readable as white labels (thread #91)
+        sets_mod.orient_all(conn)                   # #104: "Title - Artist" lists turned the right way round (once)
     except Exception as e:  # noqa: BLE001 — never block start-up
         db.log_event(conn, "set_requeue_failed", error=str(e)[:200])
     threading.Thread(target=_maintenance, daemon=True, name="maintenance").start()

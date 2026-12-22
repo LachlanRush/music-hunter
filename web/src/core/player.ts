@@ -818,8 +818,10 @@ export class Player {
     if (!this.source?.set || this.pos !== 0 || !this.setInfo) return f;
     const line = currentLine(this.setInfo.lines, at);
     const song = line?.track_id != null ? this.all.find((x) => x.id === line.track_id) : undefined;
-    const shown = line && (line.title || line.artist)
-      ? {...f, title: line.title || "ID", artist: line.artist || "", art: song?.art ?? f.art} : f;
+    // (a found song by its own name: the tracklist may have it "Title - Artist" or misspelt, thread #104)
+    const shown = song ? {...f, title: song.title, artist: song.artist, art: song.art ?? f.art}
+      : line && (line.title || line.artist)
+        ? {...f, title: line.title || (line.unreleased ? "Unreleased" : "ID"), artist: line.artist || ""} : f;
     const key = line ? line.position : -1;
     if (key !== this.lineShown) {
       this.lineShown = key;

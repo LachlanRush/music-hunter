@@ -104,6 +104,31 @@ describe("playing a set", () => {
   });
 });
 
+describe("naming the song playing in a set (thread #104)", () => {
+  it("uses the found song's own names, and Unreleased for an artist's unreleased song", async () => {
+    const engine = new FakeEngine();
+    const player = new Player(engine, () => {});
+    const p = {
+      id: 25, name: "Paradise City", description: null, image: null, tracks: [song(100)], min_stars: 0,
+      back_restart_s: 5, phone_headroom_db: 6, folder_id: null, kind: "set",
+      tempo: {on: false, bpm: null, target: 120, auto: 120, max_stretch: 1},
+      set: {source: "youtube", url: "", title: "Paradise City", channel: "Radio", duration_s: 3600, track_id: 50,
+            gain_db: 0, tracklist: "comment", info: {}, overlap_s: 30,
+            lines: [line(0, 0, {artist: "T0", title: "A0"}),                         // written title first
+                    line(1, 565, {artist: "Bryson Hill", title: null, status: "id", track_id: null, unreleased: true})]},
+    } as Playlist;
+    player.playSet(p, 10);
+    await new Promise((r) => setTimeout(r, 0));
+    engine.emit({type: "time"});
+    let s = player.state.get();
+    expect([s.track?.title, s.track?.artist]).toEqual(["T0", "A0"]);
+    player.seek(1002);
+    engine.emit({type: "time"});
+    s = player.state.get();
+    expect([s.track?.title, s.track?.artist]).toEqual(["Unreleased", "Bryson Hill"]);
+  });
+});
+
 describe("a set in the playback log (thread #109)", () => {
   it("logs the set's song, then each change of the song shown with its line and the place in the set", async () => {
     const sent: [string, Record<string, unknown>][] = [];

@@ -296,3 +296,24 @@ def test_sets_with_too_many_missing_songs_are_not_suggested(lib, monkeypatch):
     assert {t for _, t in calls if t.startswith("Song ")} == {"Song 0", "Song 1"}    # unreleased ones searched too
     shown_ = {x["video_id"] for x in set_suggest.suggestions(lib, FOLDER['id'])["items"]}
     assert shown_ == {"good0000003", "unrel000004"}
+
+
+def test_checked_suggestion_turned_round(lib, monkeypatch):
+    """Thread #104: a suggestion whose tracklist writes "Title - Artist" is stored the right way round once checked."""
+    from music_hunter import sets
+    from music_hunter.sources import Item
+
+    setup_mine(lib)
+    monkeypatch.setitem(CONFIG["set_suggest"], "min_found", 0.5)
+    rows = [("At Night", "X CLUB."), ("Cyan", "Clouds")] + [(f"T{i}", f"N{i}") for i in range(8)]
+    ls = [{"start_s": 60.0 * i, "raw": f"{t} - {a}", "artist": t, "title": a, "is_id": False}
+          for i, (t, a) in enumerate(rows)]
+    with lib:
+        lib.execute("INSERT INTO set_candidates (video_id, title, state) VALUES ('turned00001', 'S', 'claimed')")
+    set_suggest.receive_read(lib, "turned00001", {"title": "S", "channel": "Ch", "duration": 3600, "source": "comment",
+                                                  "details": {}, "lines": ls})
+    # YouTube Music has them the usual way round (artist, title)
+    monkeypatch.setattr(sets, "find_song", lambda yt, a, t, c=None: (Item(t, a, None, f"v{t}"[:11]), None))
+    check_all(lib)
+    stored = json.loads(lib.execute("SELECT lines FROM set_candidates").fetchone()[0])
+    assert [(ln["artist"], ln["title"]) for ln in stored][:2] == [("X CLUB.", "At Night"), ("Clouds", "Cyan")]

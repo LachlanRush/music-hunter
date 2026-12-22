@@ -356,3 +356,74 @@ def test_saved_set_gaps_filled_once(scratch, monkeypatch):
     assert sets.requeue_new_finds(conn) == []                              # once
     sets.run(conn, pid)
     assert reads == [True]
+
+
+PARADISE = ("0:00 - Feel the friction - Sam Alfred\n4:00 - Din da da - Wolters\n8:00 - Unreleased - Bryson Hill\n"
+            "12:00 - Higher (Unreleased) - Sam Alfred x Interpol\n16:00 - Space Bear - Sam Alfred")
+
+
+def test_title_first_tracklists_turned_round():
+    """Thread #104: Paradise City's comment wrote "Title - Artist"; the songs found say which way round it is."""
+    raws = PARADISE.splitlines()
+    found = [("Sam Alfred", "Feel The Friction (Extended Mix)"), ("WOLTERS", "Din Da Da"), None, None, None]
+    ways, title_first = sets.orient(list(zip(raws, found)))
+    assert title_first
+    assert ways == [("Sam Alfred", "Feel the friction"), ("Wolters", "Din da da"), None,
+                    ("Sam Alfred x Interpol", "Higher"), ("Sam Alfred", "Space Bear")]
+    # written the usual way: left alone; a found song speaks for its own line even against the majority
+    ways, title_first = sets.orient([("0:00 A - One", ("A", "One")), ("2:00 B - Two", ("B", "Two")),
+                                     ("4:00 Three - C", ("C", "Three")), ("6:00 D - Four", None)])
+    assert not title_first and ways == [("A", "One"), ("B", "Two"), ("C", "Three"), ("D", "Four")]
+    # nothing found yet: as written
+    assert sets.orient([(raws[0], None)]) == ([("Feel the friction", "Sam Alfred")], False)
+
+
+def test_set_job_turns_title_first_lines(scratch, monkeypatch):
+    root, conn = scratch
+    meta = {"title": "Paradise City", "channel": "Radio", "duration": 1200, "thumbnail": None, "chapters": [],
+            "description": "", "comments": [{"text": PARADISE, "like_count": 1}]}
+    monkeypatch.setattr(sets, "read_info", lambda source, url, comments=True: meta)
+    backend = FakeBackend(root, {"vidSET00000": [vec(0)] * 40, "ff000000001": [vec(1)] * 6,
+                                 "dd000000001": [vec(2)] * 6})
+    monkeypatch.setattr(analysis, "backend", lambda: backend)
+    yt = SearchYT([Item("Sam Alfred", "Feel The Friction", "ff000000001"), Item("Wolters", "Din Da Da", "dd000000001")])
+    monkeypatch.setattr("music_hunter.sources.YouTubeMusic", lambda *a, **k: yt)
+    pid = sets.create(conn, "https://www.youtube.com/watch?v=vidSET00000")
+    sets.save_lines(conn, pid, sets.parse(PARADISE), "comment", {})
+    with conn:
+        conn.execute("UPDATE sets SET tracklist = 'comment' WHERE playlist_id = ?", (pid,))
+    sets.run(conn, pid)
+    got = [(ln["artist"], ln["title"], ln["status"], ln["unreleased"]) for ln in sets.view(conn, pid)["lines"]]
+    assert got == [("Sam Alfred", "Feel the friction", "found", False), ("Wolters", "Din da da", "found", False),
+                   ("Bryson Hill", None, "id", True), ("Sam Alfred x Interpol", "Higher", "not_found", True),
+                   ("Sam Alfred", "Space Bear", "not_found", False)]
+    assert sets.orient_set(conn, pid) == 0                               # the right way round stays so
+    sets.run(conn, pid)
+    assert [(ln["artist"], ln["title"]) for ln in sets.view(conn, pid)["lines"]] == [g[:2] for g in got]
+
+
+def test_saved_and_suggested_sets_turned_once(scratch):
+    from music_hunter import set_suggest
+
+    root, conn = scratch
+    pid = sets.create(conn, "https://www.youtube.com/watch?v=vidSET00000")
+    sets.save_lines(conn, pid, sets.parse(PARADISE), "comment", {})
+    with conn:
+        tid = conn.execute("INSERT INTO tracks (artist, title, origin) VALUES ('Sam Alfred', 'Feel The Friction',"
+                           " 'library')").lastrowid
+        conn.execute("UPDATE set_lines SET status = 'found', track_id = ? WHERE playlist_id = ? AND position = 0",
+                     (tid, pid))
+    ls = [{"start_s": ln.start_s, "raw": ln.raw, "artist": ln.artist, "title": ln.title, "is_id": ln.is_id,
+           "together": ln.together} for ln in sets.parse(PARADISE)]
+    hits = [{"v": "ff000000001", "a": "Sam Alfred", "t": "Feel The Friction"},
+            {"v": "dd000000001", "a": "Wolters", "t": "Din Da Da"}, None, None, None]
+    with conn:
+        conn.execute("INSERT INTO set_candidates (video_id, title, state, lines, checked) VALUES"
+                     " ('sugg0000001', 'Paradise', 'read', ?, ?)", (json.dumps(ls), json.dumps(hits)))
+    assert sets.orient_all(conn) == 2
+    assert sets.orient_all(conn) == 0                                    # once
+    assert [(ln["artist"], ln["title"]) for ln in sets.view(conn, pid)["lines"]][3] == ("Sam Alfred x Interpol", "Higher")
+    stored = json.loads(conn.execute("SELECT lines FROM set_candidates").fetchone()[0])
+    assert [(ln["artist"], ln["title"]) for ln in stored][:2] == [("Sam Alfred", "Feel the friction"),
+                                                                  ("Wolters", "Din da da")]
+    assert set_suggest._orient(stored, hits) == 0
