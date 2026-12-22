@@ -317,3 +317,35 @@ def test_checked_suggestion_turned_round(lib, monkeypatch):
     check_all(lib)
     stored = json.loads(lib.execute("SELECT lines FROM set_candidates").fetchone()[0])
     assert [(ln["artist"], ln["title"]) for ln in stored][:2] == [("X CLUB.", "At Night"), ("Clouds", "Cyan")]
+
+
+def test_share_found_is_a_weight_above_the_floor(lib, monkeypatch):
+    """Thread #101: below `min_found` a set is hidden; above it, the share found scales its place in the list, so a
+    set with many of my songs and some gaps can beat a fuller one with few. Sets judged on their text alone at the
+    old 80% are checked again once."""
+    setup_mine(lib)
+    monkeypatch.setitem(CONFIG["set_suggest"], "min_found", 0.8)
+    mine = [("X CLUB.", "At Night"), ("Cyan", "Clouds")]                   # 5★ + 4★: 3.5 points
+    cases = {
+        "gappymine01": lines(*mine, *[(f"N{i}", f"T{i}") for i in range(7)]) + lines(*[("ID", "ID")] * 3),  # 9 of 12
+        "fullfew0002": lines(("X CLUB.", "At Night"), *[(f"M{i}", f"S{i}") for i in range(9)]),             # 10 of 10
+        "toogappy003": lines(*mine, *[(f"P{i}", f"R{i}") for i in range(6)]) + lines(*[("ID", "ID")] * 10), # 8 of 18
+    }
+    for vid, ls in cases.items():
+        with lib:
+            lib.execute("INSERT INTO set_candidates (video_id, title, state) VALUES (?, ?, 'claimed')", (vid, vid))
+        set_suggest.receive_read(lib, vid, {"title": vid, "channel": "Ch", "duration": 3600, "source": "comment",
+                                            "details": {}, "lines": ls})
+    find_all(monkeypatch)
+    check_all(lib)                                                         # at 80% only the full one is searched
+    assert {x["video_id"] for x in set_suggest.suggestions(lib, FOLDER["id"])["items"]} == {"fullfew0002"}
+    assert lib.execute("SELECT checked FROM set_candidates WHERE video_id = 'gappymine01'").fetchone()[0] is None
+
+    monkeypatch.setitem(CONFIG["set_suggest"], "min_found", 0.5)
+    assert set_suggest.recheck_text_skipped(lib) == 2
+    assert set_suggest.recheck_text_skipped(lib) == 0                     # once
+    check_all(lib)
+    out = set_suggest.suggestions(lib, FOLDER["id"])["items"]
+    assert [x["video_id"] for x in out] == ["gappymine01", "fullfew0002"]  # 3.5 × 0.75 beats 2 × 1; 8 of 18 hidden
+    assert out[0]["found"] == 9 and out[0]["value"] == round(3.5 * 9 / 12, 3)
+    assert lib.execute("SELECT checked FROM set_candidates WHERE video_id = 'gappymine01'").fetchone()[0] is not None

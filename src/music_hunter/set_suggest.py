@@ -212,6 +212,16 @@ def shown(parts: dict) -> bool:
 # A set whose tracklist is full of IDs, unreleased songs or songs YouTube Music doesn't have isn't worth suggesting
 # (DART & Kyle Starkey at Paradise City: 13 of 20 found). Each line is looked for as a set's song would be
 # (sets.find_song: searches only, nothing downloaded) before the set is shown; it needs `min_found` of its lines.
+# Above that floor the share found is a weight, not a cut (thread #101, 2026-12-22): at 80% as a cut, 44 of the first
+# 48 sets checked were hidden, a set with 4 of my songs at 78% among them; now a set full of my songs with gaps can
+# still rank high, and between two similar sets the fuller one wins.
+
+def value(parts: dict, found=None, total=None) -> float:
+    """A suggestion's place in the list: my songs, plus `rest_weight` for each line by an artist I know (net of
+    disliked artists and Find music + / −), times the share of its tracklist on YouTube Music (1 if not known)."""
+    share = found / total if total and found is not None else 1.0
+    return (parts["songs"] + CFG.get("rest_weight", 0.3) * parts["rest"]) * share
+
 
 def _missing_in_text(lines: list[dict]) -> int:
     """Lines the tracklist itself says can't be found: IDs and songs without a title. (Songs marked unreleased with a
@@ -246,7 +256,7 @@ def check_one(lib, yt) -> bool:
         ls = json.loads(r["lines"] or "[]")
         parts = score(k, ls)
         if shown(parts):
-            key = (parts["songs"], parts["rest"], parts["artists"])
+            key = (value(parts), parts["artists"])
             if best is None or key > best[0]:
                 best = (key, r["video_id"], ls, json.loads(r["checked"] or "null"))
     if best is None:
@@ -613,11 +623,12 @@ def suggestions(lib, folder_id: int, limit: int | None = None) -> dict:
         items.append({"video_id": r["video_id"], "title": r["title"], "channel": r["channel"],
                       "duration_s": r["duration_s"], "url": f"https://www.youtube.com/watch?v={r['video_id']}",
                       "image": f"https://i.ytimg.com/vi/{r['video_id']}/mqdefault.jpg", "tracklist": r["tracklist"],
-                      "lines": len(ls), "found": r["found"], "preview": _preview_state(lib, r),
+                      "lines": len(ls), "found": r["found"], "value": round(value(parts, r["found"], len(ls)), 3),
+                      "preview": _preview_state(lib, r),
                       # (the bar names the song playing in a preview, as in a saved set)
                       "tl": [{"s": ln.get("start_s"), "a": ln.get("artist"), "t": ln.get("title")} for ln in ls
                              if not ln.get("is_id") and ln.get("start_s") is not None], **parts})
-    items.sort(key=lambda x: (-x["songs"], -x["rest"], -x["artists"], x["video_id"]))
+    items.sort(key=lambda x: (-x["value"], -x["artists"], x["video_id"]))
     counts = dict(lib.execute("SELECT state, count(*) FROM set_candidates GROUP BY state").fetchall())
     queued = lib.execute("SELECT count(*) FROM set_searches WHERE state IN ('queued', 'claimed')").fetchone()[0]
     show = CFG["shown"]
@@ -702,6 +713,20 @@ def recheck_unreleased(lib) -> int:
                         " OR lines LIKE '%ubplate%')").rowcount
     db.set_setting(lib, "set_unreleased_rechecked", True, log=False)
     db.log_event(lib, "set_unreleased_rechecked", sets=n)
+    return n
+
+
+def recheck_text_skipped(lib) -> int:
+    """Once (thread #101, 2026-12-22): suggestions judged on their text alone when the floor was 80% (too many IDs or
+    lines without a title to bother searching) are checked again under today's floor; those that reach it get their
+    songs searched, the rest are judged on the text again. Returns how many."""
+    if db.get_setting(lib, "set_text_skipped_rechecked"):
+        return 0
+    with lib:
+        n = lib.execute("UPDATE set_candidates SET checked_at = NULL WHERE state = 'read' AND checked IS NULL"
+                        " AND checked_at IS NOT NULL").rowcount
+    db.set_setting(lib, "set_text_skipped_rechecked", True, log=False)
+    db.log_event(lib, "set_text_skipped_rechecked", sets=n)
     return n
 
 

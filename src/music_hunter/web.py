@@ -102,6 +102,7 @@ async def lifespan(app):
     set_suggest.reenter_removed(conn)               # #100: those from the suggestions go back into them (once)
     set_suggest.recheck_unreleased(conn)            # #107: songs marked unreleased looked for too (once)
     set_suggest.recheck_missed(conn)                # #102: near names ("Backward Step"): missed songs looked for again (once)
+    set_suggest.recheck_text_skipped(conn)          # #101: judged on their text at the old 80% floor: checked again (once)
     worker.start_if_needed()
 
     def resume_sessions():

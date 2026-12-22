@@ -582,8 +582,10 @@ disliked_below = -0.5        # … and at or below this, their songs count again
 claim_timeout_minutes = 15
 shown = 3                    # suggestions listed at a time (thread #87, was 30); a dismissed or added one is replaced
 spare = 5                    # … from this many more sent with them
-min_found = 0.8              # shown only if this share of its tracklist is on YouTube Music (IDs and unreleased count
-                             # as missing; each song searched on the Pi first, nothing downloaded; thread #91)
+min_found = 0.5              # shown only if this share of its tracklist is on YouTube Music (IDs and lines without a
+                             # title count as missing; each song searched on the Pi first, nothing downloaded; thread
+                             # #91, was 0.8 until thread #101: 44 of the first 48 sets checked were hidden)
+rest_weight = 0.3            # ranked by (my songs + this × lines by artists I know) × the share on YouTube Music
 # Thread #100 (2026-12-19): the sets shown, and a couple more, are downloaded (~130 kbps, as a set's audio is) before I
 # listen, so tapping one previews it in the app (YouTube doesn't play on my phone). Add keeps the file as the set's
 # audio, then fetches its M4A (~256 kbps where offered) and the tracklist's songs. Others' files go when they leave
