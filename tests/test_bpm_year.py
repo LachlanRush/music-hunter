@@ -120,3 +120,14 @@ def test_tempo_locked_for_the_run(conn, monkeypatch):
     assert target_bpm(conn) == (138.0, "set")
     monkeypatch.setitem(CONFIG["tempo"], "target_bpm", 0.0)      # 0 = no target: median of seeds and liked tracks
     assert target_bpm(conn)[1] == "from liked tracks"
+
+
+def test_unstarred_playlist_tempo_folds():
+    """#164: a playlist with no stars took the plain upper median of its readings (127, 195 -> 195)."""
+    from music_hunter import tempo
+
+    assert tempo.median_bpm([127.0, 195.0]) == 130.0
+    assert tempo.shown_bpm(127.0, tempo.median_bpm([127.0, 195.0])) == 127
+    assert tempo.median_bpm([173.0, 116.0, 87.0]) == pytest.approx(174.0, abs=1.5)
+    assert tempo.median_bpm([128.0, 126.0, 130.0]) == 128.0
+    assert tempo.median_bpm([]) == 128.0

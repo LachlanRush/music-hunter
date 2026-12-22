@@ -26,6 +26,7 @@ from pathlib import Path
 import numpy as np
 
 from . import db
+from . import grid as grid_mod
 from .config import CONFIG, path, resolve
 
 CFG = CONFIG.get("mix", {})
@@ -257,6 +258,9 @@ def true_bpm(conn, track_id: int, resync: bool = True) -> float | None:
     if not g or not g.get("bpm"):
         return None
     bpm = round(float(g["bpm"]), 3)
+    lo, hi = grid_mod.tempo_range()
+    if g.get("source") == "ours" and not lo <= bpm <= hi:
+        return None                                      # a 3:2 misread (#164): reworked at start-up, not kept
     if t["bpm"] and abs(float(t["bpm"]) - bpm) < 0.0005:
         return bpm
     with conn:
@@ -271,8 +275,32 @@ def true_bpm(conn, track_id: int, resync: bool = True) -> float | None:
     return bpm
 
 
+def reset_misread_grids(conn) -> int:
+    """Our own grids at a tempo outside [bpm] min–max + 2 are 3:2 misreads of the reading they started from (the
+    grid's 3:2 check could go up to 200: Late Monday (Olivier Berge Remix), read 130, became 195, #164): the song gets
+    the reading back (the grid's tempo ÷ 1.5, or × 1.5 below the range) and its grid is worked out again."""
+    lo, hi = grid_mod.tempo_range()
+    n = 0
+    for r in conn.execute("SELECT id, bpm, grid FROM tracks WHERE grid IS NOT NULL").fetchall():
+        try:
+            g = json.loads(r["grid"])
+        except ValueError:
+            continue
+        gb = g.get("bpm") if isinstance(g, dict) else None
+        if not gb or lo <= float(gb) <= hi:
+            continue
+        back = float(gb) / 1.5 if float(gb) > hi else float(gb) * 1.5
+        with conn:
+            conn.execute("UPDATE tracks SET bpm = ?, grid = NULL, grid_checked_at = NULL WHERE id = ?",
+                         (round(back, 3), r["id"]))
+        db.log_event(conn, "grid_out_of_range_reset", track_id=r["id"], grid_bpm=gb, was=r["bpm"], bpm=round(back, 3))
+        n += 1
+    return n
+
+
 def true_bpms(conn) -> int:
     """At start-up: every song with a grid gets its tempo (the copies follow in the start-up's own pass)."""
+    reset_misread_grids(conn)
     ids = [r[0] for r in conn.execute("SELECT id FROM tracks WHERE grid IS NOT NULL OR rb_grid IS NOT NULL")]
     before = dict(conn.execute("SELECT id, bpm FROM tracks WHERE grid IS NOT NULL OR rb_grid IS NOT NULL").fetchall())
     for i in ids:

@@ -44,8 +44,11 @@ def best_fold(bpm: float, around: float) -> float:
 
 
 def median_bpm(bpms) -> float:
-    b = sorted(x for x in bpms if x)
-    return round(b[len(b) // 2] * 2) / 2 if b else 128.0
+    """The tempo songs with no stars agree on (core_from over all of them), to half a BPM. It was the plain upper
+    median of the raw readings: "new sound", with two unstarred songs read 127 and 195, came out at 195 and showed
+    Blast at its 3:2, 190 (#164, 2026-12-21)."""
+    core = core_from([(x, None) for x in bpms if x])
+    return round(core["center"] * 2) / 2 if core else 128.0
 
 
 def shown_bpm(bpm: float | None, around: float) -> int | None:

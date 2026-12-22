@@ -258,6 +258,13 @@ def _on_the_beat(f: dict, t0: float, p: float, dur: float) -> float:
     return _fine_phase(_flux(f["full"]), t0 + p / 2, p, dur, reach=p / 8)
 
 
+def tempo_range() -> tuple[float, float]:
+    """The tempos a song can have: [bpm] min to max + 2 (a little over for d&b's 174–176)."""
+    from .config import CONFIG
+
+    return float(CONFIG["bpm"]["min"]), float(CONFIG["bpm"]["max"]) + 2
+
+
 def decide(f: dict, bpm_hint: float | None, phrase_bars: int = 8) -> Grid | None:
     """The grid from features(): tempo, beats, bar 1 and phrases."""
     low, full, chroma, dur = f["low"], f["full"], f["chroma"], f["dur"]
@@ -277,8 +284,11 @@ def decide(f: dict, bpm_hint: float | None, phrase_bars: int = 8) -> Grid | None
     bpm, t0 = _tempo_phase(kick, bpm_hint, dur)
     first = _mean_at(kick, t0, 60.0 / bpm, dur)
     best = (first, bpm, t0)
+    # Only within the range tempos are measured in ([bpm] min to max + 2, as tempo.core_from): with 200 as the top,
+    # Late Monday (Olivier Berge Remix), read 130, took its 3:2 and became 195 (#164, 2026-12-21).
+    lo, hi = tempo_range()
     for h in (bpm_hint * 1.5, bpm_hint / 1.5):
-        if not 80 <= h <= 200:
+        if not lo <= h <= hi:
             continue
         b_, t_ = _tempo_phase(kick, h, dur)
         sc = _mean_at(kick, t_, 60.0 / b_, dur)

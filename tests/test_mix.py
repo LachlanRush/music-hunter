@@ -300,3 +300,17 @@ def test_marks_and_transition_follow_the_found_end(scratch, monkeypatch):
     assert mix.auto(g, 300.0, g, 16)["a_out_bar"] == 116
     assert mix.music_end({**g, "end": None}, 300.0) == 144
     assert rekordbox.ends({**g, "end": 144, "split": 8}, 300.0) == [16, 32, 48, 64, 80, 96, 112, 128]   # on the start's
+
+
+def test_misread_grid_tempo_reset(scratch):
+    """#164: our grid took Late Monday's 3:2 (130 -> 195); the song gets 130 back and its grid is worked out again."""
+    _, conn = scratch
+    bad = song(conn, "Late Monday", bpm=195.0)
+    good = song(conn, "Blast", bpm=127.0)
+    d_and_b = song(conn, "Roller", bpm=174.0)
+    assert mix.true_bpm(conn, bad, resync=False) is None          # never stored from an out-of-range grid
+    mix.true_bpms(conn)
+    rows = {r["id"]: r for r in conn.execute("SELECT id, bpm, grid, grid_checked_at FROM tracks")}
+    assert rows[bad]["bpm"] == pytest.approx(130.0) and rows[bad]["grid"] is None
+    assert rows[good]["bpm"] == 127.0 and rows[good]["grid"] is not None
+    assert rows[d_and_b]["bpm"] == 174.0 and rows[d_and_b]["grid"] is not None
