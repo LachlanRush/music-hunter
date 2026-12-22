@@ -102,7 +102,7 @@ async def lifespan(app):
     set_suggest.reenter_removed(conn)               # #100: those from the suggestions go back into them (once)
     set_suggest.recheck_unreleased(conn)            # #107: songs marked unreleased looked for too (once)
     set_suggest.recheck_missed(conn)                # #102: near names ("Backward Step"): missed songs looked for again (once)
-    set_suggest.recheck_text_skipped(conn)          # #101: judged on their text at the old 80% floor: checked again (once)
+    set_suggest.search_text_skipped(conn)           # #120: sets judged on their text alone: their songs searched (once)
     worker.start_if_needed()
 
     def resume_sessions():
@@ -230,6 +230,9 @@ class Worker:
             return "groups"                   # too few songs meet the group standard: download more (§20.9)
         if left and playable < pool_cfg["target_size"]:
             return "fill"
+        from . import djsets
+        if djsets.enabled(conn) and not youtube_paused() and (djsets.stale(conn) or djsets.short(conn)):
+            return "fill"                     # DJ set songs: newly found in the sets, or short of their places (#120)
         if missing_audio(conn) and not youtube_paused():
             return "restore"
         if played_since and playable < pool_cfg["refill_below"]:

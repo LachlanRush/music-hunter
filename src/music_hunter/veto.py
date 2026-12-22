@@ -28,6 +28,7 @@ from .config import CONFIG, resolve
 
 CFG = CONFIG["veto"]
 COMPONENTS = ("seed_closeness", "like_closeness", "sources", "tempo")
+DJ_FLOOR = CONFIG.get("djsets", {}).get("min_similarity", 0.80)   # DJ set songs: the nearest seed at least this close
 FOLDS = (1, 2, 0.5, 1.5, 2 / 3)           # a measured BPM can be a half, double or 2:3 reading of the real tempo
 
 
@@ -90,6 +91,7 @@ def compute(conn: sqlite3.Connection) -> dict[int, dict]:
     stars = np.array([r["stars"] if r["stars"] is not None else default for r in seeds], float)
     handicap = CFG["star_handicap_sd"] * spread * (5 - np.clip(stars, 1, 5)) / 4
     seed_close = _topk_mean(sims - handicap[None, :], np.ones(len(seed_ids)), CFG["seed_top_k"])
+    seed_max = sims.max(axis=1)                    # the nearest seed: DJ set songs' loose sound floor (thread #120)
 
     likes = conn.execute(
         "SELECT p.track_id, p.rating, e.embedding FROM plays p JOIN track_embeddings e ON e.track_id = p.track_id"
@@ -164,7 +166,9 @@ def compute(conn: sqlite3.Connection) -> dict[int, dict]:
                       "sd_1.0": bool(zs[i] < -1.0), "sd_1.25": bool(zs[i] < -1.25), "sd_1.5": bool(zs[i] < -1.5),
                       "seed_closeness_below_0.75": bool(seed_close[i] < 0.75),
                       "backstop": bool(z["seed_closeness"][i] < -CFG["backstop_sd"]),
-                      "tempo_band": bool(out_of_band[i])},
+                      "tempo_band": bool(out_of_band[i]),
+                      "sound_floor": bool(seed_max[i] < DJ_FLOOR)},
+            "seed_max": round(float(seed_max[i]), 4),
             "tempo": {**core, "read": round(float(read[i]), 1), "outside_bpm": round(float(outside[i]), 1)}
                      if core else None,
             "artist": {"value": None if np.isnan(art[i]) else round(float(art[i]), 3), "ratings": int(art_n[i]),
@@ -200,6 +204,18 @@ def update_here(conn: sqlite3.Connection) -> dict:
     from . import groups
     lane_songs = lanes.waiting_ids(conn) | groups.keep_ids(conn)   # (their audio is kept: lanes and group picks
                                                                    # can pick them below the gate)
+    from . import djsets
+    # DJ set songs (thread #120): no score cut-off for as many as their share of the places, in the sets' order (those
+    # already playable first, so they don't churn); the rest go through the gate like any song.
+    dj: set[int] = set()
+    if djsets.enabled(conn):
+        live = {t: (r["veto_state"] or "playable") for t, r in rows.items() if not r["played"]}
+        passing = [t for t in djsets.track_order(conn) if t in details and t in live
+                   and live[t] in ("playable", "vetoed")
+                   and not (details[t]["rules"]["backstop"] or details[t]["rules"]["tempo_band"]
+                            or details[t]["rules"]["sound_floor"])]
+        now = [t for t in passing if live[t] == "playable"]
+        dj = set((now + [t for t in passing if live[t] != "playable"])[:djsets.places(conn)])
     vetoed_now, returned, drop_audio, gone = [], [], [], []
     with conn:
         # Read again now: scoring takes a while, and a song may have started playing meanwhile (2026-11-25, #139: a
@@ -226,7 +242,14 @@ def update_here(conn: sqlite3.Connection) -> dict:
                                                       # was over-full (pool.park_surplus)
             elif active and not r["played"]:
                 hard = d["rules"]["backstop"] or d["rules"].get("tempo_band", False)
-                if state != "vetoed" and (d["z"] < -CFG["cut_sd"] or hard):
+                if tid in dj:                            # only the tempo band, the backstop and the sound floor
+                    d["djsets"] = True
+                    down = hard or d["rules"]["sound_floor"]
+                    up = not down
+                else:
+                    down = d["z"] < -CFG["cut_sd"] or hard
+                    up = d["z"] > -CFG["return_sd"] and not hard
+                if state != "vetoed" and down:
                     state = "vetoed"
                     vetoed_now.append(tid)
                     if r["veto_state"] is None and tid not in lane_songs:   # just analysed: its audio goes at once
@@ -234,10 +257,10 @@ def update_here(conn: sqlite3.Connection) -> dict:
                     else:                                # was playable: audio kept for grace_ratings ratings
                         conn.execute("UPDATE tracks SET gate_since = ?, gate_since_at = datetime('now') WHERE id = ?",
                                      (n_rated, tid))
-                elif state == "vetoed" and d["z"] > -CFG["return_sd"] and not hard:
+                elif state == "vetoed" and up:
                     m = meta[tid]
                     if (r["file_path"] or (m["redownloads"] or 0) < CFG["max_redownloads"]
-                            or d["z"] > CFG["redownload_exempt_sd"]):
+                            or d["z"] > CFG["redownload_exempt_sd"] or tid in dj):
                         state = "playable"               # with its audio (kept, or downloaded again)
                         returned.append(tid)
                         conn.execute("UPDATE tracks SET gate_since = NULL, gate_since_at = NULL WHERE id = ?", (tid,))

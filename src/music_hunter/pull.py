@@ -100,63 +100,6 @@ def mark_pulled(conn: sqlite3.Connection, seed_ids) -> None:
     db.set_setting(conn, "pulled_seeds", sorted(done | set(seed_ids)), log=False)
 
 
-def folder_tracklists(lib: sqlite3.Connection, playlist_id: int) -> list[list[Item]]:
-    """§21 (2026-12-18): DJ sets as a source for a set folder's Liked songs. The tracklists of the DJ sets saved in the
-    folder's Liked sets (their found songs) and of the sets suggested for the folder (songs found on YouTube Music
-    when it was checked), each as the songs on YouTube Music in tracklist order. Other playlists: none."""
-    import json as _json
-
-    from . import set_suggest
-
-    row = lib.execute("SELECT kind, folder_id FROM playlists WHERE id = ?", (playlist_id,)).fetchone()
-    if not row or row["kind"] != "liked" or row["folder_id"] is None:
-        return []
-    out: list[list[Item]] = []
-    for (pid,) in lib.execute("SELECT id FROM playlists WHERE folder_id = ? AND kind = 'set'", (row["folder_id"],)):
-        items = [Item(r["artist"], r["title"], r["duration_s"], r["video_id"]) for r in lib.execute(
-            "SELECT t.artist, t.title, t.duration_s, t.video_id FROM set_lines l JOIN tracks t ON t.id = l.track_id"
-            " WHERE l.playlist_id = ? AND t.video_id IS NOT NULL ORDER BY l.position", (pid,))]
-        if items:
-            out.append(items)
-    if set_suggest.started(lib, row["folder_id"]):
-        k = set_suggest.known(lib, row["folder_id"])
-        for r in lib.execute("SELECT lines, checked FROM set_candidates WHERE state IN ('read', 'added')"
-                             " AND checked IS NOT NULL AND (playlist_id IS NULL OR playlist_id NOT IN"
-                             " (SELECT id FROM playlists))"):
-            lines = _json.loads(r["lines"] or "[]")
-            if not set_suggest.shown(set_suggest.score(k, lines)):
-                continue                              # not suggested in this folder's context
-            items = [Item(h["a"] or "", h["t"] or "", None, h["v"]) for h in _json.loads(r["checked"] or "[]")
-                     if h and h.get("v")]
-            if items:
-                out.append(items)
-    return out
-
-
-def from_tracklists(tracklists: list[list[Item]], seed: Seed) -> list[Item]:
-    """The djsets list for one seed: from every tracklist that plays the seed (any version) or a song by one of its
-    artists, the other songs, nearest to it in the set first (the songs a DJ played around it); a song in several
-    sets once, at its best place. At most [find] djsets_max."""
-    me = names.song(seed.artist, seed.title)
-    best: dict[str, tuple[float, int, Item]] = {}
-    for n, items in enumerate(tracklists):
-        songs = [names.song(i.artist, i.title) for i in items]
-        anchors = [j for j, s in enumerate(songs) if s.same_song(me)] \
-            or [j for j, s in enumerate(songs) if s.artists & me.artists]
-        if not anchors:
-            continue
-        exact = any(songs[j].same_song(me) for j in anchors)
-        for j, (item, s) in enumerate(zip(items, songs)):
-            if s.same_song(me) or not item.video_id:
-                continue
-            d = min(abs(j - a) for a in anchors) + (0 if exact else 0.5)   # (the seed itself before its artist's songs)
-            key = item.video_id
-            if key not in best or (d, n) < best[key][:2]:
-                best[key] = (d, n, item)
-    ranked = sorted(best.values(), key=lambda x: (x[0], x[1]))
-    return [i for _, _, i in ranked][: CONFIG["find"].get("djsets_max", 100)]
-
-
 def optional(source_class):
     """A source that needs credentials, or None (with a note) when they aren't set."""
     try:
@@ -208,7 +151,6 @@ class Pull:
         self.by_isrc: dict[str, int] = {}
         self.lookups: dict[str, dict] = {}       # per seed: was it found on Deezer / TIDAL
         self.artist_lists: dict[tuple, list] = {}  # Last.fm / Deezer lists, which depend only on the seed's artists
-        self.tracklists: list[list[Item]] | None = None   # §21: DJ sets in the set folder's context (djsets source)
 
     @staticmethod
     def _candidate(r) -> Candidate:
@@ -282,15 +224,8 @@ class Pull:
                                         "from artist radio of")
             else:
                 print(f"  deezer      – {seed.label}: {look['deezer']}")
-        if CONFIG["find"].get("djsets", True) and db.SESSION.get() is not None:
-            if self.tracklists is None:
-                try:
-                    self.tracklists = folder_tracklists(db.connect_library(), db.SESSION.get())
-                except Exception as e:  # noqa: BLE001 — the other sources carry on
-                    print(f"  djsets tracklists failed: {e}")
-                    self.tracklists = []
-            if self.tracklists:
-                yield "djsets", attempt("djsets", lambda: from_tracklists(self.tracklists, seed), "from DJ sets with")
+        # (DJ sets, a set folder's Liked songs only: not a list per seed but every song of the sets around the
+        # folder, listed by djsets.refresh at each top-up — thread #120.)
         if self.tidal:
             isrc = found and found.get("isrc")
             tidal_id = None

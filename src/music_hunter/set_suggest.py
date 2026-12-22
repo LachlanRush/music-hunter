@@ -223,17 +223,6 @@ def value(parts: dict, found=None, total=None) -> float:
     return (parts["songs"] + CFG.get("rest_weight", 0.3) * parts["rest"]) * share
 
 
-def _missing_in_text(lines: list[dict]) -> int:
-    """Lines the tracklist itself says can't be found: IDs and songs without a title. (Songs marked unreleased with a
-    title are looked for: many come out after the set; No More did, thread #107.)"""
-    n = 0
-    for ln in lines:
-        artist, title, is_id, _ = _read(ln)
-        if is_id or not artist or not title:
-            n += 1
-    return n
-
-
 def _read(ln: dict):
     """A stored tracklist line read with today's parser (it may know more than when it was stored, e.g. white
     labels by catalogue number): artist, title, is it an ID, is it marked unreleased."""
@@ -249,28 +238,26 @@ def check_one(lib, yt) -> bool:
     """Look for the songs of the best-fitting suggestion not checked yet. False when there's none."""
     from . import priority, sets
 
-    k = known(lib)
+    # Fit judged against every set folder, Find sets started or not (thread #120): a set that fits one feeds its Liked
+    # songs' Find music.
+    ks = [known(lib, f) for (f,) in lib.execute("SELECT id FROM folders WHERE tab = 'sets' ORDER BY id")] or [known(lib)]
     best = None
     for r in lib.execute("SELECT video_id, lines, checked FROM set_candidates WHERE state = 'read'"
                          " AND checked_at IS NULL"):
         ls = json.loads(r["lines"] or "[]")
-        parts = score(k, ls)
-        if shown(parts):
-            key = (value(parts), parts["artists"])
-            if best is None or key > best[0]:
-                best = (key, r["video_id"], ls, json.loads(r["checked"] or "null"))
+        for k in ks:
+            parts = score(k, ls)
+            if shown(parts):
+                key = (value(parts), parts["artists"])
+                if best is None or key > best[0]:
+                    best = (key, r["video_id"], ls, json.loads(r["checked"] or "null"))
     if best is None:
         return False
     _, video_id, ls, before = best
     before = before if isinstance(before, list) and len(before) == len(ls) else [None] * len(ls)
     total = len(ls)
-    gaps = _missing_in_text(ls)
-    if total == 0 or (total - gaps) / total < CFG["min_found"]:   # too many IDs and unreleased songs to bother
-        with lib:
-            lib.execute("UPDATE set_candidates SET found = ?, checked_at = datetime('now') WHERE video_id = ?",
-                        (total - gaps, video_id))
-        db.log_event(lib, "set_checked", video_id=video_id, found=total - gaps, total=total, searched=False)
-        return True
+    # Every named song is searched, however many IDs and unreleased lines the set has (thread #120, 2026-12-22): the
+    # floor only decides whether the set itself is listed; its found songs feed Liked songs' Find music (djsets.py).
     checked = []
     for ln, hit in zip(ls, before):               # songs found at an earlier check aren't searched again
         artist, title, is_id, _ = _read(ln)
@@ -716,17 +703,17 @@ def recheck_unreleased(lib) -> int:
     return n
 
 
-def recheck_text_skipped(lib) -> int:
-    """Once (thread #101, 2026-12-22): suggestions judged on their text alone when the floor was 80% (too many IDs or
-    lines without a title to bother searching) are checked again under today's floor; those that reach it get their
-    songs searched, the rest are judged on the text again. Returns how many."""
-    if db.get_setting(lib, "set_text_skipped_rechecked"):
+def search_text_skipped(lib) -> int:
+    """Once (thread #120, 2026-12-22): suggestions judged on their text alone (too many IDs or lines without a title
+    to reach the floor, so never searched; thread #101 re-checked those at 50–79% on 2026-12-22) are searched now:
+    their found songs feed Liked songs' Find music whether or not the set itself is listed. Returns how many."""
+    if db.get_setting(lib, "set_text_skipped_searched"):
         return 0
     with lib:
         n = lib.execute("UPDATE set_candidates SET checked_at = NULL WHERE state = 'read' AND checked IS NULL"
                         " AND checked_at IS NOT NULL").rowcount
-    db.set_setting(lib, "set_text_skipped_rechecked", True, log=False)
-    db.log_event(lib, "set_text_skipped_rechecked", sets=n)
+    db.set_setting(lib, "set_text_skipped_searched", True, log=False)
+    db.log_event(lib, "set_text_skipped_searched", sets=n)
     return n
 
 

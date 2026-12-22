@@ -272,7 +272,7 @@ def test_sets_with_too_many_missing_songs_are_not_suggested(lib, monkeypatch):
     unreleased = [{"start_s": 0.0, "raw": f"Someone - Song {i} [unreleased]", "artist": "Someone",
                    "title": f"Song {i}", "is_id": False} for i in range(4)]
     cases = {
-        "gappy000001": lines(*named) + lines(*[("ID", "ID")] * 6),       # 10 of 16: not searched
+        "gappy000001": lines(*named) + lines(*[("ID", "ID")] * 6),       # 10 of 16: searched all the same (#120)
         "search00002": lines(*named),                                     # 10 named, 3 not on YouTube Music
         "good0000003": lines(("X CLUB.", "At Night"), *[(f"G{i}", f"S{i}") for i in range(9)], ("Late", "One")),
                                                                            # 11 named, 1 not on YouTube Music
@@ -292,7 +292,7 @@ def test_sets_with_too_many_missing_songs_are_not_suggested(lib, monkeypatch):
     monkeypatch.setitem(CONFIG["set_suggest"], "min_found", 0.8)
     check_all(lib)
     found = dict(lib.execute("SELECT video_id, found FROM set_candidates"))
-    assert found == {"gappy000001": 10, "search00002": 7, "good0000003": 10, "unrel000004": 11}
+    assert found == {"gappy000001": 7, "search00002": 7, "good0000003": 10, "unrel000004": 11}
     assert {t for _, t in calls if t.startswith("Song ")} == {"Song 0", "Song 1"}    # unreleased ones searched too
     shown_ = {x["video_id"] for x in set_suggest.suggestions(lib, FOLDER['id'])["items"]}
     assert shown_ == {"good0000003", "unrel000004"}
@@ -321,10 +321,11 @@ def test_checked_suggestion_turned_round(lib, monkeypatch):
 
 def test_share_found_is_a_weight_above_the_floor(lib, monkeypatch):
     """Thread #101: below `min_found` a set is hidden; above it, the share found scales its place in the list, so a
-    set with many of my songs and some gaps can beat a fuller one with few. Sets judged on their text alone at the
-    old 80% are checked again once."""
+    set with many of my songs and some gaps can beat a fuller one with few. Thread #120: every set that fits is
+    searched whatever its share (its songs feed Liked songs' Find music); those judged on their text alone before are
+    searched once."""
     setup_mine(lib)
-    monkeypatch.setitem(CONFIG["set_suggest"], "min_found", 0.8)
+    monkeypatch.setitem(CONFIG["set_suggest"], "min_found", 0.5)
     mine = [("X CLUB.", "At Night"), ("Cyan", "Clouds")]                   # 5★ + 4★: 3.5 points
     cases = {
         "gappymine01": lines(*mine, *[(f"N{i}", f"T{i}") for i in range(7)]) + lines(*[("ID", "ID")] * 3),  # 9 of 12
@@ -337,15 +338,36 @@ def test_share_found_is_a_weight_above_the_floor(lib, monkeypatch):
         set_suggest.receive_read(lib, vid, {"title": vid, "channel": "Ch", "duration": 3600, "source": "comment",
                                             "details": {}, "lines": ls})
     find_all(monkeypatch)
-    check_all(lib)                                                         # at 80% only the full one is searched
-    assert {x["video_id"] for x in set_suggest.suggestions(lib, FOLDER["id"])["items"]} == {"fullfew0002"}
-    assert lib.execute("SELECT checked FROM set_candidates WHERE video_id = 'gappymine01'").fetchone()[0] is None
-
-    monkeypatch.setitem(CONFIG["set_suggest"], "min_found", 0.5)
-    assert set_suggest.recheck_text_skipped(lib) == 2
-    assert set_suggest.recheck_text_skipped(lib) == 0                     # once
     check_all(lib)
     out = set_suggest.suggestions(lib, FOLDER["id"])["items"]
     assert [x["video_id"] for x in out] == ["gappymine01", "fullfew0002"]  # 3.5 × 0.75 beats 2 × 1; 8 of 18 hidden
     assert out[0]["found"] == 9 and out[0]["value"] == round(3.5 * 9 / 12, 3)
-    assert lib.execute("SELECT checked FROM set_candidates WHERE video_id = 'gappymine01'").fetchone()[0] is not None
+    gappy = lib.execute("SELECT checked, found FROM set_candidates WHERE video_id = 'toogappy003'").fetchone()
+    assert gappy["found"] == 8 and sum(1 for h in json.loads(gappy["checked"]) if h) == 8   # searched, not listed
+
+    # a set judged on its text alone before (checked_at set, nothing searched) is searched once
+    with lib:
+        lib.execute("UPDATE set_candidates SET checked = NULL, found = 0 WHERE video_id = 'toogappy003'")
+    assert set_suggest.search_text_skipped(lib) == 1
+    assert set_suggest.search_text_skipped(lib) == 0                      # once
+    check_all(lib)
+    assert lib.execute("SELECT found FROM set_candidates WHERE video_id = 'toogappy003'").fetchone()[0] == 8
+
+
+def test_sets_fitting_a_folder_searched_before_find_sets_starts(lib, monkeypatch):
+    """Thread #120: a set that fits a set folder is searched even if the folder's Find sets hasn't been started (its
+    songs feed Liked songs' Find music), but isn't listed until it is."""
+    from music_hunter import djsets
+
+    liked = setup_mine(lib, started=False)
+    ls = lines(("X CLUB.", "At Night"), *[(f"N{i}", f"T{i}") for i in range(8)], *[("ID", "ID")] * 6)   # 9 of 15
+    with lib:
+        lib.execute("INSERT INTO set_candidates (video_id, title, state) VALUES ('notstart001', 'S', 'claimed')")
+    set_suggest.receive_read(lib, "notstart001", {"title": "S", "channel": "Ch", "duration": 3600,
+                                                  "source": "comment", "details": {}, "lines": ls})
+    find_all(monkeypatch)
+    assert check_all(lib) == 1
+    assert lib.execute("SELECT found FROM set_candidates").fetchone()[0] == 9
+    assert set_suggest.suggestions(lib, FOLDER["id"])["items"] == []          # not listed: Find sets not started
+    got = djsets.folder_sets(lib, liked)
+    assert [s.key for s in got] == ["notstart001"] and len(got[0].songs) == 9

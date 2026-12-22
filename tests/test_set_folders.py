@@ -1,5 +1,8 @@
 """Set folders (§21, thread #111): made with an empty set, Liked songs and Liked sets; sets lock; Liked songs' Find
-music takes its seeds from Liked songs and the folder's sets; DJ sets in the folder are a source; old DJ sets move in."""
+music takes its seeds from Liked songs and the folder's sets; DJ sets around the folder are a wide net (thread #120);
+old DJ sets move in."""
+
+import json
 
 import pytest
 
@@ -19,11 +22,11 @@ def conn(tmp_path, monkeypatch):
     return db.connect()
 
 
-def track(conn, artist, title, vid=None):
+def track(conn, artist, title, vid=None, file=None):
     with conn:
         return conn.execute("INSERT INTO tracks (artist, title, duration_s, video_id, file_path, origin)"
                             " VALUES (?, ?, 300, ?, ?, 'library')",
-                            (artist, title, vid, f"library/{title}.webm")).lastrowid
+                            (artist, title, vid, file or f"library/{title}.webm")).lastrowid
 
 
 def parts(conn, folder):
@@ -98,31 +101,115 @@ def test_liked_songs_seeds_are_liked_songs_and_the_sets(conn):
     assert {r["id"] for r in find.seed_rows(conn, p["liked"])} == {a, b, c, d}
 
 
-def test_dj_sets_as_a_source(conn, monkeypatch):
-    f = library.create_folder(conn, "warehouse", "sets")
-    p = parts(conn, f)
-    dj = sets.create(conn, "https://www.youtube.com/watch?v=ccccccccccc")
-    library.move_to_folder(conn, dj, f)
-    names = ["Opener", "Seed Song", "Next One", "Far Away", "Other By Seed"]
+def dj_set(conn, folder, key, songs):
+    """A DJ set saved in the folder's Liked sets, its tracklist all found: songs = [(artist, title)]."""
+    dj = sets.create(conn, f"https://www.youtube.com/watch?v={key}")
+    library.move_to_folder(conn, dj, folder)
     with conn:
-        for i, title in enumerate(names):
-            artist = "Seedy" if title in ("Seed Song", "Other By Seed") else f"Artist {i}"
-            tid = track(conn, artist, title, f"vid{i:08d}")
+        for i, (artist, title) in enumerate(songs):
+            tid = track(conn, artist, title, f"{key[:4]}{i:07d}", f"library/{key}-{i}.webm")
             conn.execute("INSERT INTO set_lines (playlist_id, position, raw, artist, title, status, track_id)"
                          " VALUES (?, ?, ?, ?, ?, 'found', ?)", (dj, i, f"{artist} - {title}", artist, title, tid))
-    lists = pull.folder_tracklists(conn, p["liked"])
-    assert len(lists) == 1 and len(lists[0]) == 5
-    assert pull.folder_tracklists(conn, p["mix"]) == []                 # only Liked songs' Find music uses them
-    seed = pull.Seed(1, "Seedy", "Seed Song (Extended Mix)", 300)
-    got = [i.title for i in pull.from_tracklists(lists, seed)]
-    assert got[0] in ("Opener", "Next One") and set(got) == {"Opener", "Next One", "Far Away", "Other By Seed"}
-    # the seed's artist alone also finds a set
-    seed2 = pull.Seed(2, "Seedy", "Unplayed Track", 300)
-    assert pull.from_tracklists(lists, seed2)
-    assert pull.from_tracklists([[Item("X", "Y", None, "v1")]], seed2) == []
-    # a saved DJ set's songs are still offered (unlike the folder's other playlists' songs)
-    vids, _ = find.playlist_songs(conn, p["liked"])
-    assert "vid00000000" not in vids
+    return dj
+
+
+def suggested(conn, vid, rows, found, state="read"):
+    """A suggested set read and checked: rows = [(artist, title)]; found = the indexes found on YouTube Music."""
+    ls = [{"start_s": 60.0 * i, "raw": f"{a} - {t}", "artist": a, "title": t, "is_id": a == "ID"}
+          for i, (a, t) in enumerate(rows)]
+    checked = [{"v": f"{vid[:4]}{i:07d}", "a": a, "t": t} if i in found else None for i, (a, t) in enumerate(rows)]
+    with conn:
+        conn.execute("INSERT INTO set_candidates (video_id, title, state, lines, checked, found, checked_at)"
+                     " VALUES (?, ?, ?, ?, ?, ?, datetime('now'))",
+                     (vid, vid, state, json.dumps(ls), json.dumps(checked), len(found)))
+
+
+def test_dj_sets_wide_net(conn):
+    """Thread #120: every found song of every DJ set around the folder — saved sets even with none of my songs, and
+    suggested sets that fit, under the list's floor too — ordered by the sets' scores and spread across the sets."""
+    from music_hunter import djsets, set_suggest
+
+    set_suggest.forget()
+    f = library.create_folder(conn, "warehouse", "sets")
+    p = parts(conn, f)
+    mine = track(conn, "Seedy", "Seed Song", "mine0000001")
+    library.add_to_mix(conn, p["mix"], mine)
+    library.set_stars(conn, p["mix"], mine, 5)
+    dj_set(conn, f, "saved000001", [(f"Stranger {i}", f"Tune {i}") for i in range(4)])     # none of mine
+    # fits (plays my 5★ song), but only 3 of 12 on YouTube Music: under the list's floor
+    rows = [("Seedy", "Seed Song")] + [(f"Gappy {i}", f"G{i}") for i in range(2)] + [("ID", "ID")] * 9
+    suggested(conn, "gappy000002", rows, found={0, 1, 2})
+    # fits strongly, and shares a song with the saved set
+    rows = [("Seedy", "Seed Song"), ("Stranger 0", "Tune 0")] + [(f"Big {i}", f"B{i}") for i in range(6)]
+    suggested(conn, "strong00003", rows, found=set(range(8)))
+    suggested(conn, "nofit000004", [(f"Nobody {i}", f"N{i}") for i in range(8)], found=set(range(8)))   # doesn't fit
+    suggested(conn, "dismiss0005", [("Seedy", "Seed Song"), ("Gone", "Dismissed")], found={0, 1}, state="dismissed")
+    got = djsets.folder_sets(conn, p["liked"])
+    assert {s.key for s in got} == {"saved000001", "gappy000002", "strong00003"}
+    assert next(s for s in got if s.saved).score == config.CONFIG["djsets"]["saved_bonus"]
+    assert djsets.folder_sets(conn, p["mix"]) == []                     # only Liked songs' Find music uses them
+    order = djsets.ordered(got)
+    titles = [s.item.title for s in order]
+    assert len(titles) == len(set(titles))                              # every song once…
+    assert {"Tune 3", "G0", "G1", "B5"} <= set(titles)                  # …from every set, no cap per set
+    assert set(titles[:2]) == {"Seed Song", "Tune 0"}                    # (each in two sets: the highest scores)
+    assert titles.index("Tune 0") < titles.index("Tune 1")              # in two sets: ranks higher
+    assert titles.index("Tune 1") < titles.index("B5")                  # spread: the top set doesn't give all first
+    assert titles.index("B0") < titles.index("G1")
+
+
+def test_order_has_no_limit_per_set_or_per_song():
+    """Thread #120: no limit on songs from one set (djsets_max is gone), and a song in many sets only ranks higher."""
+    from music_hunter import djsets
+
+    many = [djsets.DjSet(f"s{n}", False, 1.0, [Item("Everyone", "Anthem", None, f"a{n}")]
+                         + [Item(f"A{n}", f"T{n}-{i}", None, f"v{n}-{i}") for i in range(n * 3)]) for n in range(1, 9)]
+    big = djsets.DjSet("big", False, 5.0, [Item("Big", f"S{i}", None, f"b{i}") for i in range(150)])
+    out = djsets.ordered(many + [big])
+    assert len(out) == 1 + sum(n * 3 for n in range(1, 9)) + 150
+    assert out[0].item.title == "Anthem" and out[0].score == 8.0
+    assert [s.rank for s in out] == list(range(1, len(out) + 1))
+
+
+def test_dj_set_songs_listed_in_liked_songs_find_music(conn, monkeypatch):
+    """Through the pull's filters: songs already in the folder's sets or Liked songs aren't offered; every other found
+    song becomes a 'djsets' suggestion, in the sets' order, re-listed only when the sets change."""
+    from music_hunter import djsets, set_suggest
+
+    set_suggest.forget()
+    f = library.create_folder(conn, "warehouse", "sets")
+    p = parts(conn, f)
+    mine = track(conn, "Seedy", "Seed Song", "mine0000001")
+    library.add_to_mix(conn, p["mix"], mine)
+    library.set_stars(conn, p["mix"], mine, 5)
+    liked = track(conn, "Liked", "Already", "liked000001")
+    library.add_to_playlist(conn, p["liked"], liked)
+    dj_set(conn, f, "saved000001", [("Seedy", "Seed Song"), ("Liked", "Already")]
+           + [(f"Stranger {i}", f"Tune {i}") for i in range(120)])
+    sess = db.connect(p["liked"])
+    token = db.SESSION.set(p["liked"])
+    try:
+        find.sync_seeds(conn, sess, p["liked"])
+        with sess:
+            sess.execute("INSERT INTO generations DEFAULT VALUES")
+        assert djsets.enabled(sess) and djsets.stale(sess)
+        out = djsets.refresh(sess)
+        assert out["songs"] == 122 and out["candidates"] == 120             # mine and Liked songs' not offered
+        assert not djsets.stale(sess) and djsets.refresh(sess) == {}
+        assert len(djsets.untried(sess)) == 120                             # no limit of 100 per seed
+        titles = [sess.execute("SELECT title FROM candidates WHERE id = ?", (c,)).fetchone()[0]
+                  for c in djsets.untried(sess)]
+        assert titles[:3] == ["Tune 0", "Tune 1", "Tune 2"]
+        # each song credited to the seed played nearest it in the set (Liked songs' Already sits next to Tune 0)
+        seed_of = {r[0]: r[1] for r in sess.execute("SELECT title, seed_track_id FROM suggestions WHERE source = 'djsets'")}
+        lib_of = lambda tid: sess.execute("SELECT id FROM tracks WHERE library_id = ?", (tid,)).fetchone()[0]   # noqa
+        assert {s for t, s in seed_of.items() if t.startswith("Tune ")} == {lib_of(liked)}
+        assert djsets.short(sess) and djsets.reserved(sess) == djsets.places(sess)
+        from music_hunter import pool
+        assert pool.seed_places(sess) == config.CONFIG["pool"]["target_size"] - djsets.places(sess)
+        assert pool.buckets(sess, 1) == {}                                  # not a seed's list: their own places
+    finally:
+        db.SESSION.reset(token)
 
 
 def test_through_the_app(conn, monkeypatch):

@@ -76,7 +76,8 @@ def buckets(conn: sqlite3.Connection, generation: int) -> dict[tuple[int, str], 
     out: dict[tuple[int, str], list[int]] = {}
     for r in conn.execute(
             "SELECT s.seed_track_id, s.source, s.candidate_id FROM suggestions s"
-            " JOIN candidates c ON c.id = s.candidate_id WHERE c.status = 'candidate' AND s.source != 'artist_top'"
+            " JOIN candidates c ON c.id = s.candidate_id WHERE c.status = 'candidate'"
+            " AND s.source NOT IN ('artist_top', 'djsets')"
             " ORDER BY s.seed_track_id, s.source, s.rank, s.generation DESC"):
         lst = out.setdefault((r[0], r[1]), [])
         if r[2] not in lst:
@@ -268,32 +269,48 @@ def multi_source_unplayed(conn: sqlite3.Connection) -> int:
     return sum(1 for f in families(conn, cids).values() if len(f) >= 2)
 
 
+def seed_places(conn: sqlite3.Connection) -> int:
+    """The pool's places for the seeds' shares: target_size, less those kept for DJ set songs (djsets.py, a set
+    folder's Liked songs only)."""
+    from . import djsets
+    return max(CFG["target_size"] - djsets.reserved(conn), 0)
+
+
 def seed_targets(conn: sqlite3.Connection, seed_ids: list[int]) -> dict[int, int]:
-    """Each seed's share of target_size, with the min_seed_share floor. v5 (SPEC.md §18.3): by stars × seed score
-    (the seed's average relative to the prior); v4: equal; earlier: by seed average."""
+    """Each seed's share of the seeds' places (seed_places), with the min_seed_share floor. v5 (SPEC.md §18.3): by
+    stars × seed score (the seed's average relative to the prior); v4: equal; earlier: by seed average."""
     from .pull import is_v5_session, seeds
 
     if not seed_ids:
         return {}
+    total = seed_places(conn)
     if is_v5_session(conn):
         stars = {s.track_id: s.stars for s in seeds(conn)}
         avgs = seed_averages(conn, seed_ids)
         prior = CONFIG["averages"]["prior"]
         weights = {s: stars.get(s, CONFIG["find"]["add_seed_stars"]) * (avgs[s] / prior) for s in seed_ids}
-        return round_quotas(seed_shares(weights), CFG["target_size"])
+        return round_quotas(seed_shares(weights), total)
     if not CFG.get("share_by_seed_average", True):
-        return round_quotas({s: 1 / len(seed_ids) for s in seed_ids}, CFG["target_size"])
-    return round_quotas(seed_shares(seed_averages(conn, seed_ids)), CFG["target_size"])
+        return round_quotas({s: 1 / len(seed_ids) for s in seed_ids}, total)
+    return round_quotas(seed_shares(seed_averages(conn, seed_ids)), total)
+
+
+def _not_dj(conn: sqlite3.Connection) -> str:
+    """SQL: the candidate `c` isn't a DJ set song (they fill their own places), where DJ sets apply."""
+    from . import djsets
+    return (" AND c.id NOT IN (SELECT candidate_id FROM suggestions WHERE source = 'djsets'"
+            " AND candidate_id IS NOT NULL)") if djsets.enabled(conn) else ""
 
 
 def seed_pool_counts(conn: sqlite3.Connection) -> dict[int, int]:
     """Playable pool tracks per seed share (unplayed, not vetoed; tracks from before shares existed count for their
-    first seed)."""
+    first seed). DJ set songs hold their own places and aren't counted."""
     out: dict[int, int] = {}
     for (seed,) in conn.execute(
             "SELECT coalesce(c.pool_seed, (SELECT min(seed_track_id) FROM suggestions s WHERE s.candidate_id = c.id))"
             " FROM tracks t JOIN candidates c ON c.id = t.candidate_id WHERE t.origin = 'pool' AND t.rating IS NULL"
-            " AND coalesce(t.veto_state, 'playable') = 'playable' AND t.id NOT IN (SELECT track_id FROM plays)"):
+            " AND coalesce(t.veto_state, 'playable') = 'playable' AND t.id NOT IN (SELECT track_id FROM plays)"
+            + _not_dj(conn)):
         out[seed] = out.get(seed, 0) + 1
     return out
 
@@ -309,8 +326,9 @@ def park_surplus(conn: sqlite3.Connection) -> int:
         "SELECT t.id, t.file_path, t.veto, coalesce(c.pool_seed, (SELECT min(seed_track_id) FROM suggestions s"
         " WHERE s.candidate_id = c.id)) owner FROM tracks t JOIN candidates c ON c.id = t.candidate_id"
         " WHERE t.origin = 'pool' AND t.rating IS NULL AND coalesce(t.veto_state, 'playable') = 'playable'"
-        " AND t.id NOT IN (SELECT track_id FROM plays) AND t.id NOT IN (SELECT track_id FROM lane_songs)").fetchall()
-    by_owner: dict[int, list] = {}                # (lane songs are never parked: §20.7)
+        " AND t.id NOT IN (SELECT track_id FROM plays) AND t.id NOT IN (SELECT track_id FROM lane_songs)"
+        + _not_dj(conn)).fetchall()
+    by_owner: dict[int, list] = {}                # (lane songs and DJ set songs are never parked: §20.7, §21)
     for r in rows:
         by_owner.setdefault(r["owner"], []).append(r)
     ids = sorted({s.track_id for s in seeds(conn)} | {o for o in by_owner if o is not None})
@@ -324,7 +342,7 @@ def park_surplus(conn: sqlite3.Connection) -> int:
             continue
         park += rs[cap:]
         by_owner[owner] = rs[:cap]
-    park += make_room(conn, by_owner, target, {s.track_id for s in seeds(conn)})
+    park += make_room(conn, by_owner, target, {s.track_id for s in seeds(conn)}, dj_room(conn))
     if not park:
         return 0
     gone = []
@@ -340,7 +358,25 @@ def park_surplus(conn: sqlite3.Connection) -> int:
     return len(park)
 
 
-def make_room(conn: sqlite3.Connection, by_owner: dict, target: dict, current: set) -> list:
+def dj_room(conn: sqlite3.Connection) -> int:
+    """DJ set places to make room for (thread #120): their share less what they hold, as far as untried DJ set songs
+    go; none while most of those tried fail the sound floor (as make_room's rule for seeds)."""
+    from . import djsets
+
+    if not djsets.enabled(conn):
+        return 0
+    gap = min(djsets.places(conn) - djsets.held(conn), len(djsets.untried(conn)))
+    if gap <= 0:
+        return 0
+    tried, passed = conn.execute(
+        "SELECT count(*), sum(coalesce(t.veto_state, 'playable') != 'vetoed') FROM tracks t WHERE t.origin = 'pool'"
+        " AND t.candidate_id IN (SELECT candidate_id FROM suggestions WHERE source = 'djsets')").fetchone()
+    if tried >= 10 and (passed or 0) / tried < 0.15:
+        return 0
+    return gap
+
+
+def make_room(conn: sqlite3.Connection, by_owner: dict, target: dict, current: set, dj_short: int = 0) -> list:
     """Room for seeds short of their share (2026-11-18, feedback #67): with the pool full, a newly starred track (or an
     Add) only got the places other seeds' tracks gave up as they were played — No More's two new seeds had 6 of their
     21 places after their pull. Seeds over their share (unstarred ones first) give up their lowest-scoring tracks,
@@ -364,7 +400,12 @@ def make_room(conn: sqlite3.Connection, by_owner: dict, target: dict, current: s
         if tried >= 10 and (passed or 0) / tried < 0.15:
             continue
         short += min(gap, left)
-    need = min(room_max, playable + short - CFG["target_size"], short)
+    # (dj_short: DJ set songs short of their places, thread #120 — they make room the same way; DJ set songs aren't in
+    # by_owner, so the pool holds playable + their held places)
+    from . import djsets
+    held_dj = djsets.held(conn) if dj_short else 0
+    short += dj_short
+    need = min(room_max, playable + held_dj + short - CFG["target_size"], short)
     out = []
     while need > 0:
         over = [(o, len(rs) - target.get(o, 0)) for o, rs in by_owner.items()
@@ -448,6 +489,12 @@ def fill(conn: sqlite3.Connection, generation: int, progress=None) -> dict:
     started = time.monotonic()
     with conn:                                        # v3 set leftovers aside once its pool was full; v4 tops up from them
         conn.execute("UPDATE candidates SET status = 'candidate' WHERE status = 'not_selected'")
+    from . import djsets
+    if djsets.enabled(conn):
+        try:
+            djsets.refresh(conn)                      # the sets around the folder may have changed (thread #120)
+        except Exception as e:  # noqa: BLE001 — logged; the seeds' shares fill as usual
+            db.log_event(conn, "djsets_failed", error=f"{type(e).__name__}: {e}"[:300])
     veto.update(conn)
     park_surplus(conn)
     filler, passes = None, []
@@ -512,6 +559,26 @@ def _fill_pass(conn: sqlite3.Connection, generation: int, progress=None, filler=
         f = filler or Filler(conn, generation)
         f.progress = progress
         return f
+
+    # 0. DJ set songs (a set folder's Liked songs, thread #120): their own places, in the sets' order, before the seeds'
+    # shares; they skip the veto's cut-off, so only misfits leave again (veto.update_here).
+    from . import djsets
+    dj_added = 0
+    if djsets.enabled(conn):
+        need = djsets.places(conn) - djsets.held(conn)
+        for cid in djsets.untried(conn) if need > 0 else []:
+            if need <= 0 or limit_hit():
+                break
+            if cid in tried:
+                continue
+            tried.add(cid)
+            filler = get_filler()
+            if filler.process(cid, djsets.seed_of(conn, cid)):
+                need -= 1
+                dj_added += 1
+        if dj_added:
+            db.log_event(conn, "fill_djsets", generation=generation, added=dj_added)
+        target = seed_targets(conn, seed_ids) if seed_ids else {}      # (seed places now the DJ sets have theirs)
 
     # 1. Multi-source candidates, each counted for the suggesting seed whose share is least full.
     suggesters: dict[int, set[int]] = {}

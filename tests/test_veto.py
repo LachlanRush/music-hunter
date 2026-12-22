@@ -283,3 +283,131 @@ def test_set_bpm_ticked_stays_and_range_around_it(tmp_path, monkeypatch):
     assert put({"on": True})["target"] == 141.5 and put({"on": False})["target"] == 141.5
     core = tempo.playlist_tempo(lib, pid)                         # 140–142 near it; 128–131 are over 6% off
     assert (core["lo"], core["hi"]) == (140.0, 142.0)
+
+
+def _as_dj_songs(conn, track_ids):
+    """Mark pool tracks as DJ set songs (thread #120), in this order."""
+    seed = conn.execute("SELECT min(seed_track_id) FROM suggestions").fetchone()[0]
+    gen = conn.execute("SELECT max(id) FROM generations").fetchone()[0]
+    cids = []
+    with conn:
+        for i, t in enumerate(track_ids, 1):
+            cid = conn.execute("SELECT candidate_id FROM tracks WHERE id = ?", (t,)).fetchone()[0]
+            conn.execute("INSERT INTO suggestions (generation, seed_track_id, source, rank, artist, title, video_id,"
+                         " outcome, candidate_id) SELECT ?, ?, 'djsets', ?, artist, title, video_id, 'merged', ?"
+                         " FROM tracks WHERE id = ?", (gen, seed, i, cid, t))
+            cids.append(cid)
+    from music_hunter import db
+    db.set_setting(conn, "djsets_order", cids, log=False)
+    return cids
+
+
+def test_dj_set_songs_skip_the_cut_off(conn, monkeypatch):
+    """Thread #120: DJ set songs skip the score cut-off, as many as their share of the places, in the sets' order;
+    only the tempo band, the backstop and the loose sound floor drop them."""
+    from music_hunter import djsets
+
+    monkeypatch.setattr(djsets, "enabled", lambda conn=None: True)
+    monkeypatch.setitem(config.CONFIG["djsets"], "share", 3 / config.CONFIG["pool"]["target_size"])   # 3 places
+    monkeypatch.setattr(veto, "DJ_FLOOR", -1.0)                       # (every song passes the sound floor)
+    veto.update(conn)
+    low = [r[0] for r in conn.execute("SELECT id, veto FROM tracks WHERE veto_state = 'vetoed'"
+                                      " AND id NOT IN (SELECT track_id FROM plays) ORDER BY id")
+           if (lambda v: v["z"] < -config.CONFIG["veto"]["cut_sd"] and not (v["rules"]["backstop"]
+                                                                           or v["rules"]["tempo_band"]))(json.loads(r[1]))][:6]
+    assert len(low) == 6                                              # (below the gate's line, not held by a hard rule)
+    _as_dj_songs(conn, low)
+    veto.update(conn)
+    state = lambda t: conn.execute("SELECT veto_state FROM tracks WHERE id = ?", (t,)).fetchone()[0]   # noqa: E731
+    flag = lambda t: json.loads(conn.execute("SELECT veto FROM tracks WHERE id = ?", (t,)).fetchone()[0]).get("djsets")  # noqa
+    # the first three, below the gate; the rest go through it as any song (a DJ set is one more source for them)
+    assert [state(t) for t in low[:3]] == ["playable"] * 3 and [flag(t) for t in low] == [True] * 3 + [None] * 3
+    assert all(t in pool.missing_audio(conn) for t in low[:3])
+    after = [state(t) for t in low]
+    veto.update(conn)
+    assert [state(t) for t in low] == after                                  # stable
+    monkeypatch.setattr(veto, "DJ_FLOOR", 2.0)                        # now none is close enough to a seed
+    veto.update(conn)
+    assert [state(t) for t in low[:3]] == ["vetoed"] * 3 or all(
+        json.loads(conn.execute("SELECT veto FROM tracks WHERE id = ?", (t,)).fetchone()[0])["z"]
+        > -config.CONFIG["veto"]["return_sd"] for t in low[:3] if state(t) == "playable")
+    assert [flag(t) for t in low] == [None] * 6                              # no longer exempt
+    assert all(json.loads(conn.execute("SELECT veto FROM tracks WHERE id = ?", (t,)).fetchone()[0])["rules"]
+               ["sound_floor"] for t in low)
+
+
+def test_dj_set_songs_get_their_share_of_a_full_pool(conn, monkeypatch):
+    """Thread #120: while DJ set songs wait to be downloaded, the seeds share only the other places, and a full pool
+    makes room for them (lowest-scoring first)."""
+    from music_hunter import djsets
+
+    monkeypatch.setattr(djsets, "enabled", lambda conn=None: True)
+    veto.update(conn)
+    playable = [r[0] for r in conn.execute(f"SELECT t.id FROM tracks t WHERE {veto.PLAYABLE}")]
+    monkeypatch.setitem(config.CONFIG["pool"], "target_size", len(playable))      # the pool is full
+    monkeypatch.setitem(config.CONFIG["pool"], "surplus_factor", 100.0)           # (no ordinary surplus)
+    monkeypatch.setitem(config.CONFIG["djsets"], "share", 0.25)
+    seeds = sorted({r[0] for r in conn.execute("SELECT DISTINCT seed_track_id FROM suggestions")})
+    before = sum(pool.seed_targets(conn, seeds).values())
+    with conn:
+        conn.execute("UPDATE candidates SET status = 'candidate' WHERE status = 'not_selected'")
+    waiting = [r[0] for r in conn.execute("SELECT id FROM candidates WHERE status = 'candidate' AND track_id IS NULL"
+                                          " ORDER BY id LIMIT 30")]
+    assert len(waiting) == 30
+    gen = conn.execute("SELECT max(id) FROM generations").fetchone()[0]
+    seed = seeds[0]
+    with conn:
+        for i, cid in enumerate(waiting, 1):
+            conn.execute("INSERT INTO suggestions (generation, seed_track_id, source, rank, artist, title, outcome,"
+                         " candidate_id) VALUES (?, ?, 'djsets', ?, 'a', 't', 'merged', ?)", (gen, seed, i, cid))
+    from music_hunter import db
+    db.set_setting(conn, "djsets_order", waiting, log=False)
+    places = djsets.places(conn)
+    assert djsets.short(conn) and djsets.untried(conn) == waiting
+    assert sum(pool.seed_targets(conn, seeds).values()) == before - places
+    parked = pool.park_surplus(conn)
+    assert parked >= min(config.CONFIG["pool"]["make_room_max"], places)
+    gone = [t for t in playable if conn.execute("SELECT veto_state FROM tracks WHERE id = ?", (t,)).fetchone()[0] == "surplus"]
+    assert len(gone) == parked
+    with conn:                                                        # once they're in, no more room is made
+        conn.execute("UPDATE candidates SET status = 'download_failed' WHERE id IN"
+                     f" ({','.join('?' * len(waiting))})", waiting)
+    assert not djsets.short(conn) and pool.dj_room(conn) == 0
+    assert sum(pool.seed_targets(conn, seeds).values()) == before                   # the seeds take them back
+
+
+def test_fill_takes_dj_set_songs_first_in_their_order(conn, monkeypatch):
+    """Thread #120: a top-up downloads DJ set songs for their places first, in the sets' order, then the seeds'."""
+    from music_hunter import db, djsets
+
+    monkeypatch.setattr(djsets, "enabled", lambda conn=None: True)
+    monkeypatch.setitem(config.CONFIG["djsets"], "share", 0.5)
+    with conn:
+        conn.execute("UPDATE candidates SET status = 'candidate' WHERE status = 'not_selected'")
+    waiting = [r[0] for r in conn.execute("SELECT id FROM candidates WHERE status = 'candidate' AND track_id IS NULL"
+                                          " ORDER BY id DESC LIMIT 5")]
+    gen = conn.execute("SELECT max(id) FROM generations").fetchone()[0]
+    seed = conn.execute("SELECT min(seed_track_id) FROM suggestions").fetchone()[0]
+    with conn:
+        for i, cid in enumerate(waiting, 1):
+            conn.execute("INSERT INTO suggestions (generation, seed_track_id, source, rank, artist, title, outcome,"
+                         " candidate_id) VALUES (?, ?, 'djsets', ?, 'a', 't', 'merged', ?)", (gen, seed, i, cid))
+    db.set_setting(conn, "djsets_order", waiting, log=False)
+    tried = []
+
+    class Stub:                                       # (no downloads: every one fails)
+        ready = 0
+        failed: list = []
+
+        def __init__(self, *a):
+            pass
+
+        def process(self, cid, seed=None):
+            tried.append((cid, seed))
+            with conn:
+                conn.execute("UPDATE candidates SET status = 'download_failed' WHERE id = ?", (cid,))
+            return False
+    monkeypatch.setattr(pool, "Filler", Stub)
+    pool._fill_pass(conn, gen, ready_limit=10)
+    assert tried[:5] == [(c, seed) for c in waiting]  # the DJ set songs first, in order, credited to their seed
+    assert djsets.untried(conn) == [] and not djsets.short(conn)

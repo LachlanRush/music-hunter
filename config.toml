@@ -152,10 +152,22 @@ unrated_counts_as = 2                         # Close
 [find]
 # SPEC.md §18.2–18.3 (v5) — Find music per playlist
 add_seed_stars = 3               # an Add's one-off pull is weighted like a seed with this many stars
-# §21 (2026-12-18): a set folder's Liked songs also find songs in DJ sets — those saved in its Liked sets and those
-# suggested for it (Find sets): the songs played near a seed, or near a song by one of its artists, nearest first.
-djsets = true
-djsets_max = 100                 # songs per seed from DJ sets
+
+[djsets]
+# §21, thread #120 (2026-12-22): DJ sets as a wide net for a set folder's Liked songs. Every song found on YouTube Music
+# in the DJ sets saved in its Liked sets and in every suggested set that fits the folder (also those under
+# [set_suggest] min_found, which only decides whether a set is listed), with no limit per set. Ordered by the sets'
+# scores (my songs by stars + rest_weight × songs by artists I know; a song in several sets adds them up), spread
+# across the sets. (Until thread #120: only songs played near a seed, ≤ 100 per seed, one source among six.)
+enabled = true
+share = 0.5                      # of the pool's places ([pool] target_size) while DJ set songs wait to be downloaded
+saved_bonus = 2.0                # a set I saved counts this much more (it counts even with none of my songs)
+refresh_minutes = 10             # the sets' songs listed again at most this often when the sets change
+min_set_score = 0.05             # a suggested set that fits but scores nothing (disliked artists) still gives its songs
+min_similarity = 0.80            # DJ set songs skip the score cut-off; only the tempo band, the backstop and this loose
+                                 # floor (MAEST cosine to the nearest seed) drop misfits. On the Pi's playlists (snapshot
+                                 # 2026-12-07) ~10–25% of analysed songs sit below 0.80; rated plays there: Off ~50–80%,
+                                 # 1 Add in 66
 
 [veto]
 # SPEC.md §17.2–17.4 (v4) — every analysed track is scored; the bottom is vetoed (audio dropped, fingerprint
@@ -584,7 +596,8 @@ shown = 3                    # suggestions listed at a time (thread #87, was 30)
 spare = 5                    # … from this many more sent with them
 min_found = 0.5              # shown only if this share of its tracklist is on YouTube Music (IDs and lines without a
                              # title count as missing; each song searched on the Pi first, nothing downloaded; thread
-                             # #91, was 0.8 until thread #101: 44 of the first 48 sets checked were hidden)
+                             # #91, was 0.8 until thread #101: 44 of the first 48 sets checked were hidden). Every set
+                             # that fits is searched whatever its share (thread #120): its songs feed [djsets]
 rest_weight = 0.3            # ranked by (my songs + this × lines by artists I know) × the share on YouTube Music
 # Thread #100 (2026-12-19): the sets shown, and a couple more, are downloaded (~130 kbps, as a set's audio is) before I
 # listen, so tapping one previews it in the app (YouTube doesn't play on my phone). Add keeps the file as the set's
