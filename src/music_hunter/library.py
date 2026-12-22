@@ -343,8 +343,9 @@ def playlist_tracks(conn: sqlite3.Connection, playlist_id: int) -> list[dict]:
         " ORDER BY " + order, (playlist_id,))]
 
 
-def set_stars(conn: sqlite3.Connection, playlist_id: int, track_id: int, stars: int | None) -> None:
-    """1–5 stars (a seed), or None (not a seed). Starring an Added track moves it into the main list."""
+def set_stars(conn: sqlite3.Connection, playlist_id: int, track_id: int, stars: int | None) -> list[int]:
+    """1–5 stars (a seed), or None (not a seed). Starring an Added track moves it into the main list. Returns the
+    other playlists whose stars followed (share_stars)."""
     if stars is not None and stars not in range(1, 6):
         raise ValueError("Stars must be 1–5, or none")
     with conn:
@@ -354,6 +355,90 @@ def set_stars(conn: sqlite3.Connection, playlist_id: int, track_id: int, stars: 
     if not n:
         raise ValueError("That track isn't in this playlist")
     db.log_event(conn, "stars_changed", playlist_id=playlist_id, track_id=track_id, stars=stars)   # for replays
+    return share_stars(conn, playlist_id, track_id, stars)
+
+
+def share_stars(conn: sqlite3.Connection, playlist_id: int, track_id: int, stars: int | None) -> list[int]:
+    """Thread #113: in a set folder, a saved DJ set's stars and Liked songs' stars are one rating (a DJ set isn't mine
+    to judge "fits the set", so its stars are taste). Starring a song in a DJ set puts it in the folder's Liked songs
+    with those stars (out of its Recently deleted if it was there), or sets them if it's there already; a change in
+    Liked songs is copied to the folder's DJ sets that hold the song. Clearing stars clears them on the other side
+    but never removes the song. My own sets don't share (their stars say how it fits that set). Returns the other
+    playlists changed."""
+    p = conn.execute("SELECT p.kind, p.folder_id FROM playlists p JOIN folders f ON f.id = p.folder_id"
+                     " WHERE p.id = ? AND f.tab = 'sets'", (playlist_id,)).fetchone()
+    if not p or p["kind"] not in ("set", "liked"):
+        return []
+    changed: list[int] = []
+    if p["kind"] == "set":
+        liked = folder_part(conn, p["folder_id"], "liked")
+        if liked is None:
+            return []
+        have = conn.execute("SELECT stars FROM playlist_tracks WHERE playlist_id = ? AND track_id = ?",
+                            (liked, track_id)).fetchone()
+        if have is None and stars is None:
+            return []
+        with conn:
+            if have is None:
+                conn.execute("DELETE FROM deleted_tracks WHERE playlist_id = ? AND track_id = ?", (liked, track_id))
+                conn.execute("DELETE FROM removed_tracks WHERE playlist_id = ? AND track_id = ?", (liked, track_id))
+                conn.execute("INSERT INTO playlist_tracks (playlist_id, track_id, stars, status, starred_at)"
+                             " VALUES (?, ?, ?, 'member', strftime('%Y-%m-%d %H:%M:%f', 'now'))",
+                             (liked, track_id, stars))
+            elif have["stars"] != stars:
+                conn.execute("UPDATE playlist_tracks SET stars = ?, status = CASE WHEN ? IS NULL THEN status ELSE"
+                             " 'member' END, starred_at = strftime('%Y-%m-%d %H:%M:%f', 'now'), position = NULL"
+                             " WHERE playlist_id = ? AND track_id = ?", (stars, stars, liked, track_id))
+            else:
+                return []
+        db.log_event(conn, "stars_changed", playlist_id=liked, track_id=track_id, stars=stars,
+                     via=playlist_id, added=have is None)
+        changed.append(liked)
+    else:
+        rows = conn.execute("SELECT pt.playlist_id FROM playlist_tracks pt JOIN playlists q ON q.id = pt.playlist_id"
+                            " WHERE q.folder_id = ? AND q.kind = 'set' AND pt.track_id = ? AND pt.stars IS NOT ?",
+                            (p["folder_id"], track_id, stars)).fetchall()
+        with conn:
+            for (sid,) in rows:
+                conn.execute("UPDATE playlist_tracks SET stars = ?, starred_at = strftime('%Y-%m-%d %H:%M:%f', 'now')"
+                             " WHERE playlist_id = ? AND track_id = ?", (stars, sid, track_id))
+        for (sid,) in rows:
+            db.log_event(conn, "stars_changed", playlist_id=sid, track_id=track_id, stars=stars, via=playlist_id)
+            changed.append(sid)
+    return changed
+
+
+def share_djset_stars(conn: sqlite3.Connection) -> int:
+    """Once (thread #113): songs already starred in a set folder's saved DJ sets go into its Liked songs with those
+    stars. A song already in Liked songs keeps its own stars (filled in only if it has none); one I deleted from
+    Liked songs stays out. Returns how many songs were added or given stars."""
+    if db.get_setting(conn, "djset_stars_shared"):
+        return 0
+    n = 0
+    for r in conn.execute(
+            "SELECT pt.playlist_id, pt.track_id, pt.stars, q.folder_id FROM playlist_tracks pt"
+            " JOIN playlists q ON q.id = pt.playlist_id JOIN folders f ON f.id = q.folder_id"
+            " WHERE q.kind = 'set' AND f.tab = 'sets' AND pt.stars IS NOT NULL"
+            " ORDER BY pt.stars DESC").fetchall():
+        liked = folder_part(conn, r["folder_id"], "liked")
+        if liked is None or conn.execute(
+                "SELECT 1 FROM deleted_tracks WHERE playlist_id = ? AND track_id = ? UNION ALL"
+                " SELECT 1 FROM removed_tracks WHERE playlist_id = ? AND track_id = ?",
+                (liked, r["track_id"], liked, r["track_id"])).fetchone():
+            continue
+        with conn:
+            done = conn.execute("INSERT OR IGNORE INTO playlist_tracks (playlist_id, track_id, stars, status, starred_at)"
+                                " VALUES (?, ?, ?, 'member', strftime('%Y-%m-%d %H:%M:%f', 'now'))",
+                                (liked, r["track_id"], r["stars"])).rowcount
+            if not done:
+                done = conn.execute("UPDATE playlist_tracks SET stars = ?, status = 'member',"
+                                    " starred_at = strftime('%Y-%m-%d %H:%M:%f', 'now'), position = NULL"
+                                    " WHERE playlist_id = ? AND track_id = ? AND stars IS NULL",
+                                    (r["stars"], liked, r["track_id"])).rowcount
+        n += done
+    db.set_setting(conn, "djset_stars_shared", True, log=False)
+    db.log_event(conn, "djset_stars_shared", songs=n)
+    return n
 
 
 def merge_into(conn: sqlite3.Connection, source: int, target: int) -> int:

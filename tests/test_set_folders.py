@@ -260,3 +260,65 @@ def test_old_dj_sets_are_removed_once(conn):
     assert conn.execute("SELECT 1 FROM playlists WHERE id = ?", (kept,)).fetchone()
     sets.create(conn, "https://www.youtube.com/watch?v=ccccccccccc")
     assert library.remove_old_djsets(conn) == 0                                # only once
+
+
+def _djset(conn, folder, name="DJ set"):
+    with conn:
+        return conn.execute("INSERT INTO playlists (name, kind, folder_id) VALUES (?, 'set', ?)",
+                            (name, folder)).lastrowid
+
+
+def test_stars_in_a_saved_dj_set_land_in_liked_songs(conn):
+    """Thread #113: a DJ set saved in a folder's Liked sets shares its stars with the folder's Liked songs."""
+    f = library.create_folder(conn, "warehouse", "sets")
+    p = parts(conn, f)
+    dj = _djset(conn, f)
+    a, b = track(conn, "A", "a"), track(conn, "B", "b")
+    for t in (a, b):
+        library.add_to_playlist(conn, dj, t)
+    stars = lambda pid, t: conn.execute("SELECT stars FROM playlist_tracks WHERE playlist_id = ? AND track_id = ?",
+                                        (pid, t)).fetchone()
+    assert stars(p["liked"], a) is None                               # not starred: not in Liked songs
+    assert library.set_stars(conn, dj, a, 4) == [p["liked"]]
+    assert stars(p["liked"], a)[0] == 4
+    assert conn.execute("SELECT status FROM playlist_tracks WHERE playlist_id = ? AND track_id = ?",
+                        (p["liked"], a)).fetchone()[0] == "member"
+    library.set_stars(conn, dj, a, 5)                                 # changed in the DJ set: Liked follows
+    assert stars(p["liked"], a)[0] == 5
+    library.set_stars(conn, p["liked"], a, 3)                         # changed in Liked songs: the DJ set follows
+    assert stars(dj, a)[0] == 3
+    library.set_stars(conn, dj, a, None)                              # cleared: still in Liked songs, no stars
+    assert stars(p["liked"], a) is not None and stars(p["liked"], a)[0] is None
+    library.set_stars(conn, dj, b, None)                              # clearing a song not in Liked: nothing
+    assert stars(p["liked"], b) is None
+
+    # my own sets don't share; nor does a DJ set outside a set folder
+    library.add_to_mix(conn, p["mix"], b)
+    assert library.set_stars(conn, p["mix"], b, 5) == []
+    assert stars(p["liked"], b) is None
+    loose = _djset(conn, None, "loose")
+    library.add_to_playlist(conn, loose, b)
+    assert library.set_stars(conn, loose, b, 5) == []
+    # Liked songs' stars only reach DJ sets in its own folder
+    f2 = library.create_folder(conn, "sunrise", "sets")
+    other = _djset(conn, f2)
+    library.add_to_playlist(conn, other, a)
+    library.set_stars(conn, p["liked"], a, 2)
+    assert stars(other, a)[0] is None and stars(dj, a)[0] == 2
+
+
+def test_dj_set_stars_from_before_are_shared_once(conn):
+    f = library.create_folder(conn, "warehouse", "sets")
+    p = parts(conn, f)
+    dj = _djset(conn, f)
+    a, b, c, d = (track(conn, x, x) for x in "abcd")
+    with conn:
+        for t, s in ((a, 4), (b, 5), (c, 3), (d, None)):
+            conn.execute("INSERT INTO playlist_tracks (playlist_id, track_id, stars) VALUES (?, ?, ?)", (dj, t, s))
+        conn.execute("INSERT INTO playlist_tracks (playlist_id, track_id, stars) VALUES (?, ?, 1)", (p["liked"], b))
+        conn.execute("INSERT INTO deleted_tracks (playlist_id, track_id) VALUES (?, ?)", (p["liked"], c))
+    assert library.share_djset_stars(conn) == 1
+    got = {r[0]: r[1] for r in conn.execute("SELECT track_id, stars FROM playlist_tracks WHERE playlist_id = ?",
+                                            (p["liked"],))}
+    assert got == {a: 4, b: 1}                     # b keeps its own stars; c was deleted from Liked; d unstarred
+    assert library.share_djset_stars(conn) == 0

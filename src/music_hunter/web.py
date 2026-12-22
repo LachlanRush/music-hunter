@@ -99,6 +99,7 @@ async def lifespan(app):
     library.clean_descriptions(conn)                # Spotify's "Playlist · <owner> · N items" isn't a description
     library.ensure_set_folders(conn)                # §21: every set folder has its Liked songs and Liked sets
     library.remove_old_djsets(conn)                 # #116: the DJ sets saved before set folders (once)
+    library.share_djset_stars(conn)                 # #113: songs starred in saved DJ sets into Liked songs (once)
     set_suggest.reenter_removed(conn)               # #100: those from the suggestions go back into them (once)
     set_suggest.recheck_unreleased(conn)            # #107: songs marked unreleased looked for too (once)
     set_suggest.recheck_missed(conn)                # #102: near names ("Backward Step"): missed songs looked for again (once)
@@ -1505,10 +1506,13 @@ def _delete_session(playlist_id: int) -> None:
 def star_track(playlist_id: int, track_id: int, body: StarsBody) -> dict:
     conn = db.connect()
     try:
-        library.set_stars(conn, playlist_id, track_id, body.stars)
+        shared = library.set_stars(conn, playlist_id, track_id, body.stars)
     except ValueError as e:
         raise HTTPException(400, str(e))
-    _after_membership_change(conn, playlist_id)               # stars change the seeds straight away
+    for other in shared:                                      # #113: a DJ set's stars land in Liked songs (and back)
+        _sync_tempo(conn, other)
+    _after_membership_change(conn, playlist_id)               # stars change the seeds straight away (the folder's
+                                                              # Liked songs' Find music follows too)
     return {"ok": True}
 
 
