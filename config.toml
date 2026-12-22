@@ -540,6 +540,15 @@ rekordbox_grids = true   # read Rekordbox's exports from the Songs share for the
 auto_bars = 16           # the automatic transition's length: 8, 16, 24 or 32 bars
 preview_bars = 4         # the editor's Play starts this many bars before the transition
 
+[uniqueness]
+# Thread #112 (2026-12-22): how unique my sets are within their set folder. A song in more than max_sets of the
+# folder's sets is marked on its row (a song that could be added — From Liked songs, Liked songs' To rate — once it's
+# in max_sets already); a set sharing overlap_pct or more of its songs with another set is flagged on its page, once
+# it has more than overlap_min_songs songs. Same song = the same track or the same song in another version.
+max_sets = 2
+overlap_pct = 0.20
+overlap_min_songs = 20
+
 [eq]
 # 2026-12-10: a song's EQ (lows / mids / highs), set in its ⋯ menu or the full view, used everywhere the song plays
 # and in the laptop copies. Heard live while it's being set (Web Audio on computers, the app's own player on the

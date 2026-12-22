@@ -21,6 +21,14 @@ export interface Track {
   quality?: number | null;  // 2: ~256 kbps M4A (signed in); 1 or none: ~128
   eq?: Eq | null;           // the song's EQ (every playlist), dB; null = flat
   copy?: {url: string; rate: number; eq: string} | null;   // its stretched copy, if the Pi had already made it
+  in_sets?: {count: number; names: string[]} | null;   // #112: in more than 2 of the set folder's sets (or would be)
+}
+
+/** #112: how unique one of my sets is within its set folder. */
+export interface Uniqueness {
+  songs: number;
+  unique_pct: number;        // share of its songs in no other set of the folder
+  overlaps: {id: number; name: string; shared: number; pct: number; tracks: number[]}[];   // 20%+ the same, over 20 songs
 }
 
 export interface Eq {
@@ -106,6 +114,7 @@ export interface Playlist {
   set_folder?: {id: number; name: string; liked: number | null; likedsets: number | null};
   up?: number;               // a saved DJ set: its Liked sets (back goes there)
   liked_pool?: Track[];      // my unlocked set: the folder's Liked songs not in it
+  uniqueness?: Uniqueness;   // my set in a set folder with other sets (#112)
   djsets?: DjSetSummary[];   // Liked sets: the folder's saved DJ sets
   find_sets?: boolean;       // Liked sets: Find sets started for the folder
   folder_songs?: number;     // Liked sets: songs in the folder's sets and Liked songs (Find sets needs one)

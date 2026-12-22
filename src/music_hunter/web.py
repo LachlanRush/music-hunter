@@ -24,7 +24,7 @@ from pydantic import BaseModel
 
 from fastapi.staticfiles import StaticFiles
 
-from . import analysis, db, find, jobs, library, mix, priority, ratings, reweight, set_suggest, sets, shazam, sync, veto
+from . import analysis, db, find, jobs, library, mix, priority, ratings, reweight, set_suggest, sets, shazam, sync, uniqueness, veto
 from .config import CONFIG, path, resolve
 from .results import results as results_data
 from .scoring import pool_tracks
@@ -1206,7 +1206,7 @@ def get_playlist(playlist_id: int) -> dict:
                 "art": f"/art/{t['id']}" if t["has_art"] else None,
                 "bpm_shown": tempo.shown_bpm(t["bpm"], around), "rate": rate, "tempo_note": note,
                 "copy": _ready_copy(scope, playlist_id, t, rate, eq.tag(e))}
-    return {**_set_folder_view(conn, p, tracks, view),
+    out = {**_set_folder_view(conn, p, tracks, view),
             "id": p["id"], "name": p["name"], "description": p["description"],
             "image": library.cover_url(p["id"], p["image_path"]),
             "job": _job_view(jobs.latest_for(conn, playlist_id)),
@@ -1224,6 +1224,8 @@ def get_playlist(playlist_id: int) -> dict:
             "folder_id": p["folder_id"],
             "folders": [f for f in library.list_folders(conn) if f["tab"] == library.tab_of(p["kind"])],
             "min_stars": db.get_setting(conn, f"min_stars:{playlist_id}", 0)}
+    uniqueness.apply(conn, p, out)          # thread #112: songs in more than 2 of the folder's sets, overlapping sets
+    return out
 
 
 def _set_folder_view(conn, p, tracks: list[dict], view) -> dict:

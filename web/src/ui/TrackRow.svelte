@@ -2,19 +2,21 @@
   // One song in a playlist: cover, names, length and tempo (or where its audio is), stars, ⋯.
   import type { Track } from "../core/api";
   import { fmt } from "../app";
+  import { toast } from "./overlay";
 
   let { t, playing = false, filtered = false, dragging = false, found = false, status = "", time = null, dim = false,
-        heard = false, onstar, onmore }: {
+        heard = false, marked = false, onstar, onmore }: {
     t: Track; playing?: boolean; filtered?: boolean; dragging?: boolean; found?: boolean; status?: string;
     time?: {at: number | null; label: string; estimated?: boolean} | null;   // a DJ set's line: its time in the set
     dim?: boolean;                                    // the set is playing and this song isn't (§20.11)
     heard?: boolean;                                  // the sound check heard it in the set
+    marked?: boolean;                                 // one of the songs a flagged set shares with another (#112)
     onstar: (n: number) => void; onmore: (el: HTMLElement) => void;
   } = $props();
 </script>
 
 <li data-row={t.id} data-stars={t.stars ?? 0} class:playing class:unavailable={!t.audio} class:filtered class:dragging class:found
-    class:timed={!!time} class:dim>
+    class:timed={!!time} class:dim class:marked>
   {#if time}<span class="time" class:est={time.estimated} data-at={time.at ?? undefined}
                   title={time.at != null ? "Play the set from here" : ""}>{time.label}</span>{/if}
   {#if t.art}<img class="art" src={t.art} alt="" loading="lazy" draggable="false">{:else}<span class="art">♪</span>{/if}
@@ -24,6 +26,11 @@
       {#if t.audio}{#if heard}<span class="heard" title="Heard in the set">✓</span>{" "}{/if}{fmt(t.duration_s)}{#if t.bpm_shown}{" • "}{t.bpm_shown}{/if}{#if t.bpm_override} → {t.bpm_override}{/if} • {(t.quality ?? 0) >= 2 ? "256" : "128"}k{#if t.eq}{" • "}EQ{/if}
       {:else if status === "now"}<span class="row-step">Downloading now</span>
       {:else}{status || "No audio"}{/if}
+      {#if t.in_sets}
+        {" • "}<!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+        <span class="in-sets" title={`Also in ${t.in_sets.names.join(", ")}`}
+              onclick={(e) => { e.stopPropagation(); toast(`Also in ${t.in_sets!.names.join(", ")}`); }}><i></i>in {t.in_sets.count} sets</span>
+      {/if}
     </span>
   </div>
   <span class="stars" role="group" aria-label="Stars">
@@ -48,6 +55,10 @@
   @media (hover: hover) { .time[data-at]:hover { color: var(--fg); text-decoration: underline; } }
   .time.est { font-style: italic; }
   .heard { display: inline; color: var(--muted); }
+  .in-sets { display: inline; color: var(--muted); font-size: inherit; cursor: pointer; white-space: nowrap; }
+  .in-sets i { display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: #d9a441;
+    margin-right: 4px; vertical-align: 1px; }
+  li.marked { background: rgba(217, 164, 65, 0.1); }
   li.unavailable { opacity: .45; cursor: default; }
   li.filtered { opacity: .4; }
   li.found { animation: found 1.4s ease-out; }

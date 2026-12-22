@@ -90,6 +90,9 @@
     const at = new Map(drag.ids.map((x, i) => [x, i]));
     return [...p.tracks].sort((a, b) => (at.get(a.id) ?? 1e9) - (at.get(b.id) ?? 1e9));
   });
+  // #112: a flagged overlap with another set, tapped: its shared songs are highlighted in the list.
+  let sharedWith = $state<number | null>(null);
+  const sharedIds = $derived(new Set(p?.uniqueness?.overlaps.find((o) => o.id === sharedWith)?.tracks ?? []));
   const transitionAfter = (t: Track) => p?.mix?.transitions.find((x) => x.a === t.id);
   function transitionLabel(t: Track): string {
     const tr = transitionAfter(t);
@@ -362,7 +365,11 @@
           <p class="desc" onclick={() => editing.set({pid: id, name: p.name, description: p.description ?? ""})}>{p.description}</p>
         {/if}
         {#if mixed}
-          <div class="meta">{[p.set_folder ? "" : "My set", plural(p.tracks.length, "song"), length(total), p.tempo?.on && p.tempo.target ? `${Math.round(p.tempo.target)} BPM` : "", locked ? "🔒 Locked" : ""].filter(Boolean).join(" · ")}</div>
+          <div class="meta">{[p.set_folder ? "" : "My set", plural(p.tracks.length, "song"), length(total), p.tempo?.on && p.tempo.target ? `${Math.round(p.tempo.target)} BPM` : "", p.uniqueness ? `${p.uniqueness.unique_pct}% unique` : "", locked ? "🔒 Locked" : ""].filter(Boolean).join(" · ")}</div>
+          {#each p.uniqueness?.overlaps ?? [] as o (o.id)}
+            <button class="overlap" class:on={sharedWith === o.id} onclick={() => (sharedWith = sharedWith === o.id ? null : o.id)}
+                    title="Show the songs they share"><i></i>{o.pct}% the same as {o.name} · {plural(o.shared, "song")}</button>
+          {/each}
         {:else if likedSets}
           <div class="meta">{plural(p.djsets?.length ?? 0, "set")}</div>
         {:else if st}
@@ -485,6 +492,7 @@
           <ol class="tracks mixlist">
             {#each mixList as t, i (t.id)}
               <TrackRow {t} playing={mine && $s.track?.id === t.id} found={found === t.id} dragging={drag?.id === t.id}
+                        marked={sharedIds.has(t.id)}
                         onstar={(n) => model.setStars(t.id, n)} onmore={(el) => menuAt(el, trackItems(t))} />
               {#if i + 1 < mixList.length && !drag}
                 {@const tr = transitionAfter(t)}
@@ -511,7 +519,8 @@
                 <li class="pool-row" class:unavailable={!t.audio}>
                   {#if t.art}<img class="art" src={t.art} alt="" loading="lazy">{:else}<span class="art">♪</span>{/if}
                   <div class="t"><b>{t.title}</b><span>{t.artist}</span>
-                    <span class="sub">{t.stars ? "★".repeat(t.stars) + " • " : ""}{t.bpm_shown ? `${t.bpm_shown} BPM` : ""}</span></div>
+                    <span class="sub">{t.stars ? "★".repeat(t.stars) + " • " : ""}{t.bpm_shown ? `${t.bpm_shown} BPM` : ""}{#if t.in_sets}<span
+                      class="in-sets" title={`Already in ${t.in_sets.names.join(", ")}`}>{" • "}<i></i>already in {t.in_sets.count} sets</span>{/if}</span></div>
                   <button class="add-one" aria-label={`Add ${t.title} to this set`} disabled={adding === t.id}
                           onclick={() => addFromLiked(t)}>+</button>
                 </li>
@@ -639,6 +648,12 @@
   .from-liked .t span { color: var(--muted); font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .from-liked .t .sub { color: var(--faint); font-size: 12px; }
   .from-liked .unavailable { opacity: .45; }
+  .from-liked .t .sub .in-sets { display: inline; color: var(--muted); font-size: inherit; white-space: nowrap; }
+  .in-sets i, .overlap i { display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: #d9a441;
+    margin-right: 5px; vertical-align: 1px; }
+  .overlap { display: block; border: 0; background: none; padding: 2px 0; margin-top: 4px; color: var(--muted);
+    font: 13px var(--body); cursor: pointer; text-align: left; }
+  .overlap:hover, .overlap.on { color: var(--fg); }
   .add-one { width: 34px; height: 34px; border-radius: 50%; border: 1px solid rgba(255, 255, 255, 0.35); background: none;
     color: var(--fg); font: 400 22px/1 var(--body); cursor: pointer; }
   .add-one:hover:not(:disabled) { border-color: var(--fg); }
