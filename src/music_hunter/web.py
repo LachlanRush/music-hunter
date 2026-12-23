@@ -1062,6 +1062,33 @@ class TracklistBody(BaseModel):
     text: str
 
 
+class SetPlace(BaseModel):
+    key: str
+    t: float
+    d: float = 0
+    at: float                # when, on the device (ms since 1970)
+
+
+@app.get("/api/set-place")
+def get_set_place(key: str) -> dict | None:
+    """Where I was last in a DJ set (thread #128), or null."""
+    r = db.connect_library().execute("SELECT t, d, at FROM set_places WHERE key = ?", (key,)).fetchone()
+    return dict(r) if r else None
+
+
+@app.post("/api/set-place")
+def save_set_place(body: SetPlace) -> dict:
+    """Kept unless a later one is already here (a line held up on its way). A device whose clock runs ahead doesn't
+    shut the others out: no later than now."""
+    at = min(body.at, time.time() * 1000)
+    lib = db.connect_library()
+    with lib:
+        lib.execute("INSERT INTO set_places (key, t, d, at) VALUES (?, ?, ?, ?) ON CONFLICT (key) DO UPDATE"
+                    " SET t = excluded.t, d = excluded.d, at = excluded.at WHERE excluded.at >= set_places.at",
+                    (body.key[:300], max(0.0, body.t), max(0.0, body.d), at))
+    return {"ok": True}
+
+
 @app.post("/api/sets")
 def new_set(body: SetBody) -> dict:
     """A DJ set from a YouTube or Mixcloud link (§20.11): its tracklist is read and its songs found in the background."""

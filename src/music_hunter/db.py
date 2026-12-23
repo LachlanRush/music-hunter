@@ -247,6 +247,15 @@ CREATE TABLE IF NOT EXISTS sets (
     added_at     TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
+-- Where I was last in each DJ set (thread #128), saved or only previewed, by its key (sets.key; a suggestion's video):
+-- playing it again carries on from there, on any device.
+CREATE TABLE IF NOT EXISTS set_places (
+    key         TEXT PRIMARY KEY,
+    t           REAL NOT NULL,           -- seconds into the set
+    d           REAL NOT NULL DEFAULT 0, -- its length
+    at          REAL NOT NULL            -- when (ms since 1970, the device's clock)
+);
+
 CREATE TABLE IF NOT EXISTS set_lines (
     playlist_id  INTEGER NOT NULL REFERENCES playlists(id) ON DELETE CASCADE,
     position     INTEGER NOT NULL,

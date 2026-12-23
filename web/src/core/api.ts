@@ -202,6 +202,7 @@ export interface SetLine {
 }
 
 export interface SetInfo {
+  key?: string;              // its video or show: my place in it is kept under this (thread #128)
   source: "youtube" | "mixcloud";
   url: string;
   title: string | null;

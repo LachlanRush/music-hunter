@@ -102,7 +102,7 @@
       lines: (x.tl ?? []).map((l, i) => ({position: i, start_s: l.s, estimated: false, raw: "", artist: l.a, title: l.t,
         status: "pending", reason: null, track_id: null, similarity: null, heard: false, suggestion: null})),
     };
-    player.playPreview({key: x.video_id, pid, name, image: x.image, track, set}, at ?? 0);
+    player.playPreview({key: x.video_id, pid, name, image: x.image, track, set}, at);
   }
 
   async function add(s: Suggestion) {

@@ -4,6 +4,7 @@ import { eqFromTag, eqTag, FLAT, type Eq, type EqConfig, type MixInfo, type Play
 import type { Engine, EngineEvent, Meta, MixPlan } from "./engine";
 import { asTrack, DOWN, FindDriver, findCopies, UP } from "./find";
 import { buildQueue, playable, ShuffleRound } from "./queue";
+import { Places } from "./places";
 import { PlayLog } from "./playlog";
 import { current, Retrier } from "./retry";
 import { currentLine, setTrack } from "./sets";
@@ -113,7 +114,8 @@ export class Player {
   private armed: {id: number; rate: number; eq: string; url: string; outAt: number; endAt: number} | null = null;
   private songSeq = 0;                            // a new song started (the playback log's key; the same song again counts)
 
-  constructor(private engine: Engine, hooks: Partial<Hooks> | ((pid: number) => void) = {}, readonly log = new PlayLog()) {
+  constructor(private engine: Engine, hooks: Partial<Hooks> | ((pid: number) => void) = {}, readonly log = new PlayLog(),
+              readonly places = new Places()) {
     this.hooks = {...defaultHooks, ...(typeof hooks === "function" ? {played: hooks} : hooks)};
     this.tempo = new TempoFollower(playlistCopies(0), (url, rate, was) => {
       const at = this.engine.time * was / rate, playing = !this.engine.paused;
@@ -162,12 +164,13 @@ export class Player {
     this.publish();
   }
 
-  /** A DJ set's own file (§20.11), from `at` seconds: the bar and lock screen name the song playing in it. */
-  playSet(p: Playlist, at = 0): void {
+  /** A DJ set's own file (§20.11), from `at` seconds, or from where I was last in it (thread #128): the bar and lock
+   *  screen name the song playing in it. */
+  playSet(p: Playlist, at?: number, opts: {paused?: boolean} = {}): void {
     const t = setTrack(p);
     if (!t) return;
     this.leaveFind();
-    if (this.isSet(p.id)) { this.seekTo(at); if (this.engine.paused) this.carryOn(); return; }
+    if (this.isSet(p.id) && !this.held) return this.setAgain(at);
     this.source = {kind: "playlist", pid: p.id, name: p.name, image: p.image, set: true};
     this.take(p);
     this.setInfo = p.set ?? null;
@@ -176,14 +179,31 @@ export class Player {
     this.tempo.setSource(playlistCopies(p.id));
     this.queue = [t, ...this.upNext];
     this.upNext = [];
-    void this.playAt(0, true, at);
+    void this.startSet(at, !opts.paused);
   }
 
-  /** A suggested DJ set's preview (thread #100), from `at` seconds: played like a saved set's own file (the bar names
-   *  the song playing in it, back / forward 10 s), without saving it. */
-  playPreview(pv: Preview, at = 0): void {
+  /** The set already loaded: on from where it is, or from `at`. */
+  private setAgain(at?: number): void {
+    if (at != null) this.seekTo(at);
+    if (this.engine.paused) this.carryOn(at != null);
+  }
+
+  private startSet(at: number | undefined, autoplay = true): Promise<void> {
+    const key = this.source?.preview ?? this.setInfo?.key;  // (not setKey: nothing is loaded yet)
+    if (at != null || !key) return this.playAt(0, autoplay, at ?? 0);
+    return this.playAt(0, autoplay, this.places.known(key), undefined, this.places.find(key));
+  }
+
+  /** The DJ set whose own file is loaded (saved or a preview), as its place is kept. */
+  private setKey(): string | null {
+    return !this.fm && this.inSetFile() ? this.source!.preview ?? this.setInfo!.key ?? null : null;
+  }
+
+  /** A suggested DJ set's preview (thread #100), from `at` seconds or where I was last in it: played like a saved set's
+   *  own file (the bar names the song playing in it, back / forward 10 s), without saving it. */
+  playPreview(pv: Preview, at?: number): void {
     this.leaveFind();
-    if (this.isPreview(pv.key)) { this.seekTo(at); if (this.engine.paused) this.carryOn(); return; }
+    if (this.isPreview(pv.key) && !this.held) return this.setAgain(at);
     this.source = {kind: "playlist", pid: pv.pid, name: pv.name, image: pv.image, set: true, preview: pv.key};
     this.all = [pv.track];
     this.setInfo = pv.set;
@@ -193,14 +213,16 @@ export class Player {
     this.tempo.setSource(NO_COPIES);
     this.queue = [pv.track, ...this.upNext];
     this.upNext = [];
-    void this.playAt(0, true, at);
+    void this.startSet(at);
   }
 
   /** The preview playing was added: it carries on as that saved set's own file (the Pi kept the same file). */
   previewSaved(key: string, pid: number, name: string): void {
     if (!this.isPreview(key) || !this.source) return;
     this.source = {...this.source, pid, name, preview: undefined};
+    if (this.setInfo) this.setInfo = {...this.setInfo, key};          // (its place goes on being kept)
     this.publish();
+    this.hooks.played(pid);                                           // (reopening the app comes back to it)
   }
 
   /** Whether this suggested set's preview is what's playing (or loaded). */
@@ -351,6 +373,7 @@ export class Player {
 
   toggle(): void {
     if (this.pos < 0 && !this.fm?.onAir()) return;
+    if (this.held && !this.fm) return;                    // (still being fetched: the engine has the song being left)
     if (this.engine.paused) this.carryOn();
     else { this.pauses++; this.engine.pause(); }
   }
@@ -390,6 +413,8 @@ export class Player {
     const rate = this.tempo.loaded || 1;
     this.log.seek(this.engine.time * rate, seconds * rate);
     this.engine.seek(seconds);
+    const key = this.held ? null : this.setKey();
+    if (key) this.places.moved(key, seconds * rate, this.length(this.queue[0]) * rate);
     (this.fm?.retry ?? this.retry).seek(seconds * rate);
   }
 
@@ -507,7 +532,7 @@ export class Player {
                         !!this.live && this.live.id === t?.id);
   }
 
-  private async playAt(i: number, autoplay = true, from = 0, orig?: number): Promise<void> {
+  private async playAt(i: number, autoplay = true, from = 0, orig?: number, place?: Promise<number>): Promise<void> {
     this.pos = i;
     this.armed = null;
     const t = this.queue[i];
@@ -530,6 +555,7 @@ export class Player {
     if (this.source && !this.source.preview) this.hooks.played(this.source.pid);
     this.engine.setEq?.(FLAT, this.eqCfg, false);        // (the song being left's EQ isn't this one's)
     const src = await this.tempo.start(t.id, audio, this.rateOf(t), this.eqOf(t), this.fresh(t).copy);
+    if (place) from = await place;                       // (a DJ set: where I was last, as the Pi knows it)
     if (this.queue[this.pos] !== t) return;              // another song was chosen meanwhile
     if (orig != null) from = Math.max(0, orig / (this.tempo.loaded || 1));   // (a place in the song's own audio)
     // How long it takes to start (logged on the Pi once it plays): the wait for the copy's status, then the engine's.
@@ -585,9 +611,21 @@ export class Player {
 
   private pauses = 0;                                    // pause pressed (a reload under way then doesn't play)
 
-  /** Play (after a pause, or a song that had stopped on an error). */
-  private carryOn(): void {
-    if (!(this.fm?.retry ?? this.retry).resume()) void this.engine.play().catch(() => {});
+  /** Play (after a pause, or a song that had stopped on an error). `here`: from this very place (just moved to). */
+  private carryOn(here = false): void {
+    if ((this.fm?.retry ?? this.retry).resume()) return;
+    const key = here ? null : this.setKey();
+    if (key && this.places.away(key)) void this.catchUp(key);
+    else void this.engine.play().catch(() => {});
+  }
+
+  /** A DJ set paused here for a while: on from where another device has got to since, if one has. */
+  private async catchUp(key: string): Promise<void> {
+    const seq = this.songSeq;
+    const at = await this.places.newer(key);
+    if (seq !== this.songSeq || this.fm || !this.engine.paused) return;
+    if (at != null && Math.abs(at - this.engine.time) > 2) this.seekTo(at);
+    void this.engine.play().catch(() => {});
   }
 
   private event(kind: string, data: Record<string, unknown>): void {
@@ -803,9 +841,9 @@ export class Player {
 
   /** What's showing now, to the playback log (it works out song changes, plays, pauses and ends from it). */
   private observe(song: {key: string; track_id: number; artist: string; title: string; play_id?: number | null} | null): void {
-    const s = this.state.get(), src = this.source;
+    const s = this.state.get(), src = this.source, rate = s.rate || 1;
+    this.places.note(song ? this.setKey() : null, s.t * rate, s.d * rate, s.playing && !s.loading && !this.held);
     if (!song || !src) return this.log.observe(null);
-    const rate = s.rate || 1;
     const {key, ...rest} = song;
     const kind = this.fm ? "find" : src.preview ? "preview" : src.set && this.pos === 0 ? "set" : src.mix ? "mix"
       : src.deleted ? "deleted" : "playlist";

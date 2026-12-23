@@ -34,7 +34,8 @@ declare global {
 }
 
 // What was playing last (feedback #60, #126): opening the app, or the site in Chrome, brings back that playlist with
-// its song loaded and paused (Find music: the pick I was on), within two weeks; not the place in the song.
+// its song loaded and paused (Find music: the pick I was on), within two weeks; not the place in the song, except in a
+// DJ set (thread #128).
 function remember(pid: number): void {
   const s = player.state.get();
   try {
@@ -56,6 +57,7 @@ async function resume(): Promise<void> {
     const p = await api<Playlist>(`/api/playlists/${last.pid}`);
     if (player.state.get().track) return;               // something started meanwhile
     if (last.mode === "find") player.startFind(p, false);
+    else if (p.set?.track_id && p.set.track_id === last.track_id) player.playSet(p, undefined, {paused: true});
     else if (last.track_id && p.tracks.some((t) => t.id === last!.track_id && t.audio)) player.play(p, {first: last.track_id, paused: true});
   } catch { /* the playlist, as it is */ }
 }
@@ -96,6 +98,9 @@ async function newerBuild(): Promise<boolean> {
 }
 
 if (typeof document !== "undefined") {
+  const leaving = () => player.places.flush();           // my place in a DJ set, as the page goes away
+  addEventListener("pagehide", leaving);
+  document.addEventListener("visibilitychange", () => { if (document.hidden) leaving(); });
   document.addEventListener("visibilitychange", async () => {
     if (document.hidden || player.state.get().playing) return;
     if (await newerBuild() && !player.state.get().playing) location.reload();

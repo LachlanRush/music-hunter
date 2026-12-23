@@ -427,3 +427,27 @@ def test_saved_and_suggested_sets_turned_once(scratch):
     assert [(ln["artist"], ln["title"]) for ln in stored][:2] == [("Sam Alfred", "Feel the friction"),
                                                                   ("Wolters", "Din da da")]
     assert set_suggest._orient(stored, hits) == 0
+
+
+def test_place_in_a_set(tmp_path, monkeypatch):
+    """Where I was last in a set (thread #128): the latest one saved wins, and a clock running ahead can't lock it."""
+    import time
+
+    from fastapi.testclient import TestClient
+
+    import music_hunter.config as config
+    from music_hunter import web
+
+    monkeypatch.setattr(config, "ROOT", tmp_path)
+    client = TestClient(web.app)
+    key, now = "mixcloud:a/b c", time.time() * 1000
+    get = lambda: client.get("/api/set-place", params={"key": key}).json()   # noqa: E731
+    put = lambda t, at: client.post("/api/set-place", json={"key": key, "t": t, "d": 3600, "at": at})   # noqa: E731
+    assert get() is None
+    assert put(600, now - 5000).status_code == 200
+    put(300, now - 9000)                                       # held up on its way: not the latest
+    assert get()["t"] == 600
+    put(700, now + 3_600_000)                                  # a device an hour ahead
+    assert get()["at"] <= time.time() * 1000
+    put(800, time.time() * 1000)
+    assert get()["t"] == 800

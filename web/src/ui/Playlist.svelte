@@ -77,9 +77,9 @@
     if (l.status === "not_found") return l.reason?.startsWith("not on") ? "Not on YouTube Music" : (l.reason ?? "Not found");
     return "Removed from the set";
   }
-  function playSet(at = 0) {
+  function playSet(at?: number) {                    // (no time: from where I was last, thread #128)
     if (!p || !st?.track_id) return;
-    if (setOn && at === 0) return player.toggle();
+    if (setOn && at == null) return player.toggle();
     player.playSet(p, at);
   }
   // One of my own sets (§20.15): its songs in my order, each mixing into the next (a transition row between them).
@@ -198,7 +198,7 @@
   function playAll() {
     if (!p) return;
     if (mine && $s.track) return player.toggle();
-    if (st?.track_id) return player.playSet(p);       // a set: Play plays the set
+    if (st?.track_id) return player.playSet(p);       // a set: on from where I was last
     if (mixed) return player.playMix(p);              // my own set: in order, mixed
     player.play(p, {});
   }

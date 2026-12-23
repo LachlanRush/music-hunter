@@ -872,7 +872,7 @@ def view(conn: sqlite3.Connection, playlist_id: int) -> dict | None:
                       "unreleased": bool((parse_line(r["raw"]) or Line(None, "")).extra.get("unreleased")),
                       "suggestion": json.loads(r["suggestion"]) if r["suggestion"] else None,
                       "shazam": json.loads(r["shazam"]) if r["shazam"] else None})
-    return {"source": s["source"], "url": s["url"], "title": s["title"], "channel": s["channel"],
+    return {"source": s["source"], "key": s["key"], "url": s["url"], "title": s["title"], "channel": s["channel"],
             "duration_s": s["duration_s"], "track_id": s["track_id"] if s["file_path"] else None,
             "audio": audio_url(s["track_id"], s["file_path"]) if s["file_path"] else None,
             "gain_db": s["gain_db"], "tracklist": s["tracklist"], "info": json.loads(s["info"] or "{}"),
