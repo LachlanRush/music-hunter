@@ -177,7 +177,11 @@ class AudioBridge(private val app: App) {
                 }
             }
             override fun onIsPlayingChanged(isPlaying: Boolean) {
-                if (p !== exo || onSilence()) return
+                if (p !== exo) return
+                if (onSilence()) {             // (paused while the page is loading a failed song again)
+                    if (failedAt != null && !exo.playWhenReady) emit("pause")
+                    return
+                }
                 if (isPlaying) { announce(); emit("playing") }
                 else if (!exo.playWhenReady) emit("pause")
             }
@@ -199,9 +203,25 @@ class AudioBridge(private val app: App) {
                     }
                     c = c.cause
                 }
+                if (detail.isEmpty()) error.cause?.let { detail = " $it".take(120) }
+                if (!onSilence()) holdOn()
                 js("error", JSONObject().put("message", error.errorCodeName + detail))
             }
         })
+    }
+
+    private var failedAt: Long? = null     // the song stopped on an error here; the page loads it again
+
+    /** The song failed: the page loads it again until it plays (thread #127), and until then the player goes on to the
+     *  silence behind it. One that had stopped would lose its place in the foreground, and with the screen off Android
+     *  wouldn't let it start again. */
+    private fun holdOn() {
+        failedAt = exo.currentPosition
+        val last = exo.mediaItemCount - 1
+        if (!exo.playWhenReady || last < 0 || exo.getMediaItemAt(last).mediaId != SILENCE) return
+        endedSent = true                       // (it hasn't ended)
+        exo.seekTo(last, 0)
+        exo.prepare()
     }
 
     private fun onSilence() = exo.currentMediaItem?.mediaId == SILENCE
@@ -272,7 +292,7 @@ class AudioBridge(private val app: App) {
         setMix("")
         metadata = meta(title, artist, art)
         nextUrl = null
-        announced = false; endedSent = false
+        announced = false; endedSent = false; failedAt = null
         val track = MediaItem.Builder().setMediaId("track").setUri(uriFor(url)).setMediaMetadata(metadata).build()
         val silence = MediaItem.Builder().setMediaId(SILENCE).setUri("asset:///silence.ogg").setMediaMetadata(metadata).build()
         exo.setMediaItems(listOf(track, silence), 0, atMs)
@@ -295,7 +315,7 @@ class AudioBridge(private val app: App) {
 
     fun play() {
         app.connectService()
-        if (onSilence()) { endedSent = false; exo.seekTo(0, 0) }   // played again after it ended
+        if (onSilence()) { endedSent = false; exo.seekTo(0, failedAt ?: 0); failedAt = null }   // played again after it ended (or failed)
         exo.play()
         if (mixing) spare.play()
     }

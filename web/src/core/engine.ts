@@ -130,7 +130,7 @@ export class BrowserEngine implements Engine {
     this.cancelMix();
     const want = absolute(url);
     const old = this.el;
-    if (this.spare.src === want) {                     // fetched ahead: swap to it
+    if (this.spare.src === want && !this.spare.error) {   // fetched ahead: swap to it
       this.active = 1 - this.active;
       old.pause();
     } else {

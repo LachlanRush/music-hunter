@@ -16,7 +16,7 @@
 
   type Match = {artist: string; title: string; kind: "song" | "artist" | "add" | "off"; stars?: number | null;
     playlist?: string; start_s?: number | null};
-  type Preview = {state: "ready" | "downloading" | "waiting" | "failed" | "off"; track_id?: number;
+  type Preview = {state: "ready" | "downloading" | "waiting" | "failed" | "off"; track_id?: number; audio?: string;
     gain_db?: number | null; duration_s?: number | null; error?: string};
   type Suggestion = {video_id: string; title: string | null; channel: string | null; duration_s: number | null;
     url: string; image: string; songs: number; artist_lines: number; artists: number; fits: string | null;
@@ -93,7 +93,7 @@
     const id = x.preview!.track_id!, title = x.title ?? "DJ set";
     const track: Track = {
       id, artist: x.channel ?? "", title, duration_s: x.preview!.duration_s ?? x.duration_s, gain_db: x.preview!.gain_db ?? 0,
-      bpm: null, bpm_shown: null, stars: null, status: "member", audio: `/audio/${id}`, art: x.image, rate: 1,
+      bpm: null, bpm_shown: null, stars: null, status: "member", audio: x.preview!.audio ?? `/audio/${id}`, art: x.image, rate: 1,
       tempo_note: "", starred_at: null, added_at: null, position: null, bpm_override: null, eq: null, copy: null,
     };
     const set: SetInfo = {

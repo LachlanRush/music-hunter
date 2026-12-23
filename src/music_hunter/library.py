@@ -336,7 +336,7 @@ def playlist_tracks(conn: sqlite3.Connection, playlist_id: int) -> list[dict]:
              " coalesce(pt.starred_at, pt.added_at) DESC, pt.added_at DESC, t.id DESC")
     return [dict(r) for r in conn.execute(
         "SELECT t.id, t.artist, t.title, t.duration_s, t.gain_db, t.bpm, t.release_date,"
-        " t.art_path IS NOT NULL AS has_art, t.file_path IS NOT NULL AS has_audio, pt.stars, pt.status, pt.added_at,"
+        " t.art_path IS NOT NULL AS has_art, t.file_path IS NOT NULL AS has_audio, t.file_path, pt.stars, pt.status, pt.added_at,"
         " pt.starred_at, pt.position,"
         " pt.bpm_override, t.quality, t.eq"
         " FROM playlist_tracks pt JOIN tracks t ON t.id = pt.track_id WHERE pt.playlist_id = ?"
@@ -630,7 +630,7 @@ def deleted_tracks(conn: sqlite3.Connection, playlist_id: int) -> list[dict]:
     purge_deleted(conn)
     return [dict(r) for r in conn.execute(
         "SELECT t.id, t.artist, t.title, t.duration_s, t.gain_db, t.art_path IS NOT NULL AS has_art,"
-        " t.file_path IS NOT NULL AS has_audio, d.stars, d.deleted_at, t.eq"
+        " t.file_path IS NOT NULL AS has_audio, t.file_path, d.stars, d.deleted_at, t.eq"
         " FROM deleted_tracks d JOIN tracks t ON t.id = d.track_id WHERE d.playlist_id = ? ORDER BY d.deleted_at DESC",
         (playlist_id,))]
 

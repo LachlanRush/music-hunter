@@ -28,7 +28,7 @@ from pathlib import Path
 import numpy as np
 
 from . import db, names
-from .config import CONFIG, path, relative, resolve
+from .config import CONFIG, audio_url, path, relative, resolve
 
 CFG = CONFIG["sets"]
 
@@ -874,5 +874,6 @@ def view(conn: sqlite3.Connection, playlist_id: int) -> dict | None:
                       "shazam": json.loads(r["shazam"]) if r["shazam"] else None})
     return {"source": s["source"], "url": s["url"], "title": s["title"], "channel": s["channel"],
             "duration_s": s["duration_s"], "track_id": s["track_id"] if s["file_path"] else None,
+            "audio": audio_url(s["track_id"], s["file_path"]) if s["file_path"] else None,
             "gain_db": s["gain_db"], "tracklist": s["tracklist"], "info": json.loads(s["info"] or "{}"),
             "overlap_s": CFG["overlap_s"], "lines": lines}

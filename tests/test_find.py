@@ -172,6 +172,26 @@ def test_changes_reach_find_music_straight_away(setup, monkeypatch):
     assert not db.session_path(pid).exists()
 
 
+def test_a_picks_missing_audio_is_fetched_again(setup, monkeypatch):
+    """The player keeps asking for a pick until it plays (thread #127): the Pi downloads audio that has gone, once
+    in a while."""
+    from fastapi.testclient import TestClient
+    from music_hunter import web
+
+    lib, pid, _ = setup
+    s = db.connect(pid)
+    asked = []
+    monkeypatch.setattr(web, "_fetch_in_background", asked.append)
+    monkeypatch.setattr(web, "_asked", {})
+    with s:
+        t = s.execute("INSERT INTO tracks (artist, title, file_path, origin) VALUES ('X', 'Gone', 'cache/gone.webm',"
+                      " 'candidate')").lastrowid
+    client = TestClient(web.app)
+    for _ in range(3):
+        assert client.get(f"/find/{pid}/audio/{t}").status_code == 404
+    assert asked == [t]
+
+
 def test_shared_pool_audio_is_kept_while_another_playlist_uses_it(tmp_path, monkeypatch):
     import music_hunter.config as config
 

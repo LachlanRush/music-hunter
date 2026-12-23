@@ -1,9 +1,10 @@
 // Find music in the one player (SPEC.md §19.3): random picks from the playlist's pool, − / + (Off / Add), next or a song
 // ending without either = heard (Close). The next pick is fetched ahead, names and all, so − and next start it at once
 // while the Pi confirms behind. Back steps through the last few picks, whose − / + can still be changed. A pick that
-// doesn't start is loaded again from the plain file, then skipped (#85).
+// won't play is loaded again until it does (retry.ts, #127).
 import type { Track } from "./api";
 import type { Engine } from "./engine";
+import { current, Retrier } from "./retry";
 import type { TempoFollower, TempoSource } from "./tempo";
 
 export const DOWN = 1, HEARD = 2, UP = 3;
@@ -24,7 +25,6 @@ export interface Pick {
   audio: string;
   can_change?: boolean;
   heard?: boolean;          // its − / + taken back (stored as heard)
-  retried?: boolean;
 }
 
 export function findCopies(pid: number): TempoSource {
@@ -85,7 +85,6 @@ export class FindDriver {
   private lastPos = 0;
   private waiting = false;
   private loadStart = 0;
-  private loadSeq = 0;
   private stopped = false;
   private startInfo: Record<string, unknown> = {};
 
@@ -181,6 +180,7 @@ export class FindDriver {
 
   stop(): void {
     this.stopped = true;
+    this.retry.stop();
     this.host.tempo.cancel();
   }
 
@@ -270,6 +270,7 @@ export class FindDriver {
     const {engine, tempo} = this.host;
     this.remember(t);
     this.played = played; this.lastPos = startAt;
+    this.retry.stop();
     engine.pause();                                     // the song being left stops now (#53)
     this.host.hold({t: startAt, d: t.duration_s || 0});
     this.host.publish({loading: true});
@@ -283,39 +284,49 @@ export class FindDriver {
     this.loadStart = performance.now();
     this.waiting = true;
     this.startInfo = {rate: tempo.loaded, want: t.rate || 1};
-    this.watch(t);
+    this.retry.begin(startAt, autoplay);
     this.host.publish();
     if (!autoplay) { this.waiting = false; this.host.publish({loading: false}); return; }
-    try { await engine.play(); } catch { this.host.publish({loading: false}); }
+    try { await engine.play(); } catch { this.host.publish({loading: !engine.paused}); }
   }
 
-  // A pick that doesn't start: after 6 s without sound it's logged and loaded again from the Pi's original file;
-  // still nothing, and it's skipped. An error from the player does the same at once.
-  private watch(t: Pick): void {
-    const my = ++this.loadSeq;
-    setTimeout(() => {
-      if (this.stopped || my !== this.loadSeq || !this.waiting || this.host.engine.paused || this.onAir() !== t) return;
-      this.recover(t, "autoplay_stuck", {});
-    }, 6000);
+  // A pick that won't play is loaded again from where it had got to, until it does (retry.ts; never skipped, #127).
+  readonly retry = new Retrier({
+    wanted: () => !this.stopped && !!this.onAir() && !this.host.engine.paused,
+    load: (at, again, plain) => void this.reload(at, again, plain),
+    report: (kind, data) => this.report(kind, {track_id: this.onAir()?.track_id, ...data}),
+  });
+
+  error(message: string): void {
+    this.retry.error(this.host.engine.time * (this.host.tempo.loaded || 1), message);
   }
 
-  recover(t: Pick | null, kind: string, extra: Record<string, unknown>): void {
+  private async reload(at: number, again: string, plain: boolean): Promise<void> {
+    const t = this.onAir(), {engine, tempo} = this.host;
     if (!t || this.stopped) return;
-    this.report(kind, {track_id: t.track_id, retried: !!t.retried, ...extra});
-    if (t.retried) { t.retried = false; void (t === this.cur ? this.skip() : this.forward()); return; }
-    t.retried = true;
-    // The plain file, not a copy or what was fetched ahead — from where it had got to (feedback #127: an error a minute
-    // in started the song again from the top). A copy's place is converted to the original's.
-    const at = kind === "audio_error" ? this.host.engine.time * (this.host.tempo.loaded || 1) : 0;
-    this.host.engine.load(t.audio, at > 2 ? at : 0, meta(t));
-    this.host.tempo.loaded = 1;                          // (the original now: the copy may be what failed)
+    const url = current(t.audio, again), copy = !plain && tempo.loaded !== 1;
+    this.host.publish({loading: true});
+    let src = url;
+    if (copy) {                                         // (its copy may have been made again meanwhile)
+      src = await tempo.start(t.track_id, url, t.rate || 1);
+      if (this.stopped || this.onAir() !== t) return;
+    } else {
+      tempo.cancel();                                   // (the original: the copy may be what failed)
+      tempo.loaded = 1;
+    }
+    engine.load(src, at > 2 ? at / (tempo.loaded || 1) : 0, meta(t));
     this.loadStart = performance.now();
     this.waiting = true;
-    void this.host.engine.play().catch(() => {});
-    this.watch(t);
+    void engine.play().catch(() => {});
+    const up = this.upcoming;                           // (loading cleared what comes next)
+    if (up && this.viewing === "current") {
+      void this.host.preload(up.track_id, up.audio, up.rate || 1, meta(up),
+                             () => !this.stopped && this.upcoming === up && this.viewing === "current");
+    }
   }
 
   playing(): void {
+    this.retry.playing();
     if (!this.waiting) return;
     this.waiting = false;
     this.report("playing", {latency_ms: Math.round(performance.now() - this.loadStart), ...this.startInfo});
@@ -325,6 +336,7 @@ export class FindDriver {
     const e = this.host.engine, d = e.time - this.lastPos;
     if (!e.paused && d > 0 && d < 1.5) this.played += d;
     this.lastPos = e.time;
+    this.retry.time(e.time * (this.host.tempo.loaded || 1));
   }
 
   private tempoReport() {

@@ -30,7 +30,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import db, names
-from .config import CONFIG
+from .config import CONFIG, audio_url
 
 CFG = CONFIG["set_suggest"]
 
@@ -759,9 +759,10 @@ def _preview_state(lib, r) -> dict:
     if not CFG.get("preview", True):
         return {"state": "off"}
     tid = r["preview_track_id"]
-    if _preview_file(lib, tid):
+    rel = _preview_file(lib, tid)
+    if rel:
         g = lib.execute("SELECT gain_db, duration_s FROM tracks WHERE id = ?", (tid,)).fetchone()
-        return {"state": "ready", "track_id": tid, "gain_db": g["gain_db"], "duration_s": g["duration_s"]}
+        return {"state": "ready", "track_id": tid, "audio": audio_url(tid, rel), "gain_db": g["gain_db"], "duration_s": g["duration_s"]}
     if _PREVIEWS["current"] == r["video_id"]:
         return {"state": "downloading"}
     if r["preview_error"]:

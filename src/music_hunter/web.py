@@ -25,7 +25,7 @@ from pydantic import BaseModel
 from fastapi.staticfiles import StaticFiles
 
 from . import analysis, db, find, jobs, library, mix, priority, ratings, reweight, set_suggest, sets, shazam, sync, uniqueness, veto
-from .config import CONFIG, path, resolve
+from .config import CONFIG, audio_url, file_version, path, resolve
 from .results import results as results_data
 from .scoring import pool_tracks
 
@@ -572,7 +572,7 @@ def track_info(conn, play) -> dict:
             "bpm": t["bpm"], **_find_rate(conn, t["bpm"]),
             "tags": json.loads(play["tags"] or "[]") if play["rating"] is not None else [],
             "tag_options": ratings.tag_options(play["rating"]),
-            "audio": f"{_base()}/audio/{t['id']}"}
+            "audio": audio_url(t["id"], _audio_path(t["id"]), _base())}
 
 
 def _page(name: str, request: Request | None = None) -> HTMLResponse:
@@ -754,8 +754,8 @@ class PlayerEvent(BaseModel):
 @app.post("/api/player-event")
 def player_event(body: PlayerEvent) -> dict:
     """The one-page app's own player events (a playlist's songs; Find music reports through its session): how long a
-    song took to start, and songs that wouldn't play (an error, or no sound after a few seconds) and were loaded again
-    from the original or skipped."""
+    song took to start, and songs that wouldn't play (an error, or no sound after a few seconds) and were loaded
+    again."""
     data = {k: v for k, v in body.data.items() if k != "kind"}
     if body.kind in PLAYBACK_EVENTS:
         db.log_event(db.connect_library(), f"playback_{body.kind}", **_short(data))
@@ -1177,9 +1177,12 @@ def _ready_copy(scope: str, playlist_id: int, t, rate: float, eqt: str) -> dict 
     because a busy Pi took more than the 0.35 s a start waits for its answer — 96 of 1,242 starts up to 7 Dec)."""
     from . import tempo
 
-    if not t["has_audio"] or (rate == 1.0 and not eqt) or not tempo.target(scope, t["id"], rate, eqt).exists():
+    if not t["has_audio"] or (rate == 1.0 and not eqt):
         return None
-    return {"url": f"/tempo/{t['id']}/audio?rate={rate}&pl={playlist_id}" + (f"&eq={eqt}" if eqt else ""),
+    v = file_version(tempo.target(scope, t["id"], rate, eqt))
+    if not v:
+        return None
+    return {"url": f"/tempo/{t['id']}/audio?rate={rate}&pl={playlist_id}" + (f"&eq={eqt}" if eqt else "") + f"&v={v}",
             "rate": rate, "eq": eqt}
 
 
@@ -1197,12 +1200,13 @@ def get_playlist(playlist_id: int) -> dict:
     scope = tempo.scope_for(None, playlist_id)
 
     def view(t):
+        rel = t.pop("file_path")
         rate, note = tempo.rate_for(t["bpm"], s)
         if s["on"] and t["bpm_override"]:                       # this track's own tempo in this playlist wins
             rate = tempo.override_rate(t["bpm"], t["bpm_override"], around) or 1.0
             note = f"Set to {t['bpm_override']:g} BPM"
         e = eq.load(t["eq"])
-        return {**t, "eq": e, "audio": f"/audio/{t['id']}" if t["has_audio"] else None,
+        return {**t, "eq": e, "audio": audio_url(t["id"], rel) if rel else None,
                 "art": f"/art/{t['id']}" if t["has_art"] else None,
                 "bpm_shown": tempo.shown_bpm(t["bpm"], around), "rate": rate, "tempo_note": note,
                 "copy": _ready_copy(scope, playlist_id, t, rate, eq.tag(e))}
@@ -1211,7 +1215,7 @@ def get_playlist(playlist_id: int) -> dict:
             "image": library.cover_url(p["id"], p["image_path"]),
             "job": _job_view(jobs.latest_for(conn, playlist_id)),
             "deleted": [{**d, "eq": eq.load(d["eq"]), "art": f"/art/{d['id']}" if d["has_art"] else None,
-                         "audio": f"/audio/{d['id']}" if d["has_audio"] else None, "rate": 1.0}
+                         "audio": audio_url(d["id"], rel) if (rel := d.pop("file_path")) else None, "rate": 1.0}
                         for d in library.deleted_tracks(conn, playlist_id)],
             "can_refresh": bool((jobs.latest_for(conn, playlist_id, "import") or {}).get("payload", {}).get("link")),
             "tracks": [view(t) for t in tracks], "tempo": _tempo_view(s),
@@ -2394,7 +2398,7 @@ def upcoming() -> dict:
     names = {} if UI["hide_names_until_rated"] else {     # (2026-11-11) shown at once when − / next move on
         "artist": t["artist"], "title": t["title"], "art": f"{_base()}/art/{t['id']}" if t["art_path"] else None,
         "duration_s": t["duration_s"], "gain_db": t["gain_db"] or 0.0, "bpm": t["bpm"], "rating": None}
-    return {"track_id": track_id, "audio": f"{_base()}/audio/{track_id}", **_find_rate(conn, t["bpm"]), **names}
+    return {"track_id": track_id, "audio": audio_url(track_id, t["file_path"], _base()), **_find_rate(conn, t["bpm"]), **names}
 
 
 _fetching: set[tuple] = set()
@@ -2544,15 +2548,38 @@ def results() -> dict:
 
 
 @router.get("/audio/{track_id}")
-def audio(track_id: int) -> FileResponse:
-    conn = db.connect()
-    t = conn.execute("SELECT file_path FROM tracks WHERE id = ?", (track_id,)).fetchone()
-    held = conn.execute("SELECT undo_path FROM plays WHERE track_id = ? AND undo_path IS NOT NULL",
-                        (track_id,)).fetchone()
-    rel = (t and t["file_path"]) or (held and held["undo_path"])
-    if not rel or not resolve(rel).exists():
+def audio(track_id: int, v: str = "") -> FileResponse:
+    """A song's audio. `v`: the file the address was given for (config.audio_url); 410 once it has been replaced."""
+    rel = _audio_path(track_id)
+    if rel is None:
+        _fetch_missing(track_id)
         raise HTTPException(404, "Audio not available")
-    return FileResponse(resolve(rel))
+    return _file(resolve(rel), v)
+
+
+_asked: dict[tuple, float] = {}
+
+
+def _fetch_missing(track_id: int) -> None:
+    """A Find music pick whose audio has gone: the player keeps asking for it until it plays (#127), so it's downloaded
+    again (at most every 5 minutes, not while YouTube refuses, nor a video that was taken down)."""
+    key = (db.SESSION.get(), track_id)
+    if key[0] is None or analysis.youtube_paused() or time.monotonic() - _asked.get(key, -1e9) < 300:
+        return
+    t = db.connect().execute("SELECT veto_state FROM tracks WHERE id = ?", (track_id,)).fetchone()
+    if t is not None and t["veto_state"] != "unavailable":
+        _asked[key] = time.monotonic()
+        _fetch_in_background(track_id)
+
+
+def _file(f: Path, v: str, media_type: str | None = None) -> FileResponse:
+    """The player fetches a song in pieces and keeps them under its address. When the file was replaced meanwhile (a
+    DJ set's M4A arriving a minute after it's added), pieces of both were put together, which can't be played: the set
+    stopped at 4:19 (thread #127). Now a piece of a file that's gone is refused at once, and the player asks again for
+    the new one from the same place."""
+    if v and v != file_version(f):
+        raise HTTPException(410, "This audio has been replaced")
+    return FileResponse(f, media_type=media_type)
 
 
 def _audio_path(track_id: int) -> str | None:
@@ -2599,12 +2626,14 @@ def tempo_status(track_id: int, rate: float, pl: int | None = None, ahead: int =
     scope = tempo.scope_for(db.SESSION.get(), pl)
     st = tempo.status(scope, track_id, rel, rate, urgent=tempo.NEXT if ahead else tempo.NOW, eqt=eqt)
     q = f"rate={rate}" + (f"&pl={pl}" if pl is not None else "") + (f"&eq={eqt}" if eqt else "")
+    if st == "ready":
+        q += f"&v={file_version(tempo.target(scope, track_id, rate, eqt))}"
     return {"state": st, "url": f"{_base()}/tempo/{track_id}/audio?{q}" if st == "ready" else None, "rate": rate,
             "eq": eqt}
 
 
 @router.get("/tempo/{track_id}/audio")
-def tempo_audio(track_id: int, rate: float, pl: int | None = None, eq: str = "") -> FileResponse:
+def tempo_audio(track_id: int, rate: float, pl: int | None = None, eq: str = "", v: str = "") -> FileResponse:
     from . import tempo
 
     if eq and tempo.NAME.match(f"x1-1-1.000-e{eq}.webm") is None:
@@ -2612,7 +2641,7 @@ def tempo_audio(track_id: int, rate: float, pl: int | None = None, eq: str = "")
     f = tempo.target(tempo.scope_for(db.SESSION.get(), pl), track_id, rate, eq)
     if not f.exists():
         raise HTTPException(404, "Not rendered yet")
-    return FileResponse(f, media_type="audio/webm")
+    return _file(f, v, "audio/webm")
 
 
 @router.get("/api/tempo")

@@ -44,3 +44,19 @@ def relative(file: Path) -> str:
     """An absolute path inside the project as stored in the DB."""
     # abspath, not resolve(): a symlinked folder (e.g. cache/ on another drive) stays inside the project.
     return str(Path(os.path.abspath(file)).relative_to(os.path.abspath(ROOT)))
+
+
+def file_version(file: Path) -> str:
+    """Which file this is, for its address: its size (a moved or copied file is still the same one; a replaced one
+    practically never has the same size). "" if it isn't there."""
+    try:
+        return f"{file.stat().st_size:x}"
+    except OSError:
+        return ""
+
+
+def audio_url(track_id: int, rel: str | None, base: str = "") -> str:
+    """Where the player fetches a song's audio: the address changes when the file does (thread #127), so the phone
+    never puts kept pieces of the old file together with the new one's."""
+    v = file_version(resolve(rel)) if rel else ""
+    return f"{base}/audio/{track_id}" + (f"?v={v}" if v else "")

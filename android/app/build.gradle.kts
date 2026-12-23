@@ -19,8 +19,8 @@ android {
         applicationId = "au.lachlan.musichunter"
         minSdk = 29
         targetSdk = 34          // 35 forces edge-to-edge, which the pages don't allow for
-        versionCode = 29
-        versionName = "0.5.7"
+        versionCode = 30
+        versionName = "0.5.8"
         buildConfigField("String", "SERVER", "\"${project.findProperty("server") ?: "https://music.lachlanrush.com"}\"")   // -Pserver=… for a test build (e.g. the Tailscale address)
         buildConfigField("boolean", "WEB_DEBUG", "${project.hasProperty("webDebug")}")
         buildConfigField("String", "START_PATH", "\"${project.findProperty("start") ?: "/"}\"")   // -Pstart=/next: the one-page app beside the old pages

@@ -97,7 +97,7 @@ def test_playlist_api(lib, monkeypatch):
         assert client.put(f"/api/playlists/{pid}/tracks/{t}", json={"stars": 9}).status_code == 400
         d = client.get(f"/api/playlists/{pid}").json()
         assert d["back_restart_s"] == config.CONFIG["ui"]["back_restart_s"]
-        assert d["tracks"][0]["stars"] == 4 and d["tracks"][0]["audio"] == f"/audio/{t}"
+        assert d["tracks"][0]["stars"] == 4 and d["tracks"][0]["audio"] == f"/audio/{t}?v=5"
         assert d["others"] == [{"id": other, "name": "Other"}]
         assert client.post(f"/api/playlists/{other}/tracks", json={"track_id": t}).json()["added"]
         assert client.get("/").status_code == 200 and client.get(f"/playlist/{pid}").status_code == 200
@@ -243,7 +243,7 @@ def test_ready_copy_in_playlist_and_remade_after_a_swap(lib, monkeypatch):
     client.put(f"/api/playlists/{pid}/tempo", json={"on": True, "bpm": 147})
     settle()
     tr = client.get(f"/api/playlists/{pid}").json()["tracks"][0]
-    assert tr["rate"] == 1.05 and tr["copy"] == {"url": f"/tempo/{t}/audio?rate=1.05&pl={pid}", "rate": 1.05, "eq": ""}
+    assert tr["rate"] == 1.05 and tr["copy"] == {"url": f"/tempo/{t}/audio?rate=1.05&pl={pid}&v=5", "rate": 1.05, "eq": ""}
     assert client.get(tr["copy"]["url"]).content == b"audio"
     # The audio is replaced: the copy made from the old file goes, and is made again from the new one.
     (root / "library" / "new.m4a").write_bytes(b"better")
@@ -252,7 +252,9 @@ def test_ready_copy_in_playlist_and_remade_after_a_swap(lib, monkeypatch):
     tempo.refresh_track(conn, t)
     settle()
     assert rendered[-1] == ("new.m4a", f"pl{pid}-{t}-1.05000.webm")
-    assert client.get(tr["copy"]["url"]).content == b"better"
+    assert client.get(tr["copy"]["url"]).status_code == 410       # (that address was the old copy's, thread #127)
+    tr = client.get(f"/api/playlists/{pid}").json()["tracks"][0]
+    assert tr["copy"]["url"].endswith("&v=6") and client.get(tr["copy"]["url"]).content == b"better"
     # A failed copy: failed for now, tried again once FAILED_RETRY_S has passed.
     dest = tempo.target("pl999", t, 1.2)
     with tempo.RENDERER.cv:
@@ -266,6 +268,26 @@ def test_ready_copy_in_playlist_and_remade_after_a_swap(lib, monkeypatch):
     # The player's events for songs that wouldn't play are accepted.
     for kind in ("audio_error", "autoplay_stuck", "skipped"):
         assert client.post("/api/player-event", json={"kind": kind, "data": {"track_id": t}}).status_code == 200
+
+
+def test_replaced_audio_has_a_new_address(lib):
+    """Thread #127: a set's M4A replaced its file while it played, and the phone put pieces of both together."""
+    from fastapi.testclient import TestClient
+    from music_hunter import analysis, web
+
+    conn, track, _ = lib
+    client = TestClient(web.app)
+    t = track("Set")
+    pid = library.create_playlist(conn, "p")
+    library.add_to_playlist(conn, pid, t)
+    old = client.get(f"/api/playlists/{pid}").json()["tracks"][0]["audio"]
+    assert client.get(old, headers={"Range": "bytes=2-"}).content == b"dio"
+    assert analysis.quality_receive(conn, t, b"a better file", ".m4a", 1, -9, -1, 0)
+    assert client.get(old, headers={"Range": "bytes=2-"}).status_code == 410     # refused at once, not mixed in
+    new = client.get(f"/api/playlists/{pid}").json()["tracks"][0]["audio"]
+    assert new != old and client.get(new).content == b"a better file"
+    for plain in (f"/audio/{t}", f"/audio/{t}?again=x1"):                        # what the player asks for next
+        assert client.get(plain).content == b"a better file"
 
 
 def test_playback_log(lib, monkeypatch):

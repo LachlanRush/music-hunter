@@ -9,7 +9,7 @@ export function setTrack(p: Playlist): Track | null {
   if (!s || !s.track_id) return null;
   return {
     id: s.track_id, artist: s.channel ?? "", title: s.title ?? p.name, duration_s: s.duration_s, gain_db: s.gain_db,
-    bpm: null, bpm_shown: null, stars: null, status: "member", audio: `/audio/${s.track_id}`, art: p.image, rate: 1,
+    bpm: null, bpm_shown: null, stars: null, status: "member", audio: s.audio ?? `/audio/${s.track_id}`, art: p.image, rate: 1,
     tempo_note: "", starred_at: null, added_at: null, position: null, bpm_override: null, eq: null, copy: null,
   };
 }

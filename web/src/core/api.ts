@@ -10,7 +10,7 @@ export interface Track {
   bpm_shown: number | null;
   stars: number | null;
   status: "member" | "added";
-  audio: string | null;     // "/audio/<id>", or null while it has none
+  audio: string | null;     // "/audio/<id>?v=<file>", or null while it has none
   art: string | null;
   rate: number;             // what it plays at under the playlist's Set to BPM (1 = its own tempo)
   tempo_note: string;
@@ -208,6 +208,7 @@ export interface SetInfo {
   channel: string | null;
   duration_s: number | null;
   track_id: number | null;   // the set's own audio (null until downloaded)
+  audio?: string | null;     // … its address
   gain_db: number | null;
   tracklist: string | null;  // pasted | chapters | description | comment | none
   info: {author?: string; likes?: number; uploader?: boolean; lines?: number};

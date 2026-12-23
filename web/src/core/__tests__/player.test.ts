@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Playlist, Track } from "../api";
 import type { Engine, EngineEvent } from "../engine";
 import { Player } from "../player";
@@ -35,6 +35,8 @@ const playlist = (tracks: Track[], extra: Partial<Playlist> = {}): Playlist => (
 });
 const memory = (): KeyValue => { const m = new Map<string, string>(); return {getItem: (k) => m.get(k) ?? null, setItem: (k, v) => void m.set(k, v)}; };
 const flush = () => new Promise((r) => setTimeout(r, 0));
+
+afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
 
 describe("queue", () => {
   it("plays To rate first, then the list, and leaves out songs without audio or below the star filter", () => {
@@ -205,6 +207,38 @@ describe("Find music", () => {
     vi.unstubAllGlobals();
   });
 
+  it("a pick that won't play is loaded again until it does, and never counted as heard (#127)", async () => {
+    vi.useFakeTimers();
+    const e = new FakeEngine();
+    e.play = async () => { e.paused = false; };
+    const calls: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      calls.push(url);
+      const body = (v: unknown) => ({ok: true, status: 200, json: async () => v});
+      if (url.endsWith("/api/resume")) return body(pick(1, 10));
+      if (url.includes("/api/recent")) return body([]);
+      if (url.endsWith("/api/upcoming")) return body(pick(2, null));
+      return body({ok: true});
+    }));
+    const p = new Player(e, {});
+    p.startFind(playlist([track(1)]));
+    await vi.advanceTimersByTimeAsync(100);
+    for (let i = 0; i < 10; i++) {
+      e.emit({type: "error", message: "404"});
+      await vi.advanceTimersByTimeAsync(31000);
+    }
+    expect(p.state.get().track?.id).toBe(1);
+    const n = e.loaded.length;
+    expect(n).toBeGreaterThan(10);
+    expect(e.loaded.every((u) => u.startsWith("/find/7/audio/1"))).toBe(true);
+    expect(calls.some((u) => u.endsWith("/api/skip") || u.endsWith("/api/next"))).toBe(false);
+    p.leaveFind();
+    await vi.advanceTimersByTimeAsync(300000);
+    expect(e.loaded.length).toBe(n);
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
   it("keeps the started pick, and a back pressed while the Pi confirms it stays back (#139, #140)", async () => {
     const e = new FakeEngine();
     const nextBodies: unknown[] = [];
@@ -342,49 +376,93 @@ describe("player, 2026-12-13 (#153)", () => {
     vi.unstubAllGlobals();
   });
 
-  it("a song that won't play is loaded again from its original, then skipped", async () => {
+  it("a song that won't play is loaded again until it does: never skipped, nothing said (#127)", async () => {
+    vi.useFakeTimers();
     const e = new FakeEngine();
+    e.play = async () => { e.paused = false; };
     const events: string[] = [];
     vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
       if (url === "/api/player-event") events.push(JSON.parse(String(init!.body)).kind);
-      return {ok: true, json: async () => ({})};
+      return {ok: true, json: async () => ({state: "ready", url: "/tempo/1/audio?rate=1.05&pl=7&v=new", rate: 1.05, eq: ""})};
     }));
     const notes: string[] = [];
     const p = new Player(e, {played: () => {}, added: () => {}, notice: (t) => notes.push(t)});
-    const copy = {url: "/tempo/1/audio?rate=1.05&pl=7", rate: 1.05, eq: ""};
-    p.play(playlist([track(1, {rate: 1.05, copy}), track(2), track(3)]), {shuffle: false});
-    await flush(); await flush();
-    expect(e.loaded).toEqual(["/tempo/1/audio?rate=1.05&pl=7"]);
-    e.emit({type: "error", message: "404"});
-    expect(e.loaded[1]).toBe("/audio/1");                        // the original, once
-    expect(p.state.get().track?.id).toBe(1);
-    e.emit({type: "error", message: "404"});
-    await flush(); await flush();
-    expect(p.state.get().track?.id).toBe(2);                     // then on to the next song
-    expect(e.loaded[2]).toBe("/audio/2");
-    expect(notes).toContain("Skipped T1: it wouldn't play");
-    expect(events).toEqual(expect.arrayContaining(["audio_error", "skipped"]));
-    vi.unstubAllGlobals();
-  });
-
-  it("a song that stays silent is loaded again, then skipped", async () => {
-    vi.useFakeTimers();
-    const e = new FakeEngine();
-    e.play = async () => { e.paused = false; };                  // started, but no sound ever comes
-    vi.stubGlobal("fetch", vi.fn(async () => ({ok: true, json: async () => ({})})));
-    const p = new Player(e, {played: () => {}, added: () => {}, notice: () => {}});
-    p.play(playlist([track(1), track(2)]), {shuffle: false});
+    const copy = {url: "/tempo/1/audio?rate=1.05&pl=7&v=old", rate: 1.05, eq: ""};
+    p.play(playlist([track(1, {rate: 1.05, copy, audio: "/audio/1?v=5"}), track(2), track(3)]), {shuffle: false});
     await vi.advanceTimersByTimeAsync(10);
-    expect(e.loaded).toEqual(["/audio/1"]);
-    await vi.advanceTimersByTimeAsync(6100);
-    expect(e.loaded).toEqual(["/audio/1", "/audio/1"]);
-    await vi.advanceTimersByTimeAsync(6100);
-    expect(p.state.get().track?.id).toBe(2);
+    expect(e.loaded).toEqual(["/tempo/1/audio?rate=1.05&pl=7&v=old"]);
+    e.emit({type: "error", message: "410"});
+    await vi.advanceTimersByTimeAsync(10);
+    expect(e.loaded[1]).toBe("/tempo/1/audio?rate=1.05&pl=7&v=new");      // its copy, as it is now
+    e.emit({type: "error", message: "404"});
+    await vi.advanceTimersByTimeAsync(2100);
+    expect(e.loaded[2]).toMatch(/^\/audio\/1\?again=/);                    // then its original
+    for (let i = 0; i < 30; i++) {
+      e.emit({type: "error", message: "404"});
+      await vi.advanceTimersByTimeAsync(31000);
+    }
+    expect(p.state.get().track?.id).toBe(1);
+    expect(new Set(e.loaded).size).toBeGreaterThan(32);                   // a new address after each error
+    expect(notes).toEqual([]);
+    expect(events).not.toContain("skipped");
     vi.useRealTimers();
     vi.unstubAllGlobals();
   });
 
-  it("a song paused before it starts isn't skipped", async () => {
+  it("carries on from where it failed; paused meanwhile, it waits for play", async () => {
+    vi.useFakeTimers();
+    const e = new FakeEngine();
+    const at: number[] = [];
+    e.load = (url: string, t = 0) => { e.loaded.push(url); at.push(t); e.time = t; };
+    e.play = async () => { e.paused = false; };
+    vi.stubGlobal("fetch", vi.fn(async () => ({ok: true, json: async () => ({})})));
+    const p = new Player(e, {});
+    p.play(playlist([track(1), track(2)]), {shuffle: false});
+    await vi.advanceTimersByTimeAsync(10);
+    e.emit({type: "playing"});
+    e.time = 159;
+    e.emit({type: "error", message: "x"});
+    await vi.advanceTimersByTimeAsync(10);
+    expect(at[1]).toBe(159);
+    e.time = 160;                                                // (the app's clock runs on while it loads)
+    e.emit({type: "error", message: "x"});
+    p.toggle();                                                  // paused
+    await vi.advanceTimersByTimeAsync(60000);
+    expect(e.loaded.length).toBe(2);
+    p.seek(100);
+    expect(e.loaded.length).toBe(2);
+    p.toggle();                                                  // play: loaded again, from the place chosen
+    await vi.advanceTimersByTimeAsync(10);
+    expect(at[2]).toBe(100);
+    e.emit({type: "playing"});
+    await vi.advanceTimersByTimeAsync(200000);
+    expect(e.loaded.length).toBe(3);
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it("a song that stays silent is loaded again, more patiently each time, and not skipped", async () => {
+    vi.useFakeTimers();
+    const e = new FakeEngine();
+    e.play = async () => { e.paused = false; };                  // started, but no sound ever comes
+    vi.stubGlobal("fetch", vi.fn(async () => ({ok: true, json: async () => ({})})));
+    const p = new Player(e, {});
+    p.play(playlist([track(1), track(2)]), {shuffle: false});
+    await vi.advanceTimersByTimeAsync(10);
+    expect(e.loaded).toEqual(["/audio/1"]);
+    await vi.advanceTimersByTimeAsync(6100);
+    expect(e.loaded.length).toBe(2);
+    await vi.advanceTimersByTimeAsync(6100);
+    expect(e.loaded.length).toBe(2);
+    await vi.advanceTimersByTimeAsync(300000);
+    expect(e.loaded.length).toBe(7);
+    expect(new Set(e.loaded.slice(1)).size).toBe(1);             // the same address: what has arrived counts
+    expect(p.state.get().track?.id).toBe(1);
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it("a song paused before it starts isn't loaded again", async () => {
     vi.useFakeTimers();
     const e = new FakeEngine();
     e.play = async () => { e.paused = false; };
