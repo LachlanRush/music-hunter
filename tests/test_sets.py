@@ -265,6 +265,70 @@ def test_white_labels_unreleased_and_hints(scratch, monkeypatch):
     assert sets.requeue_new_finds(conn) == []
 
 
+def test_songs_are_looked_for_once(scratch, monkeypatch):
+    """Thread #126: a song not on YouTube Music isn't searched again when the set's job runs again (e.g. for one Shazam
+    named), only on Try again; a song found is known, and only its download is left."""
+    from fastapi.testclient import TestClient
+    from music_hunter import jobs, web
+
+    root, conn = scratch
+    meta = {"title": "Set", "channel": "Ch", "duration": 600, "thumbnail": None, "chapters": [], "description": "",
+            "comments": [{"text": "0:00 Alpha - One\n2:00 Beta - Gone\n4:00 Gamma - Three\n6:00 Delta - Four",
+                          "like_count": 1}]}
+    monkeypatch.setattr(sets, "read_info", lambda source, url, comments=True: meta)
+    backend = FakeBackend(root, {"vidSET00000": [vec(0)] * 20, "alpha000001": [vec(0)] * 6, "gamma000003": [vec(2)] * 6,
+                                 "delta000004": [vec(3)] * 6})
+    fails = {"gamma000003"}
+    real = backend.analyse
+
+    def analyse(video_id, *a, **k):
+        if video_id in fails:
+            raise analysis.DownloadFailed("gone for now")
+        return real(video_id, *a, **k)
+    monkeypatch.setattr(backend, "analyse", analyse)
+    monkeypatch.setattr(analysis, "backend", lambda: backend)
+    yt = WhiteLabelYT([Item("Alpha", "One", "alpha000001"), Item("Gamma", "Three", "gamma000003"),
+                       Item("Delta", "Four", "delta000004")], [])
+    monkeypatch.setattr("music_hunter.sources.YouTubeMusic", lambda *a, **k: yt)
+    monkeypatch.setattr(web.job_runner, "kick", lambda: None)
+
+    def run_queued():
+        job = jobs._row(conn.execute("SELECT * FROM jobs WHERE state = 'queued'").fetchone())
+        yt.queries.clear()
+        jobs.run_job(conn, job)
+        job = jobs.get(conn, job["id"])
+        assert job["state"] == "done", job["error"]
+        return job
+
+    pid = sets.create(conn, "https://www.youtube.com/watch?v=vidSET00000")
+    jobs.enqueue(conn, "set", pid)
+    job = run_queued()
+    assert any("Gone" in q for q in yt.queries)
+    assert [f["title"] for f in job["progress"]["failures"]] == ["Gone", "Three"]
+    st = lambda: {ln["title"]: ln["status"] for ln in sets.view(conn, pid)["lines"]}
+    assert st() == {"One": "found", "Gone": "not_found", "Three": "not_found", "Four": "found"}
+
+    # Shazam names another line: the job runs again for it alone, straight to its download
+    with conn:
+        conn.execute("UPDATE set_lines SET status = 'pending', track_id = NULL WHERE playlist_id = ? AND position = 3", (pid,))
+    assert [ln["known"] for ln in sets.view(conn, pid)["lines"]] == [True, False, True, True]
+    seen = []
+    sets.run(conn, pid, lambda done, total, msg, **more: seen.append((done, total, more.get("position"), more.get("known"))))
+    assert (0, 1, 3, True) in seen and (1, 1, None, True) in seen
+    jobs.enqueue(conn, "set", pid)
+    job = run_queued()
+    assert yt.queries == [] and st()["Four"] == "found"
+    assert [f["title"] for f in job["progress"]["failures"]] == ["Gone", "Three"]      # still listed (for Try again)
+
+    # Try again: the missing song searched, the failed download made without searching
+    fails.clear()
+    yt.catalogue.append(Item("Beta", "Gone", "alpha000001"))
+    TestClient(web.app).post(f"/api/playlists/{pid}/import")
+    job = run_queued()
+    assert st() == {"One": "found", "Gone": "found", "Three": "found", "Four": "found"}
+    assert not any("Three" in q for q in yt.queries) and job["progress"]["failures"] == []
+
+
 class SearchYT:
     """YouTube Music's answers for a query: every item whose artist is named in it (thread #102)."""
 

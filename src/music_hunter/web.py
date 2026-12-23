@@ -1185,7 +1185,7 @@ def retry_import(playlist_id: int) -> dict:
         last = jobs.latest_for(conn, playlist_id)
         if last and last["state"] in ("queued", "running"):
             return {"job_id": last["id"]}
-        job_id = jobs.enqueue(conn, "set", playlist_id)
+        job_id = jobs.enqueue(conn, "set", playlist_id, again=True)       # (songs not found are looked for again)
         job_runner.kick()
         return {"job_id": job_id}
     last = jobs.latest_for(conn, playlist_id, "import")

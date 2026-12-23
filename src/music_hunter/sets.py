@@ -605,14 +605,23 @@ def _sync_members(conn: sqlite3.Connection, playlist_id: int) -> None:
         _drop_if_orphaned(conn, tid)
 
 
-def run(conn: sqlite3.Connection, playlist_id: int, progress=None, pasted: str | None = None) -> dict:
+def known_video(ln) -> dict | None:
+    """The YouTube Music video already found for a line (when the set was suggested, by Shazam, or by an earlier search
+    of the set's job): {v, a, t}."""
+    hint = json.loads(ln["hint"]) if ln["hint"] else None
+    return hint if hint and hint.get("v") else None
+
+
+def run(conn: sqlite3.Connection, playlist_id: int, progress=None, pasted: str | None = None,
+        again: bool = False) -> dict:
     """The set's job: read its metadata and tracklist (or the pasted one), download and analyse the set, then find,
-    download and analyse each song in its tracklist, and check them by sound. Safe to re-run."""
+    download and analyse each song in its tracklist, and check them by sound. Safe to re-run. A song is looked for on
+    YouTube Music once: one that isn't there stays not found, unless `again` (Try again; thread #126)."""
     from .analysis import AnalysisFailed, DownloadFailed, backend
     from .library import set_cover
     from .sources import YouTubeMusic
 
-    report = lambda done, total, msg: progress and progress(done, total, msg)
+    report = lambda done, total, msg, **more: progress and progress(done, total, msg, **more)
     s = dict(conn.execute("SELECT * FROM sets WHERE playlist_id = ?", (playlist_id,)).fetchone())
     out = {"found": 0, "reused": 0, "failures": []}
     report(0, 0, "Reading the set")
@@ -650,27 +659,33 @@ def run(conn: sqlite3.Connection, playlist_id: int, progress=None, pasted: str |
     # Lines read as IDs before the parser knew white labels by catalogue number (thread #91) are looked for now
     for r in conn.execute("SELECT position, raw FROM set_lines WHERE playlist_id = ? AND status = 'id'"
                           " AND shazam IS NULL", (playlist_id,)).fetchall():
-        again = parse_line(r["raw"])
-        if again is not None and not again.is_id:
+        ln = parse_line(r["raw"])
+        if ln is not None and not ln.is_id:
             with conn:
                 conn.execute("UPDATE set_lines SET status = 'pending', artist = ?, title = ? WHERE playlist_id = ?"
-                             " AND position = ?", (again.artist, again.title, playlist_id, r["position"]))
-    # Lines not found by name are looked for again (near names, thread #102); ones now read as unreleased become IDs
+                             " AND position = ?", (ln.artist, ln.title, playlist_id, r["position"]))
+    # Lines now read as unreleased become IDs. A song not found isn't looked for again (thread #126), unless asked to
+    # (again: failed downloads too) or its search never got an answer.
     for r in conn.execute("SELECT position, raw, reason, shazam FROM set_lines WHERE playlist_id = ?"
                           " AND status = 'not_found'", (playlist_id,)).fetchall():
-        again = parse_line(r["raw"])
-        if again is not None and again.is_id and not r["shazam"]:   # (a line Shazam named keeps its name, §20.17)
+        ln = parse_line(r["raw"])
+        if ln is not None and ln.is_id and not r["shazam"]:   # (a line Shazam named keeps its name, §20.17)
             _line(conn, playlist_id, r["position"], "id", None)
-        elif (r["reason"] or "").startswith(NOT_ON_YTM):
+        elif again or (r["reason"] or "").startswith("search failed"):
             _line(conn, playlist_id, r["position"], "pending", None)
     pending = [dict(r) for r in conn.execute("SELECT * FROM set_lines WHERE playlist_id = ? AND status = 'pending'"
                                              " ORDER BY position", (playlist_id,))]
-    total = len(pending) + 1
+    total = len(pending)
+
+    def songs(done: int, msg: str, position: int | None = None) -> None:
+        """Progress over the songs: the line being worked on, and whether every song left is already found (so it's
+        only downloading; the page says so)."""
+        report(done, total, msg, position=position, known=all(known_video(ln) for ln in pending[done:]))
     # The set's own audio first (so it can play while the songs are found)
     if not s["track_id"] or not conn.execute("SELECT file_path FROM tracks WHERE id = ?", (s["track_id"],)).fetchone()[0]:
-        report(0, total, f"{s['title'] or 'The set'}: downloading")
+        songs(0, f"{s['title'] or 'The set'}: downloading")
         try:
-            res = backend().analyse(s["key"], status=lambda text: report(0, total, f"{s['title'] or 'The set'}: {text}"))
+            res = backend().analyse(s["key"], status=lambda text: songs(0, f"{s['title'] or 'The set'}: {text}"))
         except DownloadFailed as e:
             what = "analysis" if isinstance(e, AnalysisFailed) else "download"
             raise RuntimeError(f"The set's {what} failed ({str(e)[:160]})") from e
@@ -692,12 +707,12 @@ def run(conn: sqlite3.Connection, playlist_id: int, progress=None, pasted: str |
         db.log_event(conn, "set_downloaded", playlist_id=playlist_id, minutes=round(res.duration_s / 60, 1))
     yt = None
     library = path("library")
-    for i, ln in enumerate(pending, start=1):
+    for i, ln in enumerate(pending):
         name = f"{ln['artist']} – {ln['title']}"
-        report(i, total, name)
+        songs(i, name, ln["position"])
         parsed = parse_line(ln["raw"])
-        hint = json.loads(ln["hint"]) if ln.get("hint") else None
-        if hint and hint.get("v"):                 # already found on YouTube Music when it was suggested (§20.13)
+        hint = known_video(ln)
+        if hint:                                   # already found, e.g. when the set was suggested (§20.13)
             from .sources import Item
             best, reason = Item(hint.get("a") or ln["artist"] or "", hint.get("t") or ln["title"] or "", None,
                                 hint["v"]), None
@@ -710,8 +725,12 @@ def run(conn: sqlite3.Connection, playlist_id: int, progress=None, pasted: str |
                 best, reason = None, f"search failed ({str(e)[:120]})"
         if best is None:
             _line(conn, playlist_id, ln["position"], "not_found", reason)
-            out["failures"].append({"artist": ln["artist"], "title": ln["title"], "reason": reason})
             continue
+        if not hint:                               # found: kept with the line, so it isn't searched again
+            ln["hint"] = json.dumps({"v": best.video_id, "a": best.artist, "t": best.title})
+            with conn:
+                conn.execute("UPDATE set_lines SET hint = ? WHERE playlist_id = ? AND position = ?",
+                             (ln["hint"], playlist_id, ln["position"]))
         row = conn.execute("SELECT id, file_path FROM tracks WHERE video_id = ? AND origin = 'library'"
                            " ORDER BY file_path IS NULL, id LIMIT 1", (best.video_id,)).fetchone()
         if row and row["file_path"]:
@@ -719,12 +738,11 @@ def run(conn: sqlite3.Connection, playlist_id: int, progress=None, pasted: str |
             out["reused"] += 1
         else:
             try:
-                res = backend().analyse(best.video_id, status=lambda text: report(i, total, f"{name}: {text}"))
+                res = backend().analyse(best.video_id, status=lambda text: songs(i, f"{name}: {text}", ln["position"]))
             except DownloadFailed as e:
                 what = "analysis" if isinstance(e, AnalysisFailed) else "download"
                 reason = f"{what} failed ({str(e)[:120]})"
                 _line(conn, playlist_id, ln["position"], "not_found", reason)
-                out["failures"].append({"artist": ln["artist"], "title": ln["title"], "reason": reason})
                 continue
             from .library import store
             from .ratings import _safe, _unique
@@ -743,9 +761,12 @@ def run(conn: sqlite3.Connection, playlist_id: int, progress=None, pasted: str |
         db.log_event(conn, "set_song_found", playlist_id=playlist_id, track_id=tid, video_id=best.video_id)
     _sync_members(conn, playlist_id)
     orient_set(conn, playlist_id)                  # "Title - Artist" lists: names the right way round (thread #104)
-    report(total, total, "Checking by sound")
+    out["failures"] = [dict(r) for r in conn.execute(
+        "SELECT artist, title, reason FROM set_lines WHERE playlist_id = ? AND status = 'not_found' ORDER BY position",
+        (playlist_id,))]
+    songs(total, "Checking by sound")
     sound_check(conn, playlist_id)
-    report(total, total, "Done")
+    songs(total, "Done")
     from . import shazam
     shazam.run_plan()                              # its gaps, for Shazam (§20.17)
     return out
@@ -820,7 +841,7 @@ def requeue_new_finds(conn: sqlite3.Connection) -> list[int]:
             if pid in queued or conn.execute("SELECT 1 FROM jobs WHERE playlist_id = ? AND state IN"
                                              " ('queued', 'running')", (pid,)).fetchone():
                 continue
-            jobs.enqueue(conn, "set", pid)
+            jobs.enqueue(conn, "set", pid, again=True)
             again.append(pid)
         db.set_setting(conn, "set_near_names_requeued", True, log=False)
         db.log_event(conn, "set_near_names_requeued", playlists=again)
@@ -867,7 +888,8 @@ def view(conn: sqlite3.Connection, playlist_id: int) -> dict | None:
     for r in conn.execute("SELECT * FROM set_lines WHERE playlist_id = ? ORDER BY position", (playlist_id,)):
         lines.append({"position": r["position"], "start_s": r["start_s"], "estimated": bool(r["estimated"]),
                       "raw": r["raw"], "artist": r["artist"], "title": r["title"], "status": r["status"],
-                      "reason": r["reason"], "track_id": r["track_id"], "similarity": r["similarity"],
+                      "reason": r["reason"], "known": bool(known_video(r)), "track_id": r["track_id"],
+                      "similarity": r["similarity"],
                       "heard": r["similarity"] is not None and r["similarity"] >= CFG["sound_check"],
                       "unreleased": bool((parse_line(r["raw"]) or Line(None, "")).extra.get("unreleased")),
                       "suggestion": json.loads(r["suggestion"]) if r["suggestion"] else None,

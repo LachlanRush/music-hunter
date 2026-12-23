@@ -55,8 +55,8 @@ def run_job(conn: sqlite3.Connection, job: dict) -> None:
     _set(conn, job["id"], state="running")
     progress = {"done": 0, "total": 0, "message": "Starting…"}
 
-    def report(done, total, message):
-        progress.update(done=done, total=total, message=message)
+    def report(done, total, message, **more):
+        progress.update(done=done, total=total, message=message, **more)
         _set(conn, job["id"], progress=progress)
 
     db.log_event(conn, "job_start", job=job["kind"], job_id=job["id"])
@@ -72,7 +72,8 @@ def run_job(conn: sqlite3.Connection, job: dict) -> None:
             after_tracks_added(conn, job["playlist_id"])
         elif job["kind"] == "set":                              # §20.11: a DJ set, or its tracklist pasted again
             from . import sets
-            result = sets.run(conn, job["playlist_id"], report, job["payload"].get("pasted"))
+            result = sets.run(conn, job["playlist_id"], report, job["payload"].get("pasted"),
+                              again=bool(job["payload"].get("again")))
             progress.update(result)
             after_tracks_added(conn, job["playlist_id"])
         else:

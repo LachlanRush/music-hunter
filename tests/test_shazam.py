@@ -181,6 +181,23 @@ def test_added_suggestion_carries_its_matches(lib, tmp_path, monkeypatch):
     assert sets.view(lib, pid)["lines"][2]["shazam"]["a"] == "Newly"
 
 
+def test_added_suggestion_misses_not_searched_again(lib, monkeypatch):
+    """Thread #126: scouting looked for every song, so one it didn't find is not found from the start; a set not
+    checked (again) yet has it searched by its job."""
+    setup_mine(lib)
+    find_all(monkeypatch)
+    ls = lines(("X CLUB.", "At Night"), ("A1", "T1"), ("ID", "ID"))
+    for vid, status in (("checked0001", "not_found"), ("recheck0001", "pending")):
+        suggestion(lib, vid, ls, {0})
+        if status == "pending":
+            with lib:
+                lib.execute("UPDATE set_candidates SET checked_at = NULL WHERE video_id = ?", (vid,))
+        pid = set_suggest.add(lib, vid, FOLDER["id"])
+        v = sets.view(lib, pid)["lines"]
+        assert [x["status"] for x in v] == ["pending", status, "id"] and [x["known"] for x in v] == [True, False, False]
+        assert status == "pending" or v[1]["reason"] == sets.NOT_ON_YTM
+
+
 def saved_set(lib, tmp_path, rows):
     pid = sets.create(lib, "https://www.youtube.com/watch?v=savedset001")
     f = audio(tmp_path / "library" / "sets" / "set-saved.opus")

@@ -646,12 +646,18 @@ def add(lib, video_id: str, folder_id: int | None = None) -> int:
                                title=ln.get("title") or "", is_id=bool(ln.get("is_id")),
                                together=bool(ln.get("together"))) for ln in json.loads(r["lines"])]
             sets.save_lines(lib, pid, lines, r["tracklist"] or "comment", json.loads(r["details"] or "{}"))
-            hints = json.loads(r["checked"] or "[]")       # songs already found on YouTube Music: not searched again
+            # Already looked for on YouTube Music: neither the songs found nor those that weren't there are searched
+            # again (thread #126). A set not (fully) checked yet has its missing songs searched by its job.
+            hints = json.loads(r["checked"] or "[]")
+            searched = bool(r["checked_at"]) and len(hints) == len(lines)
             with lib:
                 for i, h in enumerate(hints):
                     if h:
-                        lib.execute("UPDATE set_lines SET hint = ? WHERE playlist_id = ? AND position = ?"
-                                    " AND status = 'pending'", (json.dumps(h), pid, i))
+                        lib.execute("UPDATE set_lines SET hint = ? WHERE playlist_id = ? AND position = ?",
+                                    (json.dumps(h), pid, i))
+                    elif searched and lines[i].artist and lines[i].title:
+                        lib.execute("UPDATE set_lines SET status = 'not_found', reason = ? WHERE playlist_id = ?"
+                                    " AND position = ? AND status = 'pending'", (sets.NOT_ON_YTM, pid, i))
             from . import shazam
             shazam.carry(lib, video_id)                # gaps Shazam named while it was a suggestion (§20.17)
         _adopt_preview(lib, r, pid)

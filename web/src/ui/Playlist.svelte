@@ -58,7 +58,8 @@
   const st = $derived(p?.kind === "set" ? p.set ?? null : null);
   const setOn = $derived(!!st && mine && !!$s.source?.set && $s.pos === 0);
   const lit = $derived(setOn && st ? litLines(st.lines, $s.t, st.overlap_s) : null);
-  const foundCount = $derived(st ? st.lines.filter((l) => l.status === "found").length : 0);
+  // Songs with their video known count as found while they wait to be downloaded (thread #126)
+  const foundCount = $derived(st ? st.lines.filter((l) => l.status === "found" || (l.status === "pending" && l.known)).length : 0);
   const SOURCE: Record<string, string> = {pasted: "a pasted tracklist", chapters: "YouTube chapters", description: "the description",
                                           comment: "a comment"};
   const fromLine = $derived.by(() => {
@@ -70,7 +71,10 @@
   });
   const isId = (x: string | null | undefined) => !x || /^(id|\?+)$/i.test(x.trim());
   function lineNote(l: NonNullable<typeof st>["lines"][number]): string {
-    if (l.status === "pending") return busy(p?.job) ? "Finding…" : "Not looked for yet";
+    if (l.status === "pending") {
+      if (!busy(p?.job)) return l.known ? "Found · not downloaded" : "Not looked for yet";
+      return !l.known ? "Finding…" : p?.job?.progress?.position === l.position ? "Downloading now" : "Found · waiting to download";
+    }
     if (l.shazam && l.status === "not_found" && l.reason?.startsWith("not on")) return "Named by Shazam · not on YouTube Music";
     if (l.status === "id") return l.unreleased ? "Unreleased" : "Unreleased or unknown";
     if (l.status === "not_found" && l.unreleased) return "Unreleased";
@@ -436,7 +440,8 @@
       {@const pct = pr.total ? Math.round(100 * (pr.done ?? 0) / pr.total) : 0}
       <section class="box">
         <div class="label">{job.kind === "set"
-          ? (job.state === "queued" ? "Waiting to read the set" : pr.total ? `Finding songs ${pr.done ?? 0} of ${pr.total}` : "Reading the set")
+          ? (job.state === "queued" ? (st?.lines.length ? "Waiting for other downloads to finish" : "Waiting to read the set")
+            : pr.total ? `${pr.known ? "Downloading" : "Finding"} songs ${pr.done ?? 0} of ${pr.total}` : "Reading the set")
           : job.state === "queued" ? "Waiting to import" : `Importing ${pr.done ?? 0} of ${pr.total || "?"}`}</div>
         <div class="bar live" role="progressbar" aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100}><i style:width={`${pct}%`}></i></div>
         <div class="meta">{stepLine(pr.message, now)}</div>

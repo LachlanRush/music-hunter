@@ -31,7 +31,7 @@
   };
   const fixed = (kind?: string) => kind === "liked" || kind === "likedsets";
   const setStatus = (j: Job) => j.state === "queued" ? "Waiting…"
-    : j.progress?.total ? `Finding songs ${j.progress.done ?? 0} of ${j.progress.total}` : "Reading the set…";
+    : j.progress?.total ? `${j.progress.known ? "Downloading" : "Finding"} songs ${j.progress.done ?? 0} of ${j.progress.total}` : "Reading the set…";
 
   // Dragging: a playlist to a place (section, index), or onto a section's name row; or a section to a new place.
   let cardDrag = $state<{id: number; section: number; index: number; into: number | null; from: number; fromIndex: number} | null>(null);

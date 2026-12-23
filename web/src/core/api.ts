@@ -79,7 +79,8 @@ export interface Job {
   id: number;
   kind: string;                // "import", "add", …
   state: "queued" | "running" | "done" | "failed";
-  progress: {done?: number; total?: number; message?: string; failures?: Failure[]} | null;
+  progress: {done?: number; total?: number; message?: string; failures?: Failure[];
+             position?: number | null; known?: boolean} | null;   // a DJ set's: the line being worked on; every song left already found
   error: string | null;
   payload_link?: string | null;
 }
@@ -193,6 +194,7 @@ export interface SetLine {
   title: string | null;
   status: "pending" | "found" | "id" | "not_found";
   reason: string | null;
+  known?: boolean;           // its YouTube Music video is found already: only the download is left (thread #126)
   track_id: number | null;
   similarity: number | null;
   heard: boolean;            // the sound check heard it in the set
