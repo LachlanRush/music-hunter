@@ -51,6 +51,13 @@ def fresh_workers():
     yield
 
 
+@pytest.fixture(autouse=True)
+def no_soundcloud(monkeypatch):
+    """No test asks SoundCloud itself: its search finds nothing unless a test says otherwise."""
+    from music_hunter import soundcloud
+    monkeypatch.setattr(soundcloud, "search", lambda query: [])
+
+
 @pytest.fixture
 def conn(tmp_path, monkeypatch):
     db_file = source_db()

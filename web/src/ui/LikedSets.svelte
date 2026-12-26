@@ -74,7 +74,7 @@
     <p class="meta">No sets saved yet. Add one by its link, or from the suggestions{p.find_sets ? " below" : " once you start Find sets"}.</p>
   {/if}
   <form class="add-set" onsubmit={addSet}>
-    <input type="url" bind:value={link} placeholder="DJ set — YouTube or Mixcloud link" aria-label="DJ set link" required>
+    <input type="url" bind:value={link} placeholder="DJ set — YouTube, Mixcloud or SoundCloud link" aria-label="DJ set link" required>
     <button class="btn" type="submit" disabled={adding}>{adding ? "Adding…" : "Add"}</button>
   </form>
 </section>

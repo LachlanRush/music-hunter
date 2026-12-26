@@ -817,7 +817,8 @@ def _write(lib, key: str, at: int, res: dict, hit: dict | None, enqueue: bool = 
                                 (json.dumps(shz), res.get("a"), res["t"], "pending" if hit else "not_found",
                                  None if hit else NOT_ON_YTM, json.dumps(hit) if hit else None, pid, ln["position"], at))
                 changed += 1
-                if hit and enqueue and not lib.execute("SELECT 1 FROM jobs WHERE playlist_id = ? AND state IN"
+                from . import soundcloud           # (not on YouTube Music: its job looks on SoundCloud, §20.19)
+                if (hit or soundcloud.enabled()) and enqueue and not lib.execute("SELECT 1 FROM jobs WHERE playlist_id = ? AND state IN"
                                            " ('queued', 'running')", (pid,)).fetchone():
                     jobs.enqueue(lib, "set", pid)     # found, downloaded and checked by sound like any song
     if changed:

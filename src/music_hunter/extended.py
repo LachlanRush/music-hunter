@@ -34,7 +34,9 @@ def due_upgrade(lib) -> list[int]:
         " JOIN track_embeddings e ON e.track_id = t.id"
         " WHERE t.id IN " + db.KEEPERS + " AND t.file_path IS NOT NULL AND t.video_id IS NOT NULL AND t.quality = 1"
         " AND t.quality_tried_at IS NOT NULL"
-        " AND t.upgrade_checked_at IS NULL ORDER BY t.id")]
+        " AND (t.upgrade_checked_at IS NULL OR (t.video_id LIKE 'soundcloud:%'"      # §20.19: it may come out later
+        " AND t.upgrade_checked_at < datetime('now', ?))) ORDER BY t.id",
+        (f"-{CFG.get('soundcloud_recheck_days', 30)} days",))]
 
 
 def find_official(yt, artist: str, title: str, duration_s: float | None, video_id: str) -> list:
@@ -125,7 +127,7 @@ def check(lib, track_id: int, yt, upgrade: bool = False) -> str:
         res.art.unlink(missing_ok=True)               # the cover stays the one I have
     with lib:
         lib.execute("UPDATE tracks SET file_path = ?, duration_s = ?, loudness_lufs = ?, true_peak_db = ?, gain_db = ?,"
-                    " video_id = ?, quality = NULL, quality_tried_at = NULL WHERE id = ?",
+                    " video_id = ?, quality = NULL, quality_tried_at = NULL, kbps = NULL WHERE id = ?",
                     (relative(dest), res.duration_s, res.lufs, res.peak, res.gain, cand.video_id, track_id))
         db.store_embedding(lib, track_id, res.model, res.embedding)
     db.release_audio(lib, t["file_path"])             # the version replaced, unless something else uses it

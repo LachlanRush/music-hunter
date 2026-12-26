@@ -235,8 +235,8 @@ CREATE TABLE IF NOT EXISTS jobs (
 -- order; its one long audio file is a track of origin 'set' (in no playlist), its lines here.
 CREATE TABLE IF NOT EXISTS sets (
     playlist_id  INTEGER PRIMARY KEY REFERENCES playlists(id) ON DELETE CASCADE,
-    source       TEXT NOT NULL,          -- 'youtube' | 'mixcloud'
-    key          TEXT NOT NULL,          -- YouTube video ID, or 'mixcloud:<user>/<show>'
+    source       TEXT NOT NULL,          -- 'youtube' | 'mixcloud' | 'soundcloud'
+    key          TEXT NOT NULL,          -- YouTube video ID, or 'mixcloud:<user>/<show>', 'soundcloud:<user>/<mix>'
     url          TEXT NOT NULL,
     title        TEXT,
     channel      TEXT,
@@ -447,6 +447,7 @@ MIGRATIONS = [
     ("plays", "groups", "TEXT"),               # §20.9: the song's group score when shown (JSON)
     ("tracks", "quality", "INTEGER"),          # §19 playlist tracks: 2 = M4A ~256 kbps, 1 = free M4A ~130 kbps
     ("tracks", "quality_tried_at", "TEXT"),
+    ("tracks", "kbps", "INTEGER"),             # §20.19 a song from SoundCloud: the stream it got (160 or 96)
     ("tracks", "candidate_id", "INTEGER REFERENCES candidates(id)"),
     ("tracks", "generation", "INTEGER REFERENCES generations(id)"),
     ("tracks", "video_id", "TEXT"),

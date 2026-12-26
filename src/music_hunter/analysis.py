@@ -59,6 +59,7 @@ class Embedding:
 
 
 HOME = {"name": "home", "proxy": None}
+SOUNDCLOUD = {"name": "soundcloud", "proxy": None}      # §20.19: from home too, paced on its own
 
 
 def lanes() -> list[dict]:
@@ -118,7 +119,10 @@ class Local:
         from .bpm import estimate
         from .pool import download, loudness
 
-        lane = lane or HOME
+        from . import soundcloud
+
+        sc = soundcloud.is_key(video_id)
+        lane = SOUNDCLOUD if sc else lane or HOME      # (its own pace: YouTube's limits aren't SoundCloud's)
         t0 = time.monotonic()
         try:
             file, wait = Local.paced(lane, lambda: download(video_id, self.folder,
@@ -133,10 +137,10 @@ class Local:
             if self.embedder is None:
                 from .embedding import Embedder
                 self.embedder = Embedder()
-            if lane["name"] not in self.yts:
+            if not sc and lane["name"] not in self.yts:
                 from .sources import YouTubeMusic
                 self.yts[lane["name"]] = YouTubeMusic(lane["proxy"])
-        yt = self.yts[lane["name"]]
+        yt = None if sc else self.yts[lane["name"]]
         t1 = time.monotonic()
         side = Local.helpers()
         loud = side.submit(loudness, file)
@@ -377,7 +381,8 @@ class VocalsLater:
         import shutil
         if self.q.qsize() >= CONFIG.get("vocals", {}).get("backlog", 300):
             return
-        copy = self.folder / f"{video_id}~{file.name}"
+        from .sets import file_key
+        copy = self.folder / f"{file_key(video_id)}~{file.name}"
         shutil.copy2(file, copy)
         self.q.put((copy, video_id))
 
@@ -681,6 +686,7 @@ def _lane_loop(lane: dict, server: str, base: str, http, local, once: bool, shar
         item = r.json()
         shared["inhibitor"].hold()
         wid = item["id"]
+        sc = item["video_id"].startswith("soundcloud:")    # (says nothing about YouTube's pause)
         try:
             res = (local.analyse(item["video_id"], item.get("bpm_prior"), lane=lane) if not home
                    else local.analyse(item["video_id"], item.get("bpm_prior")))
@@ -692,9 +698,9 @@ def _lane_loop(lane: dict, server: str, base: str, http, local, once: bool, shar
                 pauses = CFG["blocked_pause_minutes"]
                 pause = pauses[min(blocked_streak, len(pauses) - 1)] * 60 if kind == "blocked" else 30
                 # Only my home address's pause holds back the app's own downloads (they share that address).
-                if _release(http, base, wid, pause if home else 0):   # back in the queue; nothing fails
+                if _release(http, base, wid, pause if home and not sc else 0):   # back in the queue; nothing fails
                     blocked_streak += kind == "blocked"
-                    print(f"  {item['video_id']}: YouTube refused ({kind}, {lane['name']}); handed back, pausing "
+                    print(f"  {item['video_id']}: {"SoundCloud" if sc else "YouTube"} refused ({kind}, {lane['name']}); handed back, pausing "
                           f"{pause // 60 or 0.5} min", flush=True)
                     worked()
                     time.sleep(pause)
@@ -705,7 +711,7 @@ def _lane_loop(lane: dict, server: str, base: str, http, local, once: bool, shar
             continue
         blocked_streak = 0
         try:
-            _send(http, base, wid, res, lane["name"])
+            _send(http, base, wid, res, "soundcloud" if sc else lane["name"])
             with shared["lock"]:
                 shared["done"] += 1
                 n = shared["done"]
@@ -1038,7 +1044,7 @@ def claim(lib) -> dict | None:
 
 # Due for its M4A: a playlist song not tried lately, or a saved DJ set's own audio not tried since the last sign-in
 # (thread #100; quality_retry clears quality_tried_at when a new sign-in works). One parameter: the retry age.
-_QUALITY_DUE = ("coalesce(t.quality, 0) < 2 AND ((t.id IN " + db.KEEPERS + " AND (t.quality_tried_at IS NULL"
+_QUALITY_DUE = ("coalesce(t.quality, 0) < 2 AND t.video_id NOT LIKE 'soundcloud:%' AND ((t.id IN " + db.KEEPERS + " AND (t.quality_tried_at IS NULL"
                 " OR t.quality_tried_at < datetime('now', ?))) OR (t.id IN " + db.SET_AUDIO
                 + " AND t.quality_tried_at IS NULL))")
 
@@ -1060,7 +1066,7 @@ def quality_claim(lib) -> dict | None:
 def quality_retry(lib) -> int:
     with lib:
         n = lib.execute("UPDATE tracks SET quality_tried_at = NULL WHERE coalesce(quality, 0) < 2"
-                        " AND quality_tried_at IS NOT NULL").rowcount
+                        " AND quality_tried_at IS NOT NULL AND video_id NOT LIKE 'soundcloud:%'").rowcount
     db.log_event(lib, "quality_retry", tracks=n)
     signin_report(lib, "ok")
     return n

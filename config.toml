@@ -328,6 +328,7 @@ pause_seconds = 10       # between songs
 # tracks). It's swapped for the official version of the same recording, the longest one found, even if shorter
 # than mine by up to this share of its length.
 upgrade_max_shorter = 0.25
+soundcloud_recheck_days = 30   # a song from SoundCloud: an official version is looked for on YouTube Music this often
 
 [sync]
 # §19: playlists with Sync on are kept here on the Pi: Playlists inside my Songs share (Syncthing, Send & Receive with
@@ -473,7 +474,7 @@ pia_proxy = "proxy-nl.privateinternetaccess.com:1080"
 # faster without refusals — 80 of 80 four at a time — but no point outrunning the analysis). Home stays at 200 an hour
 # (it's also the Pi's address and the signed-in 256 kbps downloads').
 lane_interval_seconds = {home = 18, pia = 12}
-lane_gap_seconds = {home = 5, pia = 5}
+lane_gap_seconds = {home = 5, pia = 5, soundcloud = 3}   # soundcloud: its own pace, from home (not YouTube's limit)
 analysis_threads = 8                 # loudness, tempo, cover art and vocals alongside the audio model (one at a time)
 pia_loops = 2                        # PIA loops sharing its address: one downloads while another's track is analysed
 
@@ -580,6 +581,15 @@ suggest_min = 0.93         # a gap (ID or not found) suggests an analysed song t
 # A line the chosen tracklist leaves unnamed (ID, "Unreleased - Sam Alfred") takes the song another comment names
 # within this many seconds of its time (and nearer it than any other line's time; thread #107, 2026-12-19).
 fill_within_s = 45
+
+[soundcloud]
+# §20.19 (2026-12-26, thread #130): songs in saved DJ sets that YouTube Music hasn't got are looked for on SoundCloud, and
+# Add a song / Add DJ set take its links. Signed out: ~160 kbps AAC (256 needs their paid Go+).
+enabled = true
+results = 10               # uploads read per search
+max_tries = 3              # uploads that fit a song, tried in turn
+format = "bestaudio[format_id!*=preview]"   # (a 30-second preview is never taken)
+# Uploads whose names only roughly match are kept only when they reach [sets] sound_check in that part of the set.
 
 [set_suggest]
 # §20.13 (2026-12-15, thread #78): suggested DJ sets in the Sets tab. YouTube is searched for sets by the artists of my

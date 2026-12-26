@@ -13,6 +13,7 @@ import re
 import shutil
 import sqlite3
 import subprocess
+import time
 
 import requests
 
@@ -338,7 +339,7 @@ def playlist_tracks(conn: sqlite3.Connection, playlist_id: int) -> list[dict]:
         "SELECT t.id, t.artist, t.title, t.duration_s, t.gain_db, t.bpm, t.release_date,"
         " t.art_path IS NOT NULL AS has_art, t.file_path IS NOT NULL AS has_audio, t.file_path, pt.stars, pt.status, pt.added_at,"
         " pt.starred_at, pt.position,"
-        " pt.bpm_override, t.quality, t.eq"
+        " pt.bpm_override, t.quality, t.kbps, t.eq"
         " FROM playlist_tracks pt JOIN tracks t ON t.id = pt.track_id WHERE pt.playlist_id = ?"
         " ORDER BY " + order, (playlist_id,))]
 
@@ -788,6 +789,19 @@ def keep_art(art_path: str | None) -> str | None:
     return relative(dest)
 
 
+def source_marks(key: str | None, file, duration_s: float | None) -> dict:
+    """What a file's source says about its quality (§20.19): a song from SoundCloud already is the best M4A there is, so
+    it counts as having the free one, and its real rate is kept for the page."""
+    from . import soundcloud
+
+    if not soundcloud.is_key(key):
+        return {}
+    size = resolve(relative(file)).stat().st_size
+    kbps = round(size * 8 / duration_s / 1000) if duration_s else 0
+    return {"quality": 1 if str(file).lower().endswith(".m4a") else None, "quality_tried_at": time.strftime(
+        "%Y-%m-%d %H:%M:%S", time.gmtime()), "kbps": min((96, 128, 160, 256), key=lambda k: abs(k - kbps)) if kbps else None}
+
+
 def store(conn: sqlite3.Connection, res, file, artist: str, title: str, origin: str, **extra) -> int:
     """Add an analysed track (analysis.Result, its audio now at `file`) to the library."""
     for what, reason in res.notes.items():
@@ -797,7 +811,7 @@ def store(conn: sqlite3.Connection, res, file, artist: str, title: str, origin: 
         res.art.unlink(missing_ok=True)
     cols = {"artist": artist, "title": title, "file_path": relative(file), "duration_s": res.duration_s,
             "origin": origin, "loudness_lufs": res.lufs, "true_peak_db": res.peak, "gain_db": res.gain, "bpm": res.bpm,
-            "art_path": art, **extra}
+            "art_path": art, **source_marks(extra.get("video_id"), file, res.duration_s), **extra}
     cols["release_date"] = cols.get("release_date") or res.published
     with conn:
         tid = conn.execute(f"INSERT INTO tracks ({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",
@@ -822,6 +836,8 @@ def refetch_audio(conn: sqlite3.Connection, track_id: int, status=None) -> None:
     with conn:
         conn.execute("UPDATE tracks SET file_path = ?, loudness_lufs = ?, true_peak_db = ?, gain_db = ?, art_path = ?,"
                      " quality = NULL WHERE id = ?", (relative(dest), res.lufs, res.peak, res.gain, art, track_id))
+        for col, v in source_marks(t["video_id"], dest, res.duration_s).items():
+            conn.execute(f"UPDATE tracks SET {col} = ? WHERE id = ?", (v, track_id))
     db.log_event(conn, "audio_refetched", track_id=track_id, video_id=t["video_id"])
 
 
@@ -920,13 +936,16 @@ def youtube_video_id(link: str) -> str | None:
 
 
 def add_song(conn: sqlite3.Connection, link: str, playlist_id: int, progress=None) -> dict:
-    """Add one song to a playlist from a Spotify track link or a YouTube / YouTube Music link (added by hand, so it
-    comes back even if it was removed from this playlist before). It lands in "To rate", like every added track."""
+    """Add one song to a playlist from a Spotify track link, or a YouTube / YouTube Music or SoundCloud link (added by
+    hand, so it comes back even if it was removed from this playlist before). It lands in "To rate", like every added track."""
     from .analysis import AnalysisFailed, DownloadFailed, backend
     from .ratings import _safe, _unique
     from .sources import YouTubeMusic
 
+    from . import soundcloud
     vid = youtube_video_id(link)
+    sc = soundcloud.parse(link) if vid is None else None
+    vid = vid or sc
     if vid is None:
         return import_spotify(conn, link, playlist_id, progress, skip_removed=False, status="added")
     report = lambda done, total, msg: progress and progress(done, total, msg)
@@ -937,10 +956,24 @@ def add_song(conn: sqlite3.Connection, link: str, playlist_id: int, progress=Non
         out["reused"] += add_to_playlist(conn, playlist_id, row[0], "added")
         report(1, 1, "Done")
         return out
-    yt = YouTubeMusic()
-    details = yt.api.get_song(vid).get("videoDetails", {})
-    title = details.get("title") or vid
-    artist = (details.get("author") or "").removesuffix(" - Topic") or "Unknown artist"
+    if sc:
+        try:
+            d = soundcloud.details(sc)
+        except Exception as e:  # noqa: BLE001 — gone, private or copy-protected
+            why = "it's copy-protected" if "DRM" in str(e) else f"SoundCloud: {str(e)[:120]}"
+            d = {"title": sc.split("/")[1], "artists": [], "uploader": sc.removeprefix(soundcloud.PREFIX).split("/")[0]}
+        else:
+            long = (d["duration_s"] or 0) > CONFIG["sets"]["long_minutes"] * 60
+            why = "it's a mix: add it as a DJ set instead" if long else \
+                "SoundCloud only gives a 30-second preview" if not d["kbps"] else None
+        artist, title = soundcloud.naming(d)
+        if why:
+            out["failures"].append({"artist": artist, "title": title, "reason": why})
+            return out
+    else:
+        details = YouTubeMusic().api.get_song(vid).get("videoDetails", {})
+        title = details.get("title") or vid
+        artist = (details.get("author") or "").removesuffix(" - Topic") or "Unknown artist"
     report(0, 1, f"{artist} – {title}")
     try:
         res = backend().analyse(vid, status=lambda text: report(0, 1, f"{artist} – {title}: {text}"))

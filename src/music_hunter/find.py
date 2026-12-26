@@ -12,7 +12,7 @@ connects the two:
 import json
 import sqlite3
 
-from . import db
+from . import db, soundcloud
 from .config import CONFIG, path, relative, resolve
 
 COPY = ("artist", "title", "file_path", "duration_s", "video_id", "spotify_id", "release_date", "bpm",
@@ -44,12 +44,14 @@ def sync_seeds(lib: sqlite3.Connection, sess: sqlite3.Connection, playlist_id: i
                 sess.execute("UPDATE tracks SET stars = ? WHERE id = ?", (t["playlist_stars"], by_lib[t["id"]]["id"]))
                 continue
             vals = {k: t[k] for k in COPY}
+            if soundcloud.is_key(vals["video_id"]):        # §20.19: the pull looks for it on YouTube Music by name
+                vals["video_id"] = None
             sid = sess.execute(
                 f"INSERT INTO tracks ({', '.join(vals)}, origin, rating, stars, library_id)"
                 f" VALUES ({', '.join('?' * len(vals))}, 'original_reference', ?, ?, ?)",
                 (*vals.values(), CONFIG["ratings"]["add"], t["playlist_stars"], t["id"])).lastrowid
             _copy_embedding(lib, t["id"], sess, sid)
-            if t["video_id"]:
+            if vals["video_id"]:
                 sess.execute("INSERT OR REPLACE INTO seed_matches (track_id, video_id, yt_artist, yt_title, yt_duration_s)"
                              " VALUES (?, ?, ?, ?, ?)", (sid, t["video_id"], t["artist"], t["title"], t["duration_s"]))
             added += 1

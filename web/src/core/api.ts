@@ -18,6 +18,7 @@ export interface Track {
   added_at: string | null;
   position: number | null;
   bpm_override: number | null;
+  kbps?: number | null;     // a song from SoundCloud: its rate (160 or 96)
   quality?: number | null;  // 2: ~256 kbps M4A (signed in); 1 or none: ~128
   eq?: Eq | null;           // the song's EQ (every playlist), dB; null = flat
   copy?: {url: string; rate: number; eq: string} | null;   // its stretched copy, if the Pi had already made it
@@ -205,7 +206,7 @@ export interface SetLine {
 
 export interface SetInfo {
   key?: string;              // its video or show: my place in it is kept under this (thread #128)
-  source: "youtube" | "mixcloud";
+  source: "youtube" | "mixcloud" | "soundcloud";
   url: string;
   title: string | null;
   channel: string | null;

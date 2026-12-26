@@ -14,6 +14,11 @@ def fetch(yt, video_id: str, folder=None):
 
     The publish date stands in for the release date when Deezer didn't supply one.
     """
+    from . import soundcloud
+
+    if soundcloud.is_key(video_id):
+        url, published = soundcloud.cover(video_id)
+        return (_save(url, video_id, folder) if url else None), published
     if ":" in video_id:                 # a set's Mixcloud key (§20.11): its cover comes with the set's details
         return None, None
     song = yt.stats.timed(yt.api.get_song, video_id)
@@ -23,10 +28,16 @@ def fetch(yt, video_id: str, folder=None):
     if not thumbs:
         return None, published
     best = max(thumbs, key=lambda t: t.get("width", 0) * t.get("height", 0))
-    resp = requests.get(best["url"], timeout=30)
+    return _save(best["url"], video_id, folder), published
+
+
+def _save(url: str, key: str, folder=None):
+    from .sets import file_key
+
+    resp = requests.get(url, timeout=30)
     resp.raise_for_status()
     folder = folder or path("cache") / "art"
     folder.mkdir(parents=True, exist_ok=True)
-    dest = folder / f"{video_id}.jpg"
+    dest = folder / f"{file_key(key)}.jpg"
     dest.write_bytes(resp.content)
-    return dest, published
+    return dest

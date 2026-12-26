@@ -1097,7 +1097,7 @@ def save_set_place(body: SetPlace) -> dict:
 
 @app.post("/api/sets")
 def new_set(body: SetBody) -> dict:
-    """A DJ set from a YouTube or Mixcloud link (§20.11): its tracklist is read and its songs found in the background."""
+    """A DJ set from a YouTube, Mixcloud or SoundCloud link (§20.11): its tracklist is read and its songs found in the background."""
     conn = db.connect()
     try:
         pid = sets.create(conn, body.link)
@@ -1744,8 +1744,8 @@ class LinkBody(BaseModel):
 
 @app.post("/api/playlists/{playlist_id}/add")
 def add_song(playlist_id: int, body: LinkBody) -> dict:
-    """Add one song from a Spotify track link or a YouTube / YouTube Music link (downloaded and analysed as a job)."""
-    from . import spotify
+    """Add one song from a Spotify track, YouTube / YouTube Music or SoundCloud link (downloaded and analysed as a job)."""
+    from . import soundcloud, spotify
 
     conn = db.connect()
     _playlist_or_404(conn, playlist_id)
@@ -1753,11 +1753,18 @@ def add_song(playlist_id: int, body: LinkBody) -> dict:
     ok = library.youtube_video_id(link) is not None
     if not ok:
         try:
+            sc = soundcloud.parse(link)
+        except ValueError as e:                     # (a share link that couldn't be followed)
+            raise HTTPException(400, str(e))
+        if sc:
+            ok, link = True, soundcloud.url_of(sc)
+    if not ok:
+        try:
             ok = spotify.parse(link)[0] == "track"
         except ValueError:
             ok = False
     if not ok:
-        raise HTTPException(400, "Paste a Spotify track link or a YouTube / YouTube Music link")
+        raise HTTPException(400, "Paste a Spotify track, YouTube / YouTube Music or SoundCloud link")
     job_id = jobs.enqueue(conn, "add", playlist_id, link=link)
     job_runner.kick()
     return {"job_id": job_id}

@@ -9,6 +9,7 @@ No audio recognition (no paid services): the tracklist comes from what people ha
   2. YouTube chapters;
   3. the video's description;
   4. the best comment (most timed songs; the uploader's own counts extra; then likes).
+SoundCloud (2026-12-26, §20.19): a song YouTube Music hasn't got is looked for there, and a mix there can be a set.
 Mixcloud's public API no longer returns tracklists (its "sections" were empty for every show checked on 2026-12-14),
 so a Mixcloud set takes its tracklist from its description or from pasted text.
 
@@ -36,9 +37,10 @@ CFG = CONFIG["sets"]
 # --- links ----------------------------------------------------------------------------------
 
 def parse_link(link: str) -> tuple[str, str, str] | None:
-    """(source, key, url) for a YouTube or Mixcloud link, or None."""
+    """(source, key, url) for a YouTube, Mixcloud or SoundCloud link, or None."""
     from urllib.parse import urlparse
 
+    from . import soundcloud
     from .library import youtube_video_id
 
     link = link.strip()
@@ -51,18 +53,23 @@ def parse_link(link: str) -> tuple[str, str, str] | None:
         if len(parts) >= 2 and parts[0] not in ("discover", "upload", "live", "search", "select"):
             user, show = parts[0], parts[1]
             return "mixcloud", f"mixcloud:{user}/{show}", f"https://www.mixcloud.com/{user}/{show}/"
-    return None
+    sc = soundcloud.parse(link)
+    return ("soundcloud", sc, soundcloud.url_of(sc)) if sc else None
 
 
 def download_url(key: str) -> str:
-    """What yt-dlp fetches for a track key: a YouTube video ID, or a set's 'mixcloud:<user>/<show>'."""
+    """What yt-dlp fetches for a track key: a YouTube video ID, or a set's 'mixcloud:<user>/<show>',
+    or a song's or set's 'soundcloud:<user>/<name>'."""
+    if key.startswith("soundcloud:"):
+        from .soundcloud import url_of
+        return url_of(key)
     if key.startswith("mixcloud:"):
         return f"https://www.mixcloud.com/{key.removeprefix('mixcloud:')}/"
     return f"https://music.youtube.com/watch?v={key}"
 
 
 def file_key(key: str) -> str:
-    """A key made safe for a file name (Mixcloud keys hold a slash)."""
+    """A key made safe for a file name (Mixcloud and SoundCloud keys hold a slash)."""
     return re.sub(r"[^A-Za-z0-9_-]", "_", key)
 
 
@@ -349,6 +356,7 @@ def read_info(source: str, url: str, comments: bool = True, proxy: str | None = 
 # --- finding songs --------------------------------------------------------------------------
 
 NOT_ON_YTM = "not on YouTube Music"
+NOT_ON_EITHER = f"{NOT_ON_YTM} or SoundCloud"         # (starts the same: a gap for Shazam either way)
 
 
 def find_song(yt, artist: str, title: str, catalogue: str | None = None):
@@ -421,6 +429,13 @@ def orient(rows: list[tuple[str, tuple[str, str] | None]]) -> tuple[list[tuple[s
         else:
             out.append((p.title, p.artist) if v < 0 or (v == 0 and title_first) else (p.artist, p.title))
     return out, title_first
+
+
+def _title_first(conn: sqlite3.Connection, playlist_id: int) -> bool:
+    """Whether a saved set's tracklist writes titles first, from the songs found so far."""
+    return orient([(r["raw"], (r["artist"], r["title"])) for r in conn.execute(
+        "SELECT l.raw, t.artist, t.title FROM set_lines l JOIN tracks t ON t.id = l.track_id"
+        " WHERE l.playlist_id = ? AND l.status = 'found' AND l.shazam IS NULL", (playlist_id,))])[1]
 
 
 def orient_set(conn: sqlite3.Connection, playlist_id: int) -> int:
@@ -556,6 +571,23 @@ def sound_check(conn: sqlite3.Connection, playlist_id: int) -> None:
                           ln["position"]))
 
 
+def _closeness(conn: sqlite3.Connection, playlist_id: int, position: int):
+    """How close a song's sections come to the set's stretch at a line, as sound_check measures it: a function of the
+    song's sections, or None when the line has no time of its own or the set isn't analysed."""
+    s = conn.execute("SELECT track_id, duration_s FROM sets WHERE playlist_id = ?", (playlist_id,)).fetchone()
+    set_emb, set_t = _chunks(conn, s["track_id"]) if s and s["track_id"] else (None, [])
+    lines = [dict(r) for r in conn.execute("SELECT position, start_s, estimated FROM set_lines WHERE playlist_id = ?"
+                                           " ORDER BY position", (playlist_id,))]
+    i = next((i for i, ln in enumerate(lines) if ln["position"] == position), None)
+    if i is None or lines[i]["start_s"] is None or lines[i]["estimated"] or not len(set_t):
+        return None
+    lo, hi = _windows(lines, s["duration_s"] or float(set_t[-1] + 30))[i]
+    part = set_emb[(set_t >= lo - 15) & (set_t < hi)]
+    if not len(part):
+        return None
+    return lambda song: float((np.asarray(song, dtype=np.float32) @ part.T).max()) if len(song) else 0.0
+
+
 def _library_vectors(conn: sqlite3.Connection, playlist_id: int):
     """Every analysed library song's fingerprint sections (ids, (artist, title), sections), except the set's own songs
     (a gap next to a found song otherwise "sounds like" that song)."""
@@ -574,7 +606,7 @@ def create(conn: sqlite3.Connection, link: str) -> int:
     """A new set from a link: its playlist (kind 'set') and its row. The job then reads and downloads it."""
     parsed = parse_link(link)
     if parsed is None:
-        raise ValueError("Not a YouTube or Mixcloud link")
+        raise ValueError("Not a YouTube, Mixcloud or SoundCloud link")
     source, key, url = parsed
     with conn:
         pid = conn.execute("INSERT INTO playlists (name, kind) VALUES (?, 'set')", ("Loading set…",)).lastrowid
@@ -625,6 +657,11 @@ def _sync_members(conn: sqlite3.Connection, playlist_id: int) -> None:
         _drop_if_orphaned(conn, tid)
 
 
+# Not on YouTube Music, and SoundCloud not asked yet (its reason doesn't name it)
+_SC_DUE = ("(status = 'not_found' AND artist IS NOT NULL AND title IS NOT NULL"
+           f" AND reason LIKE '{NOT_ON_YTM}%' AND reason NOT LIKE '%SoundCloud%')")
+
+
 def known_video(ln) -> dict | None:
     """The YouTube Music video already found for a line (when the set was suggested, by Shazam, or by an earlier search
     of the set's job): {v, a, t}."""
@@ -636,7 +673,9 @@ def run(conn: sqlite3.Connection, playlist_id: int, progress=None, pasted: str |
         again: bool = False) -> dict:
     """The set's job: read its metadata and tracklist (or the pasted one), download and analyse the set, then find,
     download and analyse each song in its tracklist, and check them by sound. Safe to re-run. A song is looked for on
-    YouTube Music once: one that isn't there stays not found, unless `again` (Try again; thread #126)."""
+    YouTube Music once: one that isn't there stays not found, unless `again` (Try again; thread #126). Those are then
+    looked for on SoundCloud, once too (§20.19)."""
+    from . import soundcloud
     from .analysis import AnalysisFailed, DownloadFailed, backend
     from .library import set_cover
     from .sources import YouTubeMusic
@@ -696,8 +735,10 @@ def run(conn: sqlite3.Connection, playlist_id: int, progress=None, pasted: str |
                              (ln.artist or None, ln.title or None, playlist_id, r["position"]))
         elif again or (r["reason"] or "").startswith("search failed"):
             _line(conn, playlist_id, r["position"], "pending", None)
-    pending = [dict(r) for r in conn.execute("SELECT * FROM set_lines WHERE playlist_id = ? AND status = 'pending'"
-                                             " ORDER BY position", (playlist_id,))]
+    # Songs not on YouTube Music that SoundCloud hasn't been asked for yet (e.g. a suggestion's, or named by Shazam)
+    pending = [dict(r) for r in conn.execute(
+        "SELECT * FROM set_lines WHERE playlist_id = ? AND (status = 'pending' OR (? AND " + _SC_DUE + "))"
+        " ORDER BY position", (playlist_id, soundcloud.enabled()))]
     total = len(pending)
 
     def songs(done: int, msg: str, position: int | None = None) -> None:
@@ -729,13 +770,88 @@ def run(conn: sqlite3.Connection, playlist_id: int, progress=None, pasted: str |
                              (tid, res.duration_s, playlist_id))
         db.log_event(conn, "set_downloaded", playlist_id=playlist_id, minutes=round(res.duration_s / 60, 1))
     yt = None
-    library = path("library")
+
+    def fetch(best, name: str, ln: dict, close=None) -> tuple[int | None, str | None, float | None]:
+        """The song in the library, downloaded and analysed unless it's there: (track, None, …) or (None, why not, …).
+        `close` (a SoundCloud upload whose names only roughly match): kept only if it's heard in the set."""
+        row = conn.execute("SELECT id, file_path FROM tracks WHERE video_id = ? AND origin = 'library'"
+                           " ORDER BY file_path IS NULL, id LIMIT 1", (best.video_id,)).fetchone()
+        if row and row["file_path"]:
+            sim = close(_chunks(conn, row["id"])[0]) if close else None
+            if close and sim < CFG["sound_check"]:
+                return None, "doesn't sound like the set", sim
+            out["reused"] += 1
+            return row["id"], None, sim
+        try:
+            res = backend().analyse(best.video_id, status=lambda text: songs(i, f"{name}: {text}", ln["position"]))
+        except DownloadFailed as e:
+            what = "analysis" if isinstance(e, AnalysisFailed) else "download"
+            return None, f"{what} failed ({str(e)[:120]})", None
+        sim = close(res.embedding.chunks) if close else None
+        if close and sim < CFG["sound_check"]:
+            for f in (res.file, res.art):
+                if f is not None:
+                    Path(f).unlink(missing_ok=True)
+            return None, "doesn't sound like the set", sim
+        from .library import source_marks, store
+        from .ratings import _safe, _unique
+        library = path("library")
+        library.mkdir(parents=True, exist_ok=True)
+        dest = _unique(library / f"{_safe(best.artist)} - {_safe(best.title)}{res.file.suffix}", res.file)
+        shutil.move(res.file, dest)
+        if row:                                    # known, its audio had gone: fetched again
+            tid, marks = row["id"], source_marks(best.video_id, dest, res.duration_s)
+            with conn:
+                conn.execute("UPDATE tracks SET file_path = ? WHERE id = ?", (relative(dest), tid))
+                for col, v in marks.items():
+                    conn.execute(f"UPDATE tracks SET {col} = ? WHERE id = ?", (v, tid))
+        else:
+            tid = store(conn, res, dest, best.artist, best.title, "library", video_id=best.video_id)
+        out["found"] += 1
+        return tid, None, sim
+
+    def keep_hint(ln: dict, best) -> None:
+        """Found: kept with the line, so it isn't searched again."""
+        ln["hint"] = json.dumps({"v": best.video_id, "a": best.artist, "t": best.title})
+        with conn:
+            conn.execute("UPDATE set_lines SET hint = ? WHERE playlist_id = ? AND position = ?",
+                         (ln["hint"], playlist_id, ln["position"]))
+
+    def from_soundcloud(ln: dict, name: str):
+        """(song, track, None) for a line YouTube Music hasn't got, or (None, None, reason)."""
+        from .sources import Item
+        artist, title = ln["artist"], ln["title"]
+        p = _turnable(ln["raw"]) if not ln["shazam"] else None
+        if p:                                      # (the right way round, as this tracklist's songs so far say)
+            artist, title = (p.title, p.artist) if _title_first(conn, playlist_id) else (p.artist, p.title)
+        try:
+            hits = soundcloud.find(artist, title)
+        except Exception as e:  # noqa: BLE001 — the search failed: the reason stays, so the next run asks again
+            db.log_event(conn, "soundcloud_search_failed", playlist_id=playlist_id, song=name, error=str(e)[:200])
+            return None, None, None
+        failed, tried = None, []
+        for h in hits:
+            close = _closeness(conn, playlist_id, ln["position"]) if h.rank == soundcloud.LOOSE else None
+            if h.rank == soundcloud.LOOSE and close is None:
+                continue                           # (nothing to check it against)
+            best = Item(h.artist, h.title, h.duration_s, h.key)
+            tid, why, sim = fetch(best, name, ln, close)
+            tried.append([h.key, ["same", "near", "loose"][h.rank], round(sim, 3) if sim is not None else None, why])
+            if tid is not None:
+                db.log_event(conn, "soundcloud_found", playlist_id=playlist_id, song=name, tried=tried)
+                return best, tid, None
+            failed = failed or (why if "failed" in why else None)
+        db.log_event(conn, "soundcloud_not_found", playlist_id=playlist_id, song=name, tried=tried)
+        return None, None, failed or f"{NOT_ON_EITHER} under this artist and title"
+
     for i, ln in enumerate(pending):
         name = f"{ln['artist']} – {ln['title']}"
         songs(i, name, ln["position"])
         parsed = parse_line(ln["raw"])
-        hint = known_video(ln)
-        if hint:                                   # already found, e.g. when the set was suggested (§20.13)
+        hint, tid = known_video(ln), None
+        if ln["status"] == "not_found":            # (YouTube Music has been asked already)
+            best, reason = None, ln["reason"]
+        elif hint:                                 # already found, e.g. when the set was suggested (§20.13)
             from .sources import Item
             best, reason = Item(hint.get("a") or ln["artist"] or "", hint.get("t") or ln["title"] or "", None,
                                 hint["v"]), None
@@ -746,39 +862,19 @@ def run(conn: sqlite3.Connection, playlist_id: int, progress=None, pasted: str |
                                          parsed.extra.get("catalogue") if parsed else None)
             except Exception as e:
                 best, reason = None, f"search failed ({str(e)[:120]})"
+        if best is None and (reason or "").startswith(NOT_ON_YTM) and soundcloud.enabled():
+            best, tid, why = from_soundcloud(ln, name)
+            reason = why or reason
         if best is None:
             _line(conn, playlist_id, ln["position"], "not_found", reason)
             continue
-        if not hint:                               # found: kept with the line, so it isn't searched again
-            ln["hint"] = json.dumps({"v": best.video_id, "a": best.artist, "t": best.title})
-            with conn:
-                conn.execute("UPDATE set_lines SET hint = ? WHERE playlist_id = ? AND position = ?",
-                             (ln["hint"], playlist_id, ln["position"]))
-        row = conn.execute("SELECT id, file_path FROM tracks WHERE video_id = ? AND origin = 'library'"
-                           " ORDER BY file_path IS NULL, id LIMIT 1", (best.video_id,)).fetchone()
-        if row and row["file_path"]:
-            tid = row["id"]
-            out["reused"] += 1
-        else:
-            try:
-                res = backend().analyse(best.video_id, status=lambda text: songs(i, f"{name}: {text}", ln["position"]))
-            except DownloadFailed as e:
-                what = "analysis" if isinstance(e, AnalysisFailed) else "download"
-                reason = f"{what} failed ({str(e)[:120]})"
+        if ln["status"] == "not_found" or not hint:
+            keep_hint(ln, best)
+        if tid is None:
+            tid, reason, _ = fetch(best, name, ln)
+            if tid is None:
                 _line(conn, playlist_id, ln["position"], "not_found", reason)
                 continue
-            from .library import store
-            from .ratings import _safe, _unique
-            library.mkdir(parents=True, exist_ok=True)
-            dest = _unique(library / f"{_safe(best.artist)} - {_safe(best.title)}{res.file.suffix}", res.file)
-            shutil.move(res.file, dest)
-            if row:                                # known, its audio had gone: fetched again
-                tid = row["id"]
-                with conn:
-                    conn.execute("UPDATE tracks SET file_path = ? WHERE id = ?", (relative(dest), tid))
-            else:
-                tid = store(conn, res, dest, best.artist, best.title, "library", video_id=best.video_id)
-            out["found"] += 1
         _line(conn, playlist_id, ln["position"], "found", None, tid)
         _sync_members(conn, playlist_id)
         db.log_event(conn, "set_song_found", playlist_id=playlist_id, track_id=tid, video_id=best.video_id)
@@ -895,6 +991,20 @@ def requeue_new_finds(conn: sqlite3.Connection) -> list[int]:
         db.set_setting(conn, "set_near_names_requeued", True, log=False)
         db.log_event(conn, "set_near_names_requeued", playlists=again)
         queued += again
+    # Once: songs not on YouTube Music in the sets saved so far, looked for on SoundCloud (§20.19)
+    from . import soundcloud
+    if soundcloud.enabled() and not db.get_setting(conn, "set_soundcloud_requeued"):
+        due = []
+        for (pid,) in conn.execute("SELECT DISTINCT playlist_id FROM set_lines WHERE playlist_id IN"
+                                   " (SELECT playlist_id FROM sets) AND " + _SC_DUE).fetchall():
+            if pid in queued or conn.execute("SELECT 1 FROM jobs WHERE playlist_id = ? AND state IN"
+                                             " ('queued', 'running')", (pid,)).fetchone():
+                continue
+            jobs.enqueue(conn, "set", pid)
+            due.append(pid)
+        db.set_setting(conn, "set_soundcloud_requeued", True, log=False)
+        db.log_event(conn, "set_soundcloud_requeued", playlists=due)
+        queued += due
     return queued
 
 

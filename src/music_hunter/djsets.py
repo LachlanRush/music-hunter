@@ -88,7 +88,7 @@ def folder_sets(lib: sqlite3.Connection, playlist_id: int) -> list[DjSet]:
         lines = [{"artist": r["artist"], "title": r["title"], "is_id": r["status"] == "id", "start_s": r["start_s"]}
                  for r in rows]
         songs = [Item(r["ta"] or r["artist"] or "", r["tt"] or r["title"] or "", r["duration_s"], r["video_id"])
-                 for r in rows if r["status"] == "found" and r["video_id"]]
+                 for r in rows if r["status"] == "found" and r["video_id"] and ":" not in r["video_id"]]   # (YouTube Music only)
         saved_keys.add(p["key"])
         score = max(set_suggest.value(set_suggest.score(k, lines)), 0.0) + CFG.get("saved_bonus", 2.0)
         if songs:

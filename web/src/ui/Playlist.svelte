@@ -75,10 +75,11 @@
       if (!busy(p?.job)) return l.known ? "Found · not downloaded" : "Not looked for yet";
       return !l.known ? "Finding…" : p?.job?.progress?.position === l.position ? "Downloading now" : "Found · waiting to download";
     }
-    if (l.shazam && l.status === "not_found" && l.reason?.startsWith("not on")) return "Named by Shazam · not on YouTube Music";
+    const missing = l.reason?.includes("SoundCloud") ? "on YouTube Music or SoundCloud" : "on YouTube Music";
+    if (l.shazam && l.status === "not_found" && l.reason?.startsWith("not on")) return `Named by Shazam · not ${missing}`;
     if (l.status === "id") return l.unreleased ? "Unreleased" : "Unreleased or unknown";
     if (l.status === "not_found" && l.unreleased) return "Unreleased";
-    if (l.status === "not_found") return l.reason?.startsWith("not on") ? "Not on YouTube Music" : (l.reason ?? "Not found");
+    if (l.status === "not_found") return l.reason?.startsWith("not on") ? `Not ${missing}` : (l.reason ?? "Not found");
     return "Removed from the set";
   }
   function playSet(at?: number) {                    // (no time: from where I was last, thread #128)
@@ -463,7 +464,7 @@
             <span>{[st.channel, st.duration_s ? clock(st.duration_s) : ""].filter(Boolean).join(" · ")}</span>
             <span class="sub">{#if !st.track_id}{busy(job) ? "Downloading the set…" : "The set's audio isn't here"}{:else if setOn}{clock($s.t)} of {clock(st.duration_s ?? $s.d)}{:else}{fromLine}{/if}</span>
           </div>
-          <a class="out" href={st.url} target="_blank" rel="noopener">{st.source === "mixcloud" ? "Mixcloud" : "YouTube"} ↗</a>
+          <a class="out" href={st.url} target="_blank" rel="noopener">{({mixcloud: "Mixcloud", soundcloud: "SoundCloud", youtube: "YouTube"})[st.source] ?? "YouTube"} ↗</a>
         </section>
         {#if st.lines.length}
           <section>
@@ -585,7 +586,7 @@
 
     {#if !st && !mixed && !likedSets}
     <form class="add-song" onsubmit={addSong}>
-      <input type="url" bind:value={link} placeholder="Add a song — Spotify or YouTube Music link" aria-label="Song link" required>
+      <input type="url" bind:value={link} placeholder="Add a song — Spotify, YouTube Music or SoundCloud link" aria-label="Song link" required>
       <button class="btn" type="submit">Add</button>
     </form>
     {/if}
