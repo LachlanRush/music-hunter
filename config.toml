@@ -635,6 +635,8 @@ max_rate_change = 0.3        # set moved on (plus this share: the DJ's speed) �
                              # knows the edit while the DJ plays a longer version (Bryson Hill – I Want You: 73 s
                              # apart in the set, 61 s in the song) …
 skew_slack = 0.03            # … and both heard at the same speed (Shazam's time skew within this)
+follow_s = 25                # clips that named songs without settling a gap: heard again this far either side of each
+follow_max = 4               # … at most this many more per gap (2026-12-26, thread #132)
 request_gap_s = 20           # at least this long between Shazam requests (2026-12-22: ~13 requests a few seconds apart
                              # got HTTP 429 for ~10 min)
 requests_per_day = 600
@@ -642,4 +644,4 @@ blocked_pause_minutes = 30   # after a 429
 sets_per_day = 20            # sets whose audio isn't on the Pi (hidden suggestions) downloaded for their clips
 recheck_days = 30            # an unmatched gap heard again (from its kept clips); a match not on YouTube Music looked
                              # for again; a failed set download tried again
-claim_timeout_minutes = 60
+claim_timeout_minutes = 120  # (a set with many gaps, each up to clips + follow_max requests, takes a while)

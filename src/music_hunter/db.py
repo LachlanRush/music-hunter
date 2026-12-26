@@ -507,6 +507,7 @@ MIGRATIONS = [
     ("set_candidates", "checked", "TEXT"),             # JSON per line: {"v", "a", "t"} found, or null
     ("set_candidates", "found", "INTEGER"),            # lines found on YouTube Music (an upper bound if not searched)
     ("set_candidates", "checked_at", "TEXT"),
+    ("set_candidates", "reread", "INTEGER"),           # 1: its tracklist is to be read again (thread #132), 2: claimed
     ("set_lines", "hint", "TEXT"),                     # JSON {"v", "a", "t"}: found when the set was suggested
     ("set_lines", "shazam", "TEXT"),                   # JSON {"a", "t", "isrc", "n"}: named by Shazam (§20.17)
     # thread #100: a suggested set's audio, downloaded (~130 kbps) before I listen, so it can be previewed in the app

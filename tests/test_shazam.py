@@ -341,3 +341,161 @@ def test_worker_endpoints(lib, tmp_path, monkeypatch):
         "requests": 2, "gaps": [{"at": 60, "tries": [{"start": 87.0, "match": None}, {"start": 61.0, "match": None}]}]}})
     assert got.json() == {"matched": 0}
     assert client.post("/api/worker/shazam/claim", headers=auth).status_code == 204
+
+
+# --- thread #132: Bryson Hill – I Want You missed in Sam Alfred – Paradise City (real answers, 2026-12-26) ---------
+
+BRYSON = "9:25 - Unreleased - Bryson Hill"
+HEARD = {807.5: ("ATB", "Don't Stop", 41.2), 655.2: ("Torres De Lara", "De Barrio", 38.6),
+         959.8: ("The Trip", "Feel 4 Me (Edit)", 114.2), 782.5: ("Bryson Hill", "I Want You", 62.6)}
+
+
+def answer(start, song, **more):
+    a, t, off = song
+    return {"start": start, "at": "", "k": f"{a}|{t}", "a": a, "t": t, "offset": off, "skew": 0.0, **more}
+
+
+def test_line_artist():
+    assert shazam.line_artist(BRYSON) == "Bryson Hill"
+    assert shazam.line_artist("2:33 Clouds - ID") == "Clouds"
+    assert shazam.line_artist("50:31 - ID") is None and shazam.line_artist("1:00 ID - ID") is None
+    assert shazam.line_artist("6 SENSE - Memories (unreleased)") is None          # it names a song
+
+
+def test_the_lines_artist_is_enough():
+    three = [answer(s, HEARD[s]) for s in (807.5, 655.2, 959.8)]
+    assert shazam.decide(three, [], None, "Bryson Hill") is None                   # what went wrong: three other songs
+    four = [*three, answer(782.5, HEARD[782.5], f=1)]
+    assert shazam.decide(four, [], None, None) is None                             # one clip alone still isn't enough …
+    assert shazam.decide(four, [], None, "Bryson Hill")["t"] == "I Want You"       # … unless it's the line's artist
+    # … who wins over another song with more clips
+    two = [answer(900, ("The Trip", "Feel 4 Me", 50)), answer(950, ("The Trip", "Feel 4 Me", 100))]
+    assert shazam.decide([*two, four[-1]], [], None, "Bryson Hill")["a"] == "Bryson Hill"
+    # the song next door by the same artist (mixed in) isn't it
+    assert shazam.decide([four[-1]], [["Bryson Hill", "I Want You"]], None, "Bryson Hill") is None
+
+
+def test_follow_starts():
+    three = [answer(s, HEARD[s]) for s in (807.5, 655.2, 959.8)]
+    heard = [807.5, 655.2, 959.8]
+    assert shazam.follow_starts(565, 1062, three, [], heard) == [782.5, 832.5, 630.2, 680.2]   # at most four
+    assert shazam.follow_starts(565, 1062, three, [], [*heard, 782.5, 832.5, 630.2, 680.2]) == []
+    assert shazam.follow_starts(565, 1062, [], [], heard) == []                    # nothing heard: nothing to follow
+    assert shazam.follow_starts(565, 1062, three[:1], [["ATB", "Don't Stop"]], heard) == []    # the song next door
+    assert shazam.follow_starts(800, 850, three[:1], [], [807.5]) == [832.5]       # inside the stretch only
+    # close by, the song has to have moved on: a loop two songs share stays put
+    assert shazam.decide([answer(100, ("X", "Loop", 40)), answer(125, ("X", "Loop", 41), f=1)], [], None) is None
+    assert shazam.decide([answer(100, ("X", "Loop", 40)), answer(125, ("X", "Loop", 61), f=1)], [], None)["n"] == 2
+
+
+def serve(item):
+    clips = {c["url"]: config.resolve(c["url"].split("file=")[1]) for g in item["gaps"] for c in g["clips"]}
+    return lambda url: clips[url].read_bytes()
+
+
+def test_follow_ups_on_a_saved_set(lib, tmp_path):
+    """The Pi has the audio: clips that settle nothing are followed up close by, cut there, and only those are heard."""
+    saved_set(lib, tmp_path, [(0, "Known - Song", "Known", "Song", "found", None),
+                              (100, "1:40 ID", None, None, "id", None),
+                              (300, "Next - One", "Next", "One", "found", None)])
+    shazam.plan(lib)
+    item = shazam.claim(lib)
+    first = [c["start"] for c in item["gaps"][0]["clips"]]
+    right = {first[0] - 25: ("Right", "Song", 60), first[0] + 25: ("Right", "Song", 110)}
+    hear = hears(lambda s: ("Wrong", "One", 5) if s == first[0] else right.get(s))
+    shazam.receive(lib, item, shazam.do(item, serve(item), tmp_path / "w", hear=hear))
+    assert lib.execute("SELECT state FROM shazam_gaps").fetchone()[0] == "new"     # not left for a month
+    shazam.plan(lib)
+    item = shazam.claim(lib)
+    assert [c["start"] for c in item["gaps"][0]["clips"]] == list(right)
+    assert shazam.receive(lib, item, shazam.do(item, serve(item), tmp_path / "w", hear=hear)) == {"matched": 1}
+    assert json.loads(lib.execute("SELECT result FROM shazam_gaps").fetchone()[0])["a"] == "Right"
+
+
+def test_follow_ups_that_find_nothing_end(lib, tmp_path):
+    saved_set(lib, tmp_path, [(0, "Known - Song", "Known", "Song", "found", None),
+                              (100, "1:40 ID", None, None, "id", None),
+                              (300, "Next - One", "Next", "One", "found", None)])
+    calls = 0
+    for _ in range(6):
+        shazam.plan(lib)
+        item = shazam.claim(lib)
+        if item is None:
+            break
+        hear = hears(lambda s: ("Wrong", f"Song {s}", 5))                          # a different wrong song every time
+        shazam.receive(lib, item, shazam.do(item, serve(item), tmp_path / "w", hear=hear))
+        calls += len(hear.calls)
+    row = lib.execute("SELECT state, clips FROM shazam_gaps").fetchone()
+    assert row["state"] == "unmatched" and calls == len(json.loads(row["clips"])) == 7   # three, then four more
+
+
+def test_follow_ups_on_a_downloaded_set(tmp_path, monkeypatch):
+    """The real gap as it was (its stretch twice too long): the PC cuts the follow-up while it has the audio."""
+    from music_hunter import analysis, pool
+
+    monkeypatch.setattr(pool, "download", lambda key, folder, extra=None: audio(folder / f"{key}.opus", 1100))
+    monkeypatch.setattr(analysis.Local, "paced", staticmethod(lambda lane, fn: (fn(), 0)))
+    gap = {"at": 565, "end_s": 1062, "near": [], "text": None, "artist": shazam.line_artist(BRYSON),
+           "starts": shazam.clip_starts(565, 1062)}
+    hear = hears(HEARD.get)
+    body = shazam.do({"kind": "download", "key": "paradise", "max_requests": 50, "gaps": [gap]}, None, tmp_path / "pc",
+                     hear=hear)
+    assert hear.calls == [807.5, 655.2, 959.8, 782.5]
+    assert [c.get("f") for c in body["gaps"][0]["clips"]] == [None, None, None, 1, 1, 1, 1]
+    assert not list((tmp_path / "pc").iterdir())                                   # audio and clips deleted
+
+
+def test_long_stretch_hears_every_clip(tmp_path):
+    f = audio(tmp_path / "clip.opus", 12)
+    clips = [(807.5, f, False), (655.2, f, False), (959.8, f, False)]
+    for end, n in ((1062, 3), (860, 2)):                                           # longer than a song, or not
+        tries, _ = shazam.listen({"at": 565, "end_s": end}, clips, tmp_path / "w.wav", {"requests": 0}, 50,
+                                 hears(lambda s: None))
+        assert len(tries) == n
+
+
+def test_changed_stretch_is_cut_again(lib, tmp_path):
+    """A line added after a gap: its clips no longer fit, so it's cut and heard again now, not in a month."""
+    pid = saved_set(lib, tmp_path, [(0, "Known - Song", "Known", "Song", "found", None),
+                                    (100, BRYSON, "Unreleased", "Bryson Hill", "not_found", sets.NOT_ON_YTM)])
+    shazam.plan(lib)
+    item = shazam.claim(lib)
+    shazam.receive(lib, item, shazam.do(item, serve(item), tmp_path / "w", hear=hears(lambda s: None)))
+    old = lib.execute("SELECT state, clips, end_s FROM shazam_gaps").fetchone()
+    assert old["state"] == "unmatched" and old["end_s"] == 400
+    with lib:
+        lib.execute("INSERT INTO set_lines (playlist_id, position, start_s, raw, artist, status) VALUES"
+                    " (?, 2, 250, '4:10 - unreleased- The Trip', 'The Trip', 'id')", (pid,))
+    shazam.plan(lib)
+    rows = {r["at"]: r for r in lib.execute("SELECT * FROM shazam_gaps")}
+    assert (rows[100]["state"], rows[100]["end_s"], rows[250]["state"]) == ("ready", 250, "ready")
+    assert [c["start"] for c in json.loads(rows[100]["clips"])] == shazam.clip_starts(100, 250)
+    assert not any(config.resolve(c["file"]).exists() for c in json.loads(old["clips"])
+                   if c["start"] not in shazam.clip_starts(100, 250))
+
+
+def test_gap_kept_while_its_set_is_worked_on(lib, tmp_path):
+    pid = saved_set(lib, tmp_path, [(0, "Known - Song", "Known", "Song", "found", None),
+                                    (100, "Someone - Later", "Someone", "Later", "not_found", sets.NOT_ON_YTM)])
+    shazam.plan(lib)
+    for status, n in (("pending", 1), ("found", 0)):
+        with lib:
+            lib.execute("UPDATE set_lines SET status = ? WHERE playlist_id = ? AND position = 1", (status, pid))
+        shazam.plan(lib)
+        assert lib.execute("SELECT count(*) FROM shazam_gaps").fetchone()[0] == n
+
+
+def test_earlier_answers_judged_again_once(lib, tmp_path):
+    saved_set(lib, tmp_path, [(0, "Known - Song", "Known", "Song", "found", None),
+                              (100, BRYSON, "Unreleased", "Bryson Hill", "not_found", sets.NOT_ON_YTM),
+                              (300, "5:00 ID", None, None, "id", None),
+                              (480, "8:00 ID", None, None, "id", None)])
+    shazam.plan(lib)
+    with lib:
+        lib.execute("UPDATE shazam_gaps SET state = 'unmatched', next_at = '2099-01-01 00:00:00'")
+        for at, m in ((100, [answer(150, ("Bryson Hill", "I Want You", 20))]), (300, [answer(384, ("Lone", "Hit", 20))]),
+                      (480, [{"start": 534, "at": ""}])):
+            lib.execute("UPDATE shazam_gaps SET matches = ? WHERE at = ?", (json.dumps(m), at))
+    assert shazam.redecide(lib) == {"matched": 1, "again": 1}
+    assert dict(lib.execute("SELECT at, state FROM shazam_gaps")) == {100: "matched", 300: "new", 480: "unmatched"}
+    assert shazam.redecide(lib) == {}

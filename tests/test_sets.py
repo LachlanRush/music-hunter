@@ -515,3 +515,53 @@ def test_place_in_a_set(tmp_path, monkeypatch):
     assert get()["at"] <= time.time() * 1000
     put(800, time.time() * 1000)
     assert get()["t"] == 800
+
+
+def test_lines_an_older_parser_missed_are_added(scratch, monkeypatch):
+    """Thread #132: Paradise City was read before "13:45 - unreleased- The Trip" could be, so the song before it looked
+    twice as long. Read again once: the line goes in its place, everything found stays."""
+    root, conn = scratch
+    meta = info("o7ZOoZx-xg4")
+    reads = []
+    monkeypatch.setattr(sets, "read_info", lambda source, url, comments=True: reads.append(1) or meta)
+    monkeypatch.setattr(analysis, "backend", lambda: FakeBackend(root, {"o7ZOoZx-xg4": [vec(0)] * 180}))
+    monkeypatch.setattr("music_hunter.sources.YouTubeMusic", lambda *a, **k: SearchYT([]))
+    pid = sets.create(conn, "https://www.youtube.com/watch?v=o7ZOoZx-xg4")
+    _, lines, details = sets.choose(meta)
+    old = [ln for ln in lines if ln.start_s != 825]
+    details = {k: v for k, v in details.items() if k != "reader"}
+    sets.save_lines(conn, pid, old, "comment", details)
+    with conn:
+        conn.execute("UPDATE sets SET title = 'Paradise', tracklist = 'comment', duration_s = 5381 WHERE playlist_id = ?",
+                     (pid,))
+        tid = conn.execute("INSERT INTO tracks (artist, title, origin, file_path) VALUES ('Sam Alfred', 'Higher',"
+                           " 'library', 'library/x.m4a')").lastrowid
+        conn.execute("UPDATE set_lines SET status = 'found', track_id = ? WHERE playlist_id = ? AND start_s = 1062",
+                     (tid, pid))
+        # as the old parser had it: looked for as a song called Bryson Hill
+        conn.execute("UPDATE set_lines SET status = 'not_found', reason = ?, artist = 'Unreleased', title = 'Bryson Hill'"
+                     " WHERE playlist_id = ? AND start_s = 565", (sets.NOT_ON_YTM, pid))
+    assert sets.requeue_new_finds(conn) == [pid]
+    sets.run(conn, pid)
+    got = sets.view(conn, pid)["lines"]
+    assert len(got) == 21 and [ln["position"] for ln in got] == list(range(21))
+    assert [ln["start_s"] for ln in got] == sorted(ln["start_s"] for ln in got)
+    at = {ln["start_s"]: ln for ln in got}
+    assert (at[825]["status"], at[825]["artist"], at[825]["title"]) == ("id", "The Trip", None)
+    assert (at[565]["status"], at[565]["artist"], at[565]["title"]) == ("id", "Bryson Hill", None)
+    assert (at[1062]["status"], at[1062]["track_id"]) == ("found", tid)
+    from music_hunter import shazam
+    gaps = {g["at"]: g["end_s"] for g in shazam.saved_gaps(conn, pid)}
+    assert gaps[565] == 825 and gaps[825] == 1062
+    with conn:
+        conn.execute("UPDATE jobs SET state = 'done'")
+    assert sets.requeue_new_finds(conn) == [] and reads == [1]                     # once
+
+
+def test_missing_lines_only_from_the_same_comment():
+    meta = info("o7ZOoZx-xg4")
+    _, lines, details = sets.choose(meta)
+    have = [ln.start_s for ln in lines if ln.start_s != 825]
+    assert [ln.raw for ln in sets.missing_lines(have, "comment", details, meta)] == ["13:45 - unreleased- The Trip"]
+    assert sets.missing_lines(have, "comment", {**details, "author": "@else"}, meta) == []
+    assert sets.missing_lines(have, "description", details, meta) == []

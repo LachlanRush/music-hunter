@@ -435,7 +435,8 @@ def plan_round(lib, force: bool = False) -> int:
 
 def waiting(lib) -> bool:
     return lib.execute("SELECT 1 FROM set_searches WHERE state = 'queued' UNION ALL"
-                       " SELECT 1 FROM set_candidates WHERE state = 'unread' LIMIT 1").fetchone() is not None
+                       " SELECT 1 FROM set_candidates WHERE state = 'unread' UNION ALL"
+                       " SELECT 1 FROM set_candidates WHERE state = 'read' AND reread = 1 LIMIT 1").fetchone() is not None
 
 
 # --- the work: claimed by the PC worker (or run here in local mode) ---------------------------
@@ -448,12 +449,18 @@ def claim(lib) -> dict | None:
                     (stale,))
         lib.execute("UPDATE set_searches SET state = 'queued' WHERE state = 'claimed' AND claimed_at < datetime('now', ?)",
                     (stale,))
+        lib.execute("UPDATE set_candidates SET reread = 1 WHERE reread = 2 AND claimed_at < datetime('now', ?)", (stale,))
         c = lib.execute("SELECT video_id FROM set_candidates WHERE state = 'unread' ORDER BY found_at, video_id"
                         " LIMIT 1").fetchone()
         if c:
             lib.execute("UPDATE set_candidates SET state = 'claimed', claimed_at = datetime('now') WHERE video_id = ?",
                         (c[0],))
             return {"kind": "read", "video_id": c[0], "url": f"https://www.youtube.com/watch?v={c[0]}"}
+        c = lib.execute("SELECT video_id FROM set_candidates WHERE state = 'read' AND reread = 1 ORDER BY video_id"
+                        " LIMIT 1").fetchone()
+        if c:                                          # read before by an older parser (thread #132)
+            lib.execute("UPDATE set_candidates SET reread = 2, claimed_at = datetime('now') WHERE video_id = ?", (c[0],))
+            return {"kind": "read", "again": True, "video_id": c[0], "url": f"https://www.youtube.com/watch?v={c[0]}"}
         s = lib.execute("SELECT query FROM set_searches WHERE state = 'queued' ORDER BY priority DESC, query"
                         " LIMIT 1").fetchone()
         if s:
@@ -546,6 +553,58 @@ def receive_read(lib, video_id: str, body: dict) -> str:
     return state
 
 
+def reread_old(lib) -> int:
+    """Once (thread #132, 2026-12-26): suggestions that fit a set folder, read before the parser could read lines like
+    "13:45 - unreleased- The Trip" (2026-12-19), are read again for the lines they're missing. Returns how many."""
+    if db.get_setting(lib, "set_tracklists_reread"):
+        return 0
+    ks = [known(lib, f) for (f,) in lib.execute("SELECT id FROM folders WHERE tab = 'sets' ORDER BY id")]
+    ids = [r["video_id"] for r in lib.execute("SELECT video_id, lines FROM set_candidates WHERE state = 'read'"
+                                              " AND read_at < '2026-12-20'").fetchall()
+           if any(shown(score(k, json.loads(r["lines"] or "[]"))) for k in ks)]
+    with lib:
+        lib.executemany("UPDATE set_candidates SET reread = 1 WHERE video_id = ?", [(v,) for v in ids])
+    db.set_setting(lib, "set_tracklists_reread", True, log=False)
+    db.log_event(lib, "set_tracklists_reread", sets=len(ids))
+    return len(ids)
+
+
+def receive_reread(lib, video_id: str, body: dict) -> int:
+    """A suggestion's tracklist read again: only the lines it was missing are added (as sets.missing_lines), so what
+    was found and named stays. New songs are then looked for, new gaps heard. Returns how many lines were added."""
+    from . import sets
+
+    r = lib.execute("SELECT * FROM set_candidates WHERE video_id = ? AND state = 'read'", (video_id,)).fetchone()
+    if body.get("error") or r is None:                      # (YouTube refusing for now: later; else left as it is)
+        with lib:
+            lib.execute("UPDATE set_candidates SET reread = ? WHERE video_id = ?",
+                        (1 if body.get("retry") else None, video_id))
+        return 0
+    ls, hits = json.loads(r["lines"] or "[]"), json.loads(r["checked"] or "null")
+    details, now = json.loads(r["details"] or "{}"), body.get("details") or {}
+    same = body.get("source") == r["tracklist"] and now.get("author") == details.get("author")
+    added = []
+    for ln in (body.get("lines") or []) if same else []:
+        times = [x.get("start_s") for x in ls]
+        if ln.get("start_s") is None or any(x is not None and abs(x - ln["start_s"]) <= 1 for x in times):
+            continue
+        i = sets.place(times, ln["start_s"])
+        ls.insert(i, ln)
+        if isinstance(hits, list) and len(hits) == len(ls) - 1:
+            hits.insert(i, None)
+        added.append(ln)
+    named = any(not ln.get("is_id") and ln.get("artist") and ln.get("title") for ln in added)
+    with lib:
+        lib.execute("UPDATE set_candidates SET reread = NULL, lines = ?, checked = ?, details = ?,"
+                    " checked_at = CASE WHEN ? THEN NULL ELSE checked_at END WHERE video_id = ?",
+                    (json.dumps(ls), json.dumps(hits) if hits is not None else None,
+                     json.dumps({**details, **({"reader": now["reader"]} if now.get("reader") else {})}), named, video_id))
+        if added:                                           # its audio downloaded again if that's what its new gaps need
+            lib.execute("UPDATE shazam_sets SET tried_at = NULL WHERE key = ?", (video_id,))
+    db.log_event(lib, "set_reread", video_id=video_id, added=[ln.get("raw") for ln in added])
+    return len(added)
+
+
 def do(item: dict, proxy: str | None = None) -> dict:
     """Carry out a claimed item: the body to send back."""
     if item["kind"] == "search":
@@ -560,6 +619,8 @@ def do(item: dict, proxy: str | None = None) -> dict:
 def receive(lib, item: dict, body: dict) -> None:
     if item["kind"] == "search":
         receive_search(lib, item["query"], body.get("entries") or [])
+    elif item.get("again"):
+        receive_reread(lib, item["video_id"], body)
     else:
         receive_read(lib, item["video_id"], body)
 

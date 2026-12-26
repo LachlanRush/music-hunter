@@ -104,6 +104,12 @@ async def lifespan(app):
     set_suggest.recheck_unreleased(conn)            # #107: songs marked unreleased looked for too (once)
     set_suggest.recheck_missed(conn)                # #102: near names ("Backward Step"): missed songs looked for again (once)
     set_suggest.search_text_skipped(conn)           # #120: sets judged on their text alone: their songs searched (once)
+    try:
+        set_suggest.reread_old(conn)                # #132: tracklists an older parser read, for lines it missed (once)
+        if any(shazam.redecide(conn).values()):     # #132: Shazam's earlier answers judged by the new rules (once)
+            shazam.run_plan()
+    except Exception as e:  # noqa: BLE001 — never block start-up
+        db.log_event(conn, "shazam_redecide_failed", error=str(e)[:200])
     worker.start_if_needed()
 
     def resume_sessions():

@@ -371,3 +371,38 @@ def test_sets_fitting_a_folder_searched_before_find_sets_starts(lib, monkeypatch
     assert set_suggest.suggestions(lib, FOLDER["id"])["items"] == []          # not listed: Find sets not started
     got = djsets.folder_sets(lib, liked)
     assert [s.key for s in got] == ["notstart001"] and len(got[0].songs) == 9
+
+
+def test_old_tracklists_read_again_for_missing_lines(lib):
+    """Thread #132: a suggestion read by the older parser gets the lines it was missing; what was found stays."""
+    setup_mine(lib)
+    ls = lines(("X CLUB.", "At Night"), ("A1", "T1"), ("B1", "T2"), ("C1", "T3"), ("D1", "T4"), ("E1", "T5"),
+               ("F1", "T6"), ("G1", "T7"), ("H1", "T8"))
+    for vid in ("oldread0001", "newread0001"):
+        with lib:
+            lib.execute("INSERT INTO set_candidates (video_id, title, state) VALUES (?, ?, 'claimed')", (vid, vid))
+        set_suggest.receive_read(lib, vid, {"title": vid, "duration": 900, "source": "comment",
+                                            "details": {"author": "@a"}, "lines": ls})
+        with lib:
+            lib.execute("UPDATE set_candidates SET checked = ?, found = 9, checked_at = datetime('now') WHERE video_id = ?",
+                        (json.dumps([{"v": f"v{i}", "a": x["artist"], "t": x["title"]} for i, x in enumerate(ls)]), vid))
+    with lib:
+        lib.execute("UPDATE set_candidates SET read_at = '2026-12-16 02:00:00' WHERE video_id = 'oldread0001'")
+    assert set_suggest.reread_old(lib) == 1 and set_suggest.reread_old(lib) == 0
+    assert set_suggest.waiting(lib)
+    item = set_suggest.claim(lib)
+    assert item["again"] and item["video_id"] == "oldread0001"
+    row = lambda: lib.execute("SELECT * FROM set_candidates WHERE video_id = 'oldread0001'").fetchone()   # noqa: E731
+    set_suggest.receive(lib, item, {"error": "not a bot", "retry": True})                  # refused: later
+    assert row()["reread"] == 1 and row()["state"] == "read"
+    item = set_suggest.claim(lib)
+    extra = {"start_s": 90.0, "raw": "1:30 - unreleased- The Trip", "artist": "The Trip", "title": "", "is_id": True}
+    song_ = {"start_s": 150.0, "raw": "2:30 New- Song", "artist": "New", "title": "Song", "is_id": False}
+    set_suggest.receive(lib, item, {"source": "comment", "details": {"author": "@a", "reader": 2},
+                                    "lines": [ls[0], ls[1], extra, ls[2], song_, *ls[3:]]})
+    r = row()
+    got, hits = json.loads(r["lines"]), json.loads(r["checked"])
+    assert [x["start_s"] for x in got][:5] == [0, 60, 90, 120, 150] and len(got) == len(hits) == 11
+    assert hits[2] is None and hits[4] is None and hits[3]["t"] == "T2"
+    assert r["checked_at"] is None and r["reread"] is None and r["found"] == 9            # the new song is looked for
+    assert set_suggest.claim(lib) is None or not set_suggest.claim(lib).get("again")

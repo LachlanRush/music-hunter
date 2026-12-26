@@ -219,6 +219,12 @@ def from_chapters(chapters: list[dict]) -> list[Line]:
     return out
 
 
+# Which version of the line parser read a tracklist (kept with it): sets read by an older one are read again once, for
+# lines it couldn't read. 2: 2026-12-19, "13:45 - unreleased- The Trip" (found missing 2026-12-24, thread #132: without
+# it, the song before looked twice as long, and Shazam listened in the wrong places).
+READER = 2
+
+
 def choose(info: dict) -> tuple[str | None, list[Line], dict]:
     """The best tracklist in a set's metadata (yt-dlp info with comments): (source, lines, details)."""
     found = []
@@ -248,7 +254,7 @@ def choose(info: dict) -> tuple[str | None, list[Line], dict]:
         return None, [], {}
     src, lines, details = pick
     filled = fill_gaps(lines, info)
-    return src, lines, {**details, "gaps_checked": True, **({"filled": filled} if filled else {})}
+    return src, lines, {**details, "gaps_checked": True, "reader": READER, **({"filled": filled} if filled else {})}
 
 
 def _named_elsewhere(info: dict) -> list[tuple[Line, int]]:
@@ -298,6 +304,20 @@ def fill_gaps(lines: list[Line], info: dict) -> int:
                         {**extra, "filled_from": gap.raw})
         filled += 1
     return filled
+
+
+def missing_lines(have: list[float], source: str | None, details: dict, info: dict) -> list[Line]:
+    """Lines of a stored tracklist that the parser of its time couldn't read: those today's reading of the same source
+    (for a comment, the same author's) has at a time the stored one doesn't. `have`: the stored lines' times."""
+    src, fresh, now = choose(info)
+    if src != source or now.get("author") != details.get("author"):
+        return []                                  # (another tracklist would win now: this one is left as it is)
+    return [ln for ln in fresh if ln.start_s is not None and all(abs(ln.start_s - x) > 1 for x in have)]
+
+
+def place(times: list[float | None], at: float) -> int:
+    """Where a line at `at` belongs among lines with these times (None: untimed): before the first later one."""
+    return next((i for i, x in enumerate(times) if x is not None and x > at), len(times))
 
 
 # --- metadata -------------------------------------------------------------------------------
@@ -671,6 +691,9 @@ def run(conn: sqlite3.Connection, playlist_id: int, progress=None, pasted: str |
         ln = parse_line(r["raw"])
         if ln is not None and ln.is_id and not r["shazam"]:   # (a line Shazam named keeps its name, §20.17)
             _line(conn, playlist_id, r["position"], "id", None)
+            with conn:                             # (not "Bryson Hill" by "Unreleased")
+                conn.execute("UPDATE set_lines SET artist = ?, title = ? WHERE playlist_id = ? AND position = ?",
+                             (ln.artist or None, ln.title or None, playlist_id, r["position"]))
         elif again or (r["reason"] or "").startswith("search failed"):
             _line(conn, playlist_id, r["position"], "pending", None)
     pending = [dict(r) for r in conn.execute("SELECT * FROM set_lines WHERE playlist_id = ? AND status = 'pending'"
@@ -769,19 +792,26 @@ def run(conn: sqlite3.Connection, playlist_id: int, progress=None, pasted: str |
     songs(total, "Done")
     from . import shazam
     shazam.run_plan()                              # its gaps, for Shazam (§20.17)
+    # A line Shazam named while this ran (its match doesn't queue a job then): looked for in a run of its own
+    worked = {ln["position"] for ln in pending}
+    if any(r[0] not in worked for r in conn.execute("SELECT position FROM set_lines WHERE playlist_id = ?"
+                                                    " AND status = 'pending'", (playlist_id,)).fetchall()):
+        from . import jobs
+        jobs.enqueue(conn, "set", playlist_id)
     return out
 
 
 def _needs_gap_fill(conn: sqlite3.Connection, playlist_id: int, s: dict) -> bool:
-    """A set whose tracklist was read before gaps were filled from other comments (thread #107), with timed gaps."""
-    if s["tracklist"] in (None, "none", "pasted") or json.loads(s["info"] or "{}").get("gaps_checked"):
+    """A set whose tracklist was read by an older parser (READER), or before gaps were filled from other comments
+    (thread #107)."""
+    if s["tracklist"] in (None, "none", "pasted"):
         return False
-    return conn.execute("SELECT 1 FROM set_lines WHERE playlist_id = ? AND status = 'id' AND start_s IS NOT NULL",
-                        (playlist_id,)).fetchone() is not None
+    return json.loads(s["info"] or "{}").get("reader", 1) < READER
 
 
 def refill_gaps(conn: sqlite3.Connection, playlist_id: int, s: dict) -> int:
-    """Read the set's comments again and name its gaps from them (fill_gaps); filled lines are then looked for."""
+    """Read the set's metadata again: name its gaps from other comments (fill_gaps) and add the lines an older parser
+    couldn't read (missing_lines); both are then looked for."""
     try:
         meta = read_info(s["source"], s["url"], comments=True)
     except Exception as e:  # noqa: BLE001 — not readable now: tried again on the next run
@@ -789,8 +819,13 @@ def refill_gaps(conn: sqlite3.Connection, playlist_id: int, s: dict) -> int:
         return 0
     rows = [dict(r) for r in conn.execute("SELECT * FROM set_lines WHERE playlist_id = ? ORDER BY position",
                                           (playlist_id,))]
-    lines = [Line(r["start_s"] if not r["estimated"] else None, r["raw"], r["artist"] or "", r["title"] or "",
-                  r["status"] == "id") for r in rows]
+    lines = []
+    for r in rows:
+        ln = parse_line(r["raw"]) if r["status"] == "not_found" and not r["shazam"] else None
+        if ln is not None and ln.is_id:            # (looked for as a song by an older parser: "Unreleased" - "Bryson Hill")
+            r.update(status="id", artist=ln.artist, title=ln.title)
+        lines.append(Line(r["start_s"] if not r["estimated"] else None, r["raw"], r["artist"] or "", r["title"] or "",
+                          r["status"] == "id"))
     filled = fill_gaps(lines, meta)
     with conn:
         for r, ln in zip(rows, lines):
@@ -798,9 +833,22 @@ def refill_gaps(conn: sqlite3.Connection, playlist_id: int, s: dict) -> int:
                 conn.execute("UPDATE set_lines SET raw = ?, artist = ?, title = ?, status = 'pending', reason = NULL,"
                              " track_id = NULL, suggestion = NULL WHERE playlist_id = ? AND position = ?",
                              (ln.raw, ln.artist, ln.title, playlist_id, r["position"]))
-        info = {**json.loads(s["info"] or "{}"), "gaps_checked": True, **({"filled": filled} if filled else {})}
+        old = json.loads(s["info"] or "{}")
+        times = [r["start_s"] if not r["estimated"] else None for r in rows]
+        added = missing_lines([x for x in times if x is not None], s["tracklist"], old, meta)
+        for ln in added:
+            i = place(times, ln.start_s)
+            times.insert(i, ln.start_s)            # the lines after it move down one (through negatives: positions are unique)
+            conn.execute("UPDATE set_lines SET position = -position - 1 WHERE playlist_id = ? AND position >= ?",
+                         (playlist_id, i))
+            conn.execute("UPDATE set_lines SET position = -position WHERE playlist_id = ? AND position < 0", (playlist_id,))
+            conn.execute("INSERT INTO set_lines (playlist_id, position, start_s, raw, artist, title, status)"
+                         " VALUES (?, ?, ?, ?, ?, ?, ?)", (playlist_id, i, ln.start_s, ln.raw, ln.artist or None,
+                                                           ln.title or None, "id" if ln.is_id else "pending"))
+        info = {**old, "gaps_checked": True, "reader": READER, "lines": len(times), **({"filled": filled} if filled else {})}
         conn.execute("UPDATE sets SET info = ? WHERE playlist_id = ?", (json.dumps(info), playlist_id))
-    db.log_event(conn, "set_gaps_filled", playlist_id=playlist_id, filled=filled)
+    db.log_event(conn, "set_gaps_filled", playlist_id=playlist_id, filled=filled,
+                 added=[ln.raw for ln in added])
     return filled
 
 
@@ -820,7 +868,8 @@ def requeue_new_finds(conn: sqlite3.Connection) -> list[int]:
         queued.append(pid)
     if queued:
         db.log_event(conn, "set_white_labels_requeued", playlists=queued)
-    # Sets read before gaps were named from other comments (thread #107): their job reads the comments again (once)
+    # Sets read by an older parser (thread #132), or before gaps were named from other comments (#107): their job reads
+    # the tracklist again (once)
     gapped = []
     for r in conn.execute("SELECT * FROM sets").fetchall():
         pid = r["playlist_id"]

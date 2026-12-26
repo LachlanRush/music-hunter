@@ -17,10 +17,12 @@ unofficial client of Shazam's own recognition (free, no key; may break if Shazam
 - **Recognition**: on the PC worker (`/api/worker/shazam/…`), one request every `request_gap_s` at most
   `requests_per_day`; Shazam answers 429 to bursts (2026-12-22: after ~13 requests a few seconds apart, for ~10 min),
   so a 429 pauses it (`blocked_pause_minutes`). The middle clip first; a gap stops once a song has `min_agree` clips,
-  or after two clips with nothing.
+  or after two clips with nothing (not in a stretch longer than a song). Clips that named songs without settling the gap
+  get follow-ups `follow_s` either side of them (thread #132: Shazam called 10:55 of Bryson Hill – I Want You "De
+  Barrio"), cut by the Pi from the set's audio, or by the PC while it has a downloaded set.
 - **A match**: the song most clips agree on, with at least `min_agree` clips (counted across checks, so one clip now
-  and one next month add up), or one clip when only one fits the stretch or when it confirms the line's own text. A
-  match that is the song played just before or after (a mix running into the clip) doesn't count. The song is then
+  and one next month add up), or one clip when it confirms the line's own text, or is by the artist of a line
+  with no title ("Unreleased - Bryson Hill"). A match that is the song played just before or after (a mix running into the clip) doesn't count. The song is then
   looked for on YouTube Music (as a tracklist line is: sets.find_song); found, it counts as found: in a suggestion it
   raises the share on YouTube Music and feeds Liked songs' Find music (djsets.py); in a saved set it is downloaded and
   checked by sound like any other song. A match not on YouTube Music is looked for again each `recheck_days`.
@@ -65,6 +67,39 @@ def clip_starts(at: float, end: float, n: int | None = None) -> list[float]:
     starts = [round(lo + step * (j + 0.5) - clip / 2, 1) for j in range(k)]
     mid = len(starts) // 2
     return [starts[mid]] + starts[:mid] + starts[mid + 1:]
+
+
+def line_artist(raw: str | None) -> str | None:
+    """The artist a line names when it names no title ("9:25 - Unreleased - Bryson Hill", "Clouds - ID"): a clip heard
+    as a song by them is taken on its own (thread #132)."""
+    from .sets import _is_unknown, parse_line
+
+    p = parse_line(raw or "")
+    if p is None or not p.is_id:
+        return None
+    return next((x for x in (p.artist, p.title) if x and not _is_unknown(x)), None)
+
+
+def is_long(at: float, end: float | None) -> bool:
+    """A stretch longer than a song: its clips may be in different songs, so all are heard, not only two."""
+    return bool(end) and end - at > CONFIG["sets"]["default_song_s"]
+
+
+def follow_starts(at: float, end: float, answers: list[dict], near: list, heard: list[float]) -> list[float]:
+    """Where to listen next when the clips don't settle a gap: `follow_s` before and after each clip that named a song
+    (not one of the songs either side), inside the stretch, at most `follow_max` beyond the gap's first clips. A song
+    clipped once is heard again close by; a clip Shazam got wrong often has the right song next to it (thread #132,
+    2026-12-24)."""
+    step, clip = CFG.get("follow_s", 25), CFG.get("clip_s", 12)
+    left = CFG.get("clips", 3) + CFG.get("follow_max", 4) - len(set(heard))
+    sides, out = _sides(near), []
+    for m in answers:
+        if not m.get("t") or m.get("f") or _is_side(m, sides):
+            continue
+        for st in (round(m["start"] - step, 1), round(m["start"] + step, 1)):
+            if at <= st <= end - clip and all(abs(st - x) >= clip / 2 for x in [*heard, *out]):
+                out.append(st)
+    return out[:max(0, left)]
 
 
 def _folder(key: str) -> Path:
@@ -114,7 +149,7 @@ def _near(names_: list[tuple[str, str] | None], i: int) -> list[list[str]]:
 
 
 def saved_gaps(lib, playlist_id: int) -> list[dict]:
-    """A saved set's gaps: {at, end_s, raw, near}."""
+    """A saved set's gaps: {at, end_s, raw, near, text}."""
     from .sets import NOT_ON_YTM
 
     s = lib.execute("SELECT duration_s FROM sets WHERE playlist_id = ?", (playlist_id,)).fetchone()
@@ -134,6 +169,12 @@ def saved_gaps(lib, playlist_id: int) -> list[dict]:
         out.append({"at": int(starts[i]), "end_s": ends[i], "raw": r["raw"], "near": _near(known, i),
                     "text": [r["artist"], r["title"]] if r["artist"] and r["title"] else None})
     return out
+
+
+def _pending(lib, playlist_id: int) -> set[int]:
+    """The times of a saved set's lines its job is still looking for: gaps there are kept until it's done."""
+    return {int(r[0]) for r in lib.execute("SELECT start_s FROM set_lines WHERE playlist_id = ? AND status = 'pending'"
+                                           " AND start_s IS NOT NULL AND estimated = 0", (playlist_id,))}
 
 
 def candidate_gaps(r) -> list[dict]:
@@ -164,7 +205,7 @@ def targets(lib) -> list[dict]:
     out = []
     for r in lib.execute("SELECT s.playlist_id, s.key, s.track_id FROM sets s ORDER BY s.playlist_id DESC"):
         out.append({"key": r["key"], "playlist_id": r["playlist_id"], "audio": set_suggest._preview_file(lib, r["track_id"]),
-                    "gaps": saved_gaps(lib, r["playlist_id"])})
+                    "gaps": saved_gaps(lib, r["playlist_id"]), "pending": _pending(lib, r["playlist_id"])})
     saved = {t["key"] for t in out}
     ks = [set_suggest.known(lib, f) for (f,) in lib.execute("SELECT id FROM folders WHERE tab = 'sets' ORDER BY id")]
     ranked = []
@@ -224,7 +265,16 @@ def plan(lib) -> dict:
         have = {r["at"]: dict(r) for r in lib.execute("SELECT * FROM shazam_gaps WHERE key = ?", (t["key"],))}
         with lib:
             for g in gaps:
-                if g["at"] in have:
+                old = have.get(g["at"])
+                if old and old["state"] == "claimed":
+                    continue                           # (being heard now: brought up to date on the next pass)
+                if old and old["state"] != "matched" and old["end_s"] and abs(old["end_s"] - g["end_s"]) > 5:
+                    # Its stretch changed (a line added after it, thread #132): the clips no longer fit it
+                    _drop_clips(json.loads(old["clips"] or "[]"))
+                    lib.execute("UPDATE shazam_gaps SET state = 'new', clips = NULL, matches = NULL WHERE key = ?"
+                                " AND at = ?", (t["key"], g["at"]))
+                    lib.execute("UPDATE shazam_sets SET tried_at = NULL WHERE key = ?", (t["key"],))
+                if old:
                     lib.execute("UPDATE shazam_gaps SET end_s = ?, near = ?, text = ?, raw = ?, rank = ? WHERE key = ?"
                                 " AND at = ?", (g["end_s"], json.dumps(g["near"]), json.dumps(g["text"]), g["raw"],
                                                 rank, t["key"], g["at"]))
@@ -232,7 +282,7 @@ def plan(lib) -> dict:
                     lib.execute("INSERT INTO shazam_gaps (key, at, end_s, raw, near, text, state, rank) VALUES"
                                 " (?, ?, ?, ?, ?, ?, 'new', ?)", (t["key"], g["at"], g["end_s"], g["raw"],
                                                                   json.dumps(g["near"]), json.dumps(g["text"]), rank))
-            ats = {g["at"] for g in gaps}
+            ats = {g["at"] for g in gaps} | t.get("pending", set())
             for at, row in have.items():               # no longer a gap (found by its text since): its clips go
                 if at not in ats and row["state"] != "matched":
                     _drop_clips(json.loads(row["clips"] or "[]"))
@@ -252,21 +302,35 @@ def plan(lib) -> dict:
             src = resolve(t["audio"])
             for g in new:
                 priority.yield_to_player()             # (ffmpeg on the Pi: the player first)
+                kept = json.loads(g["clips"] or "[]")
+                answers = json.loads(g["matches"] or "[]")
+                # Clips and answers already: only the follow-ups round what was heard (follow_starts)
+                starts = follow_starts(g["at"], g["end_s"], answers, json.loads(g["near"] or "[]"),
+                                       [c["start"] for c in kept]) if kept else clip_starts(g["at"], g["end_s"])
+                if not starts:
+                    with lib:
+                        lib.execute("UPDATE shazam_gaps SET state = 'unmatched' WHERE key = ? AND at = ?",
+                                    (t["key"], g["at"]))
+                    continue
                 clips = []
                 try:
-                    for st in clip_starts(g["at"], g["end_s"]):
+                    for st in starts:
                         f = _clip_file(t["key"], g["at"], st)
                         cut(src, st, f)
-                        clips.append({"start": st, "file": relative(f)})
+                        clips.append({"start": st, "file": relative(f), **({"f": 1, "new": 1} if kept else {})})
                 except (subprocess.SubprocessError, OSError) as e:
                     db.log_event(lib, "shazam_cut_failed", key=t["key"], at=g["at"], error=str(e)[:200])
                     _drop_clips(clips)
                     break
                 with lib:
                     lib.execute("UPDATE shazam_gaps SET clips = ?, state = 'ready' WHERE key = ? AND at = ?",
-                                (json.dumps(clips), t["key"], g["at"]))
+                                (json.dumps(kept + clips), t["key"], g["at"]))
                 counts["cut"] += 1
-        elif t.get("candidate") and t["key"] in wanted and not t.get("preview_failed"):
+            continue
+        with lib:                                      # its audio went before the follow-ups were cut: next month
+            lib.execute("UPDATE shazam_gaps SET state = 'unmatched' WHERE key = ? AND state = 'new'"
+                        " AND clips IS NOT NULL", (t["key"],))
+        if t.get("candidate") and t["key"] in wanted and not t.get("preview_failed"):
             continue                                   # its preview is on its way: clipped from that, not downloaded
         else:
             was = lib.execute("SELECT state FROM shazam_sets WHERE key = ?", (t["key"],)).fetchone()
@@ -404,8 +468,9 @@ def claim(lib) -> dict | None:
             lib.execute("UPDATE shazam_gaps SET state = 'claimed', claimed_at = ? WHERE key = ? AND state = 'ready'",
                         (_now(), key))
         return {"kind": "recognise", "key": key, "max_requests": left, "gaps": [
-            {**_about(g), "clips": [{"start": c["start"], "url": "/api/worker/shazam/clip?file=" + quote(c["file"])}
-                                    for c in json.loads(g["clips"] or "[]")]} for g in gaps]}
+            {**_about(g), "clips": [{"start": c["start"], "f": c.get("f"),
+                                     "url": "/api/worker/shazam/clip?file=" + quote(c["file"])}
+                                    for c in _to_hear(g)]} for g in gaps]}
     if _day_count(lib, "downloads") >= CFG.get("sets_per_day", 20):
         return None
     s = lib.execute("SELECT key FROM shazam_sets WHERE state = 'queued' ORDER BY rank, key LIMIT 1").fetchone()
@@ -424,10 +489,72 @@ def claim(lib) -> dict | None:
             "gaps": [{**_about(g), "starts": clip_starts(g["at"], g["end_s"])} for g in gaps]}
 
 
+def _to_hear(g: dict) -> list[dict]:
+    """A gap's clips to hear: those not heard yet ("new": follow-ups), else all of them (the monthly check)."""
+    clips = json.loads(g["clips"] or "[]")
+    return [c for c in clips if c.get("new")] or clips
+
+
 def _about(g: dict) -> dict:
-    """What the worker needs to know to stop early: the songs either side, the line's own text, earlier answers."""
-    return {"at": g["at"], "near": json.loads(g["near"] or "[]"), "text": json.loads(g["text"] or "null"),
+    """What the worker needs to know to stop early: its stretch, the songs either side, the line's own text (or only
+    its artist), earlier answers."""
+    return {"at": g["at"], "end_s": g["end_s"], "artist": line_artist(g["raw"]), "near": json.loads(g["near"] or "[]"), "text": json.loads(g["text"] or "null"),
             "before": [m for m in json.loads(g["matches"] or "[]") if m.get("t")]}
+
+
+def _next_check() -> str:
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(time.time() + CFG.get("recheck_days", 30) * 86400))
+
+
+def _audio(lib, key: str) -> str | None:
+    """A set's audio file if it's here: a saved set's, or a suggestion's preview."""
+    from . import set_suggest
+
+    r = lib.execute("SELECT track_id FROM sets WHERE key = ? UNION ALL SELECT preview_track_id FROM set_candidates"
+                    " WHERE video_id = ? AND preview_track_id IS NOT NULL LIMIT 1", (key, key)).fetchone()
+    return set_suggest._preview_file(lib, r[0]) if r and r[0] else None
+
+
+def redecide(lib) -> dict:
+    """Once (thread #132, 2026-12-26): gaps heard before the line's artist counted, all clips of a long stretch were
+    heard and follow-ups were cut are judged again from what Shazam already answered. Settled ones are matched now;
+    those with clips never heard, or worth a follow-up with their audio here, are heard next."""
+    if not enabled() or db.get_setting(lib, "shazam_redecided"):
+        return {}
+    n = {"matched": 0, "again": 0}
+    for row in [dict(r) for r in lib.execute("SELECT * FROM shazam_gaps WHERE state = 'unmatched'")]:
+        answers, near = json.loads(row["matches"] or "[]"), json.loads(row["near"] or "[]")
+        clips = json.loads(row["clips"] or "[]")
+        result = decide(answers, near, json.loads(row["text"] or "null"), line_artist(row["raw"]))
+        if result:
+            _drop_clips(clips)
+            with lib:
+                lib.execute("UPDATE shazam_gaps SET state = 'matched', result = ?, clips = NULL, yt = NULL, yt_at = NULL"
+                            " WHERE key = ? AND at = ?", (json.dumps(result), row["key"], row["at"]))
+            db.log_event(lib, "shazam_matched", key=row["key"], at=row["at"], artist=result["a"], title=result["t"],
+                         clips=result["n"], line=row["raw"])
+            n["matched"] += 1
+            continue
+        if not clips or not row["end_s"]:
+            continue
+        heard = {a["start"] for a in answers}
+        unheard = [c for c in clips if c["start"] not in heard]
+        if unheard and is_long(row["at"], row["end_s"]):
+            for c in unheard:
+                c["new"] = 1
+            state = "ready"
+        elif _audio(lib, row["key"]) and follow_starts(row["at"], row["end_s"], answers, near,
+                                                       [c["start"] for c in clips]):
+            state = "new"
+        else:
+            continue
+        with lib:
+            lib.execute("UPDATE shazam_gaps SET state = ?, clips = ? WHERE key = ? AND at = ?",
+                        (state, json.dumps(clips), row["key"], row["at"]))
+        n["again"] += 1
+    db.set_setting(lib, "shazam_redecided", True, log=False)
+    db.log_event(lib, "shazam_redecided", **n)
+    return n
 
 
 def clip_ok(rel: str) -> Path | None:
@@ -458,7 +585,7 @@ def receive(lib, item: dict, body: dict) -> dict:
     with lib:                                          # clips gone from the Pi: cut (or downloaded) again
         for at in body.get("missing") or []:
             lib.execute("UPDATE shazam_gaps SET state = 'new', clips = NULL WHERE key = ? AND at = ?", (key, at))
-    matched, heard = 0, 0
+    matched, heard, follow, said = 0, 0, False, []
     for g in body.get("gaps") or []:
         row = lib.execute("SELECT * FROM shazam_gaps WHERE key = ? AND at = ?", (key, g["at"])).fetchone()
         if row is None:
@@ -469,11 +596,17 @@ def receive(lib, item: dict, body: dict) -> dict:
             f = _clip_file(key, row["at"], c["start"])
             f.parent.mkdir(parents=True, exist_ok=True)
             f.write_bytes(base64.b64decode(c["data"]))
-            clips = [x for x in clips if x["start"] != c["start"]] + [{"start": c["start"], "file": relative(f)}]
+            clips = [x for x in clips if x["start"] != c["start"]] + [
+                {"start": c["start"], "file": relative(f), **({"f": 1} if c.get("f") else {})}]
         tries = g.get("tries") or []
+        now = {t["start"] for t in tries}
+        for c in clips:
+            if c["start"] in now:
+                c.pop("new", None)
+        second = {c["start"] for c in clips if c.get("f")}
         heard += len(tries)
         answers = json.loads(row["matches"] or "[]") + [
-            {"start": t["start"], "at": _now(), **({x: t["match"].get(x) for x in ("k", "a", "t", "isrc", "offset", "skew")}
+            {"start": t["start"], "at": _now(), **({"f": 1} if t["start"] in second else {}), **({x: t["match"].get(x) for x in ("k", "a", "t", "isrc", "offset", "skew")}
                                                    if t.get("match") else {})} for t in tries]
         if not tries:                                  # (not heard: the day's requests ran out, or Shazam paused us)
             state = "ready" if clips else "new"
@@ -481,7 +614,10 @@ def receive(lib, item: dict, body: dict) -> dict:
                 lib.execute("UPDATE shazam_gaps SET state = ?, clips = ? WHERE key = ? AND at = ?",
                             (state, json.dumps(clips) if clips else None, key, row["at"]))
             continue
-        result = decide(answers, json.loads(row["near"] or "[]"), json.loads(row["text"] or "null"))
+        said += [[row["at"], t["start"], f"{t['match'].get('a')} – {t['match'].get('t')}" if t.get("match") else None]
+                 for t in tries]
+        near = json.loads(row["near"] or "[]")
+        result = decide(answers, near, json.loads(row["text"] or "null"), line_artist(row["raw"]))
         if result:
             _drop_clips(clips)
             with lib:
@@ -492,18 +628,25 @@ def receive(lib, item: dict, body: dict) -> dict:
             db.log_event(lib, "shazam_matched", key=key, at=row["at"], artist=result["a"], title=result["t"],
                          clips=result["n"], line=row["raw"])
         else:
-            nxt = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(time.time() + CFG.get("recheck_days", 30) * 86400))
+            nxt = _next_check()
+            # Something was heard but not settled, and the set's audio is here: more clips close by (plan cuts them)
+            more = item.get("kind") == "recognise" and bool(clips) and _audio(lib, key) is not None and bool(
+                follow_starts(row["at"], row["end_s"], answers, near, [c["start"] for c in clips]))
+            follow = follow or more
             with lib:
-                lib.execute("UPDATE shazam_gaps SET state = 'unmatched', matches = ?, clips = ?, tries = tries + 1,"
+                lib.execute("UPDATE shazam_gaps SET state = ?, matches = ?, clips = ?, tries = tries + 1,"
                             " tried_at = ?, next_at = ? WHERE key = ? AND at = ?",
-                            (json.dumps(answers), json.dumps(clips) if clips else None, _now(), nxt, key, row["at"]))
+                            ("new" if more else "unmatched", json.dumps(answers), json.dumps(clips) if clips else None,
+                             _now(), nxt, key, row["at"]))
     with lib:                                          # gaps the worker didn't get to: ready (or new) again
         lib.execute("UPDATE shazam_gaps SET state = CASE WHEN clips IS NULL THEN 'new' ELSE 'ready' END"
                     " WHERE key = ? AND state = 'claimed'", (key,))
     db.log_event(lib, "shazam_heard", key=key, what=item.get("kind"), clips=heard, matched=matched,
-                 requests=body.get("requests"), blocked=bool(body.get("blocked")))
+                 requests=body.get("requests"), blocked=bool(body.get("blocked")), said=said)
     if matched:
         apply_soon()
+    if follow:
+        run_plan()
     return {"matched": matched}
 
 
@@ -520,46 +663,50 @@ def _consistent(a: dict, b: dict) -> bool:
         a, b = b, a
     gap, moved = b["start"] - a["start"], b["offset"] - a["offset"]
     slack = CFG.get("offset_slack_s", 3)
+    # A follow-up is close by, so the song must really have moved on: a loop two songs share stays put (thread #132)
+    if (a.get("f") or b.get("f")) and gap <= 2 * CFG.get("follow_s", 25) and moved < 0.5 * gap:
+        return False
     skews = [x["skew"] for x in (a, b) if isinstance(x.get("skew"), (int, float))]
     if len(skews) == 2 and abs(skews[0] - skews[1]) > CFG.get("skew_slack", 0.03):
         return False
     return -slack <= moved <= (1 + CFG.get("max_rate_change", 0.3)) * gap + slack
 
 
-def decide(answers: list[dict], near: list, text: list | None) -> dict | None:
+def _sides(near: list) -> list:
+    return [x for x in (names.song(a or "", t or "") for a, t in near) if x.artists and x.title]
+
+
+def _is_side(m: dict, sides: list) -> bool:
+    s = names.song(m.get("a") or "", m["t"])
+    return any(s.same_song(x) or s.near_song(x) for x in sides)
+
+
+def decide(answers: list[dict], near: list, text: list | None, artist: str | None = None) -> dict | None:
     """The song the clips agree on, or None: `min_agree` clips heard as the same song at consistent places in it, or one
-    clip when the line's own text names that song. Matches that are the songs either side (a mix running into the
-    clip) don't count."""
-    need = CFG.get("min_agree", 2)
-    sides = [x for x in (names.song(a or "", t or "") for a, t in near) if x.artists and x.title]
+    clip when the line's own text names that song, or names only an artist (`artist`, line_artist) and the song is
+    theirs. The song the line speaks for wins, then the one most clips agree on. Matches that are the songs either side
+    (a mix running into the clip) don't count."""
+    need, sides = CFG.get("min_agree", 2), _sides(near)
+    line = [x for x in (names.song(a or "", t or "") for a, t in
+                        ([(text[0], text[1]), (text[1], text[0])] if text else [])) if x.artists and x.title]
+    theirs = names.split_artists(artist or "")
     tally: dict[str, list[dict]] = {}
     for m in answers:
-        if not m.get("t"):
-            continue
-        s = names.song(m.get("a") or "", m["t"])
-        if any(s.same_song(x) or s.near_song(x) for x in sides):
-            continue
-        tally.setdefault(m.get("k") or f"{names.fold(m.get('a') or '')}|{s.title}", []).append(m)
+        if m.get("t") and not _is_side(m, sides):
+            s = names.song(m.get("a") or "", m["t"])
+            tally.setdefault(m.get("k") or f"{names.fold(m.get('a') or '')}|{s.title}", []).append(m)
     best = None
     for ms in tally.values():
         # the most clips that agree with one of them (clips at the same place in the set, from a later check, too)
-        for m in ms:
-            group = [x for x in ms if x is m or x["start"] == m["start"] or _consistent(m, x)]
-            n = len({x["start"] for x in group})
-            if best is None or n > best[0]:
-                best = (n, ms[-1])
+        n = max(len({x["start"] for x in ms if x is m or x["start"] == m["start"] or _consistent(m, x)}) for m in ms)
+        s = names.song(ms[-1].get("a") or "", ms[-1]["t"])
+        says_so = any(s.same_song(x) or s.near_song(x) for x in line) or bool(theirs & s.artists)
+        if (n >= need or says_so) and (best is None or (says_so, n) > best[0]):
+            best = ((says_so, n), ms[-1])
     if best is None:
         return None
-    n, m = best
-    s = names.song(m.get("a") or "", m["t"])
-    says_so = False
-    for a, t in ([(text[0], text[1]), (text[1], text[0])] if text else []):
-        x = names.song(a or "", t or "")
-        if x.artists and x.title and (s.same_song(x) or s.near_song(x)):
-            says_so = True
-    if n >= need or says_so:
-        return {"k": m.get("k"), "a": m.get("a"), "t": m["t"], "isrc": m.get("isrc"), "n": n}
-    return None
+    (_, n), m = best
+    return {"k": m.get("k"), "a": m.get("a"), "t": m["t"], "isrc": m.get("isrc"), "n": n}
 
 
 # --- applying a match ---------------------------------------------------------------------------
@@ -665,9 +812,10 @@ def _write(lib, key: str, at: int, res: dict, hit: dict | None, enqueue: bool = 
             if new or arrived:
                 with lib:
                     lib.execute("UPDATE set_lines SET shazam = ?, artist = ?, title = ?, status = ?, reason = ?,"
-                                " hint = ?, track_id = NULL WHERE playlist_id = ? AND position = ?",
+                                " hint = ?, track_id = NULL WHERE playlist_id = ? AND position = ?"
+                                " AND CAST(start_s AS INTEGER) = ?",
                                 (json.dumps(shz), res.get("a"), res["t"], "pending" if hit else "not_found",
-                                 None if hit else NOT_ON_YTM, json.dumps(hit) if hit else None, pid, ln["position"]))
+                                 None if hit else NOT_ON_YTM, json.dumps(hit) if hit else None, pid, ln["position"], at))
                 changed += 1
                 if hit and enqueue and not lib.execute("SELECT 1 FROM jobs WHERE playlist_id = ? AND state IN"
                                            " ('queued', 'running')", (pid,)).fetchone():
@@ -734,12 +882,17 @@ def _to_wav(src: Path, dest: Path) -> None:
                    check=True, capture_output=True, timeout=120)
 
 
-def listen(gap: dict, clips: list, wav: Path, heard: dict, max_requests: int, hear=None) -> tuple[list[dict], bool]:
-    """One gap's clips through Shazam, in order (middle first): stops once they agree on a song (decide), after two
-    clips with nothing, or when the day's requests run out. clips: [(start, file)]. Returns ([{start, match}], blocked)."""
+def listen(gap: dict, clips: list, wav: Path, heard: dict, max_requests: int, hear=None,
+           more=None) -> tuple[list[dict], bool]:
+    """One gap's clips through Shazam, in order (middle first): stops once they settle on a song (decide), after two
+    clips with nothing (all are heard in a stretch longer than a song), or when the day's requests run out.
+    clips: [(start, file, is it a follow-up)]. `more(start)` cuts another clip, where the set's audio is at hand: then
+    a gap not settled gets its follow-ups straight away (follow_starts). Returns ([{start, match}], blocked)."""
     hear = hear or recognise
-    tries = []
-    for start, file in clips:
+    near, tries, queue = gap.get("near") or [], [], list(clips)
+    long = is_long(gap["at"], gap.get("end_s"))
+    while queue:
+        start, file, second = queue.pop(0)
         if heard["requests"] >= max_requests:
             break
         _to_wav(file, wav)
@@ -748,19 +901,24 @@ def listen(gap: dict, clips: list, wav: Path, heard: dict, max_requests: int, he
             m = hear(wav, start)
         except Blocked:
             return tries, True
-        tries.append({"start": start, "match": m})
-        answers = gap.get("before", []) + [{"start": t["start"], "at": "", **t["match"]} for t in tries if t["match"]]
-        if decide(answers, gap.get("near") or [], gap.get("text")):
+        tries.append({"start": start, "match": m, **({"f": 1} if second else {})})
+        answers = gap.get("before", []) + [{"start": t["start"], "at": "", **({"f": 1} if t.get("f") else {}),
+                                            **t["match"]} for t in tries if t["match"]]
+        if decide(answers, near, gap.get("text"), gap.get("artist")):
             break
-        if len(tries) >= 2 and not any(t["match"] for t in tries):
+        if len(tries) >= 2 and not any(t["match"] for t in tries) and not (long or second):
             break
+        if not queue and more and gap.get("end_s"):
+            starts = [*(c[0] for c in clips), *(t["start"] for t in tries)]
+            queue += [(st, more(st), True) for st in follow_starts(gap["at"], gap["end_s"], answers, near, starts)]
+            more = None                                # (once)
     return tries, False
 
 
 def do(item: dict, fetch, folder: Path, lane: dict | None = None, hear=None) -> dict:
     """Carry out a claimed item on the PC. `fetch(url) -> bytes` gets a clip from the Pi; a set to download comes
-    through `lane` (paced like any download), its clips cut and the audio deleted straight away. Returns the body to
-    send back: per gap what was heard, and (for a download) its clips, which the Pi keeps for later checks."""
+    through `lane` (paced like any download), its clips cut (follow-ups too) and the audio deleted once
+    heard. Returns the body to send back: per gap what was heard, and (for a download) its clips, which the Pi keeps for later checks."""
     from .analysis import HOME, Local, refusal
     from .pool import download
 
@@ -768,7 +926,8 @@ def do(item: dict, fetch, folder: Path, lane: dict | None = None, hear=None) -> 
     folder.mkdir(parents=True, exist_ok=True)
     wav = folder / "clip.wav"
     heard, blocked = {"requests": 0}, False
-    work = []                                          # (gap, [(start, file)], clips to send)
+    work = []                                          # (gap, [(start, file, follow-up)], clips to send)
+    audio = None                                       # a downloaded set's audio, until its gaps are heard
     out_missing = []                                   # gaps whose clips the Pi no longer has
     try:
         if item["kind"] == "recognise":
@@ -781,36 +940,38 @@ def do(item: dict, fetch, folder: Path, lane: dict | None = None, hear=None) -> 
                     except Exception:  # noqa: BLE001 — gone from the Pi: it cuts or downloads them again
                         missing = True
                         break
-                    files.append((c["start"], f))
+                    files.append((c["start"], f, bool(c.get("f"))))
                 if missing:
                     out_missing.append(g["at"])
                     continue
                 work.append((g, files, None))
         else:
             try:
-                file, _ = Local.paced(lane, lambda: download(item["key"], folder,
-                                                             {"proxy": lane["proxy"]} if lane.get("proxy") else None))
+                audio, _ = Local.paced(lane, lambda: download(item["key"], folder,
+                                                              {"proxy": lane["proxy"]} if lane.get("proxy") else None))
             except Exception as e:  # noqa: BLE001 — yt-dlp raises many kinds
                 return {"error": str(e)[:300], "retry": refusal(str(e)) == "blocked", "requests": 0}
-            try:
-                for g in item["gaps"]:
-                    files, sent = [], []
-                    for st in g["starts"]:
-                        f = folder / f"in-{g['at']}-{int(st * 10)}.ogg"
-                        cut(file, st, f)
-                        files.append((st, f))
-                        sent.append({"start": st, "data": base64.b64encode(f.read_bytes()).decode()})
-                    work.append((g, files, sent))
-            finally:
-                file.unlink(missing_ok=True)           # (the set's audio isn't kept: only its clips, on the Pi)
+
+            def clip(g: dict, sent: list, st: float, second: bool = False) -> Path:
+                f = folder / f"in-{g['at']}-{int(st * 10)}.ogg"
+                cut(audio, st, f)
+                sent.append({"start": st, "data": base64.b64encode(f.read_bytes()).decode(),
+                             **({"f": 1} if second else {})})
+                return f
+            for g in item["gaps"]:
+                sent = []
+                work.append((g, [(st, clip(g, sent, st), False) for st in g["starts"]], sent))
         out = []
         for g, files, sent in work:
             tries = []
             if not blocked:
-                tries, blocked = listen(g, files, wav, heard, item["max_requests"], hear)
+                more = (lambda st, g=g, sent=sent: clip(g, sent, st, True)) if audio else None
+                tries, blocked = listen(g, files, wav, heard, item["max_requests"], hear, more)
             out.append({"at": g["at"], "tries": tries, **({"clips": sent} if sent is not None else {})})
         return {"gaps": out, "requests": heard["requests"], "blocked": blocked, "missing": out_missing}
     finally:
+        if audio is not None:
+            audio.unlink(missing_ok=True)              # (the set's audio isn't kept: only its clips, on the Pi)
         wav.unlink(missing_ok=True)
         for f in folder.glob("in-*.ogg"):
             f.unlink(missing_ok=True)
