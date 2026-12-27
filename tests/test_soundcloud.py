@@ -209,6 +209,52 @@ def test_kept_out_of_youtube_only_work(scratch, monkeypatch):
     assert [(s.title, s.video_id) for s in seeds(sess)] == [("Works", None)]
 
 
+def test_a_version_asked_for_by_hand(scratch, monkeypatch):
+    """#158: I Want You's extended version is only on SoundCloud. The song keeps its place and stars; its length, file,
+    rate and bars are the new version's; done once, tried again after a failed download, another song refused."""
+    root, conn = scratch
+    f = root / "library" / "short.m4a"
+    f.write_bytes(b"0" * 1000)
+    key = "soundcloud:fan/i-want-you"
+    backend = FakeBackend(root, {"Du0MnEDI0MQ": [vec(1)] * 3})
+    res = backend.analyse("Du0MnEDI0MQ")
+    tid = library.store(conn, res, f, "Bryson Hill", "I Want You", "library", video_id="Du0MnEDI0MQ", quality=2)
+    pid = library.create_playlist(conn, "mine")
+    library.add_to_playlist(conn, pid, tid, "member")
+    library.set_stars(conn, pid, tid, 5)
+    with conn:
+        conn.execute("UPDATE tracks SET grid = '{\"v\": 8}', grid_checked_at = datetime('now'), grid_fix = '{\"beats\": 1}'")
+        conn.execute("INSERT INTO transitions (a_track, b_track, a_out_bar, b_in_bar, bars) VALUES (?, ?, 64, 0, 16)", (tid, tid))
+    monkeypatch.setitem(extended.CFG, "wanted", {"Du0MnEDI0MQ": key, "notmine0000": "soundcloud:x/y"})
+    video = lambda: conn.execute("SELECT video_id FROM tracks WHERE id = ?", (tid,)).fetchone()[0]
+
+    def failing(vid, **kw):
+        raise analysis.DownloadFailed("SoundCloud is away")
+    fake = type("B", (), {"analyse": staticmethod(failing)})()
+    monkeypatch.setattr(analysis, "backend", lambda: fake)
+    assert extended.swap_wanted(conn) == 0 and video() == "Du0MnEDI0MQ" and f.exists()
+
+    def longer(vid, **kw):
+        assert vid == key
+        r = FakeBackend(root, {key: [vec(1)] * 3}).analyse(vid)
+        m4a = r.file.with_suffix(".m4a")
+        r.file.rename(m4a)
+        m4a.write_bytes(b"0" * 96 * 125 * 305)
+        r.file, r.duration_s = m4a, 305
+        return r
+    fake.analyse = longer
+    assert extended.swap_wanted(conn) == 1
+    t = conn.execute("SELECT * FROM tracks WHERE id = ?", (tid,)).fetchone()
+    assert (t["video_id"], t["duration_s"], t["quality"], t["kbps"]) == (key, 305, 1, 96)
+    assert "Extended" in t["file_path"] and (root / t["file_path"]).exists() and not f.exists()
+    assert t["grid"] is None and t["grid_checked_at"] is None and t["grid_fix"] is None
+    assert conn.execute("SELECT count(*) FROM transitions").fetchone()[0] == 0
+    row = library.playlist_tracks(conn, pid)[0]
+    assert row["id"] == tid and row["stars"] == 5
+    assert not analysis.quality_waiting(conn)
+    assert extended.swap_wanted(conn) == 0                                  # nothing left to do
+
+
 def test_links_in_the_app(scratch, monkeypatch):
     from fastapi.testclient import TestClient
     from music_hunter import jobs, web

@@ -329,6 +329,13 @@ pause_seconds = 10       # between songs
 # than mine by up to this share of its length.
 upgrade_max_shorter = 0.25
 soundcloud_recheck_days = 30   # a song from SoundCloud: an official version is looked for on YouTube Music this often
+wanted_min_similarity = 0.90   # a version asked for by hand (below): under this it's plainly another song
+
+[extended.wanted]
+# Versions I asked for by hand (thread #158): the YouTube video a song has = the version to have instead.
+# Bryson Hill – I Want You: 2:44 -> 5:05, only on SoundCloud, as a fan's upload at 96 kbps (checked 2026-12-27: the same
+# recording throughout with a 55 s DJ intro and a longer end; fingerprints 0.953).
+"Du0MnEDI0MQ" = "soundcloud:stijn-de-pauw-267090058/bryson-hill-i-want-you"
 
 [sync]
 # §19: playlists with Sync on are kept here on the Pi: Playlists inside my Songs share (Syncthing, Send & Receive with
