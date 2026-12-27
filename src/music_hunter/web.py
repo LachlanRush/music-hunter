@@ -725,7 +725,7 @@ def playlist_job(playlist_id: int) -> dict:
 
 @app.get("/api/tracks/{track_id}/playlists")
 def track_playlists(track_id: int) -> list[dict]:
-    """The Add to playlist sheet: every playlist, ticked if the track is in it."""
+    """The Add to… sheet: every playlist, Liked songs and set of mine, ticked if the track is in it."""
     return library.track_playlists(db.connect(), track_id)
 
 
@@ -972,7 +972,7 @@ class GridFixBody(BaseModel):
 
 @app.post("/api/mixes")
 def new_mix(body: MixBody) -> dict:
-    """A new set of my own (a set folder's New set, or Add to set… → New set…)."""
+    """A new set of my own (a set folder's New set, or Add to… → New set…)."""
     try:
         return {"playlist_id": library.create_mix(db.connect(), body.name or "",
                                                   body.folder_id if body.folder_id and body.folder_id > 0 else None)}
@@ -994,7 +994,7 @@ def lock_mix(playlist_id: int, body: LockBody) -> dict:
 
 @app.post("/api/playlists/{playlist_id}/mix-songs")
 def add_mix_song(playlist_id: int, body: MixSongBody) -> dict:
-    """A song into one of my sets (Add to set…): at its end, or at a place."""
+    """A song into one of my sets: at its end, or at a place."""
     conn = db.connect()
     _playlist_or_404(conn, playlist_id)
     try:
@@ -1773,12 +1773,37 @@ def add_song(playlist_id: int, body: LinkBody) -> dict:
 @app.post("/api/playlists/{playlist_id}/tracks")
 def add_track(playlist_id: int, body: AddTrackBody) -> dict:
     conn = db.connect()
+    if _playlist_or_404(conn, playlist_id)["kind"] == "mix":                 # one of my sets: at its end (§20.15)
+        return add_mix_song(playlist_id, MixSongBody(track_id=body.track_id))
     try:
         added = library.add_to_playlist(conn, playlist_id, body.track_id, "added")   # lands in "To rate"
         _after_membership_change(conn, playlist_id)
     except ValueError as e:
         raise HTTPException(404, str(e))
     return {"added": added}
+
+
+class AllSongsBody(BaseModel):
+    source: int
+
+
+@app.post("/api/playlists/{playlist_id}/all-songs")
+def add_all_songs(playlist_id: int, body: AllSongsBody) -> dict:
+    """Every song of another playlist into this playlist, Liked songs or set of mine (thread #143)."""
+    conn = db.connect()
+    kind = _playlist_or_404(conn, playlist_id)["kind"]
+    _playlist_or_404(conn, body.source)
+    try:
+        r = library.add_all_songs(conn, body.source, playlist_id)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    for other in r.pop("shared"):                             # #113: Liked songs' stars land in the folder's DJ sets
+        _sync_tempo(conn, other)
+    if kind == "mix":
+        analysis.wake_for_grids(conn)                         # their beat grids, where they haven't one yet
+    if r["added"]:
+        _after_membership_change(conn, playlist_id)
+    return r
 
 
 @app.post("/api/tracks/{track_id}/similar")

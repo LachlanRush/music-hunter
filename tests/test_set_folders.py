@@ -322,3 +322,50 @@ def test_dj_set_stars_from_before_are_shared_once(conn):
                                             (p["liked"],))}
     assert got == {a: 4, b: 1}                     # b keeps its own stars; c was deleted from Liked; d unstarred
     assert library.share_djset_stars(conn) == 0
+
+
+def test_add_all_songs_of_a_playlist(conn):
+    """Thread #143: a whole playlist into a set folder's Liked songs, or into a set in it; the playlist stays."""
+    from fastapi.testclient import TestClient
+    from music_hunter import web
+
+    client = TestClient(web.app)
+    f = library.create_folder(conn, "warehouse", "sets")
+    p = parts(conn, f)
+    pl = library.create_playlist(conn, "blend")
+    a, b, c, d = (track(conn, x.upper(), x) for x in "abcd")
+    for t in (a, b, c):
+        library.add_to_playlist(conn, pl, t)
+    library.add_to_playlist(conn, pl, d, "added")                       # To rate
+    library.set_stars(conn, pl, a, 5)
+    library.set_stars(conn, pl, b, 3)
+    library.add_to_playlist(conn, p["liked"], b)
+    library.set_stars(conn, p["liked"], b, 4)
+    dj = library.create_playlist(conn, "a DJ set")                      # a saved DJ set holding a: its stars follow
+    with conn:
+        conn.execute("UPDATE playlists SET kind = 'set', folder_id = ? WHERE id = ?", (f, dj))
+    library.add_to_playlist(conn, dj, a)
+
+    r = client.post(f"/api/playlists/{p['liked']}/all-songs", json={"source": pl})
+    assert r.json() == {"added": 3, "had": 1}
+    got = {t["id"]: (t["stars"], t["status"]) for t in library.playlist_tracks(conn, p["liked"])}
+    assert got == {a: (5, "member"), b: (4, "member"), c: (None, "member"), d: (None, "added")}
+    assert library.playlist_tracks(conn, dj)[0]["stars"] == 5
+    assert len(library.playlist_tracks(conn, pl)) == 4                  # still there
+
+    library.add_to_mix(conn, p["mix"], c)
+    r = client.post(f"/api/playlists/{p['mix']}/all-songs", json={"source": pl})
+    assert r.json() == {"added": 3, "had": 1}
+    order = [t["id"] for t in library.playlist_tracks(conn, pl)]
+    mine = library.playlist_tracks(conn, p["mix"])
+    assert [t["id"] for t in mine] == [c] + [t for t in order if t != c] and not any(t["stars"] for t in mine)
+    assert client.post(f"/api/playlists/{p['mix']}/all-songs", json={"source": pl}).json() == {"added": 0, "had": 4}
+
+    s2 = library.create_mix(conn, "Second", f)
+    assert client.post(f"/api/playlists/{s2}/tracks", json={"track_id": a}).json() == {"added": True}   # one song: same way
+    assert [(t["id"], t["status"]) for t in library.playlist_tracks(conn, s2)] == [(a, "member")]
+    library.set_locked(conn, s2, True)
+    for target in (s2, p["likedsets"], dj, pl):
+        assert client.post(f"/api/playlists/{target}/all-songs", json={"source": pl}).status_code == 400
+    assert client.post(f"/api/playlists/{s2}/tracks", json={"track_id": b}).status_code == 400
+    assert client.post(f"/api/playlists/{pl}/all-songs", json={"source": dj}).status_code == 400

@@ -170,9 +170,9 @@ export class PlaylistModel {
     void this.send(api(`/api/playlists/${this.id}/deleted`, undefined, "DELETE"), "Couldn't delete them");
   }
 
-  /** Add to playlist…: ticked playlists get the song (To rate there); unticked ones lose it — a move if it's still
-   *  ticked somewhere (#76), else into their Recently deleted. */
-  async changePlaylists(trackId: number, add: number[], drop: number[], stillSomewhere: boolean): Promise<void> {
+  /** Add to…: ticked playlists get the song (To rate there; a set of mine at its end); unticked ones lose it — a move
+   *  if it's still ticked somewhere (#76), else into their Recently deleted. False if something failed. */
+  async changePlaylists(trackId: number, add: number[], drop: number[], stillSomewhere: boolean): Promise<boolean> {
     const moved = stillSomewhere ? "?moved=1" : "";
     if (drop.includes(this.id)) {
       const t = this.p?.tracks.find((x) => x.id === trackId);
@@ -183,9 +183,11 @@ export class PlaylistModel {
       await Promise.all(add.map((id) => api(`/api/playlists/${id}/tracks`, {track_id: trackId})));   // there first
       await Promise.all(drop.map((id) => api(`/api/playlists/${id}/tracks/${trackId}${moved}`, undefined, "DELETE")));
       this.settleLater(300);
+      return true;
     } catch (e) {
       this.error.set(`Couldn't change the playlists: ${(e as Error).message}`);
       void this.load();
+      return false;
     }
   }
 

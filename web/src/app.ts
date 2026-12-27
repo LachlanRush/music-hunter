@@ -67,8 +67,11 @@ if (inApp) {
   // playlist to the playlists; at the top the app goes to the background (false).
   window.__mhBack = () => {
     if (menu.get()) { menu.set(null); return true; }
-    const open = document.querySelector("dialog[open]") as HTMLDialogElement | null;
-    if (open) { open.dispatchEvent(new Event("cancel")); if (open.open) open.close("cancel"); return true; }
+    const open = [...document.querySelectorAll<HTMLDialogElement>("dialog[open]")].pop();   // (the one on top)
+    if (open) {                                          // it may take back itself (Add to…: up to its folders)
+      if (open.dispatchEvent(new Event("cancel", {cancelable: true})) && open.open) open.close("cancel");
+      return true;
+    }
     if (fullView.get()) { fullView.set(false); return true; }
     const r = route.get();
     if (r.name === "results") { go(`/playlist/${r.id}`); return true; }

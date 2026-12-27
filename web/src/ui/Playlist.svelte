@@ -15,7 +15,7 @@
   import { pressable } from "./gestures";
   import { PAUSE, PLAY, SHUFFLE } from "./icons";
   import { editing, eqEdit, gridEdit, menuAt, menuPoint, sheet, toast, transitionEdit, type MenuItem } from "./overlay";
-  import { addToSetItem, playlistItems } from "./playlistMenu";
+  import { playlistItems } from "./playlistMenu";
   import TrackRow from "./TrackRow.svelte";
   import LikedSets from "./LikedSets.svelte";
 
@@ -237,8 +237,7 @@
   // --- a song's options ----------------------------------------------------------------------------------------
   function trackItems(t: Track): MenuItem[] {
     const items: MenuItem[] = [
-      {label: "Add to playlist…", act: () => sheet.set({trackId: t.id, title: t.title, artist: t.artist, pid: id, folderId: p?.folder_id ?? null})},
-      addToSetItem(t),
+      {label: "Add to…", act: () => sheet.set({trackId: t.id, title: t.title, artist: t.artist, pid: id, folderId: p?.folder_id ?? null})},
       {label: "Add to queue", act: async () => {
         if (!t.audio) return;
         toast(await player.enqueue(t, id) === "find" ? "Find music is playing: it picks its own next track" : `Added to queue: ${t.title}`);
@@ -513,7 +512,7 @@
                 </li>
               {/if}
             {:else}
-              <li class="empty meta">No songs yet. {p.liked_pool?.length ? "Add them from Liked songs below, or" : "Add them"} from any playlist: a song's ⋯ → Add to set…</li>
+              <li class="empty meta">No songs yet. {p.liked_pool?.length ? "Add them from Liked songs below, or" : "Add them"} from any playlist: a song's ⋯ → Add to…, or a playlist's ⋯ → Add all songs to…</li>
             {/each}
           </ol>
         </section>

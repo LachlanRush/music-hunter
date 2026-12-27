@@ -232,6 +232,7 @@ export interface PlaylistSummary {
   tracks: number;
   job?: Job | null;
   kind?: Kind;
+  locked?: number | boolean;   // my set, complete (§21)
 }
 
 export interface Folder {

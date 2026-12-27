@@ -2,7 +2,7 @@
   // The whole app: the screen for the address, and over every screen the one player bar, full view, menu, note and
   // dialogs.
   import { route } from "../core/router";
-  import AddToPlaylist from "./AddToPlaylist.svelte";
+  import AddTo from "./AddTo.svelte";
   import EditDetails from "./EditDetails.svelte";
   import EqPanel from "./EqPanel.svelte";
   import GridPanel from "./GridPanel.svelte";
@@ -30,7 +30,7 @@
 <Menu />
 <Toast />
 <EditDetails />
-<AddToPlaylist />
+<AddTo />
 <EqPanel />
 <GridPanel />
 <TransitionEditor />

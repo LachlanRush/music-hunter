@@ -3,7 +3,7 @@ import { api, cached, keep, type Playlist } from "../core/api";
 import { playlistModel, type PlaylistModel } from "../core/library";
 import { go } from "../core/router";
 import { ask, askLong, askText, pickPicture } from "./dialogs";
-import { editing, menu, menuLive, toast, type MenuItem, type MenuSpec } from "./overlay";
+import { editing, menu, menuLive, sheet, toast, type MenuItem, type MenuSpec } from "./overlay";
 
 /** Playlists being deleted: Home leaves them out even if a view from before the deletion arrives. */
 export const deleting = new Set<number>();
@@ -17,6 +17,7 @@ export function playlistItems(p: Playlist, after: () => void = () => {}, removed
   if (p.kind === "set" || p.kind === "mix") return setItems(p, m, after, removed);
   if (p.kind === "liked" || p.kind === "likedsets") return likedItems(p, m, after);
   const items: MenuItem[] = [
+    ...addAllItem(p),
     {label: "Edit details", act: () => editing.set({pid: p.id, name: p.name, description: p.description ?? ""})},
     {label: p.image ? "Change picture" : "Add picture", act: async () => {
       const f = await pickPicture();
@@ -65,6 +66,13 @@ export function playlistItems(p: Playlist, after: () => void = () => {}, removed
   return items;
 }
 
+/** Add all songs to… (thread #143): the whole playlist into Liked songs, a set or another playlist; it stays here too. */
+function addAllItem(p: Playlist): MenuItem[] {
+  if (!p.tracks.length) return [];
+  return [{label: "Add all songs to…", act: () => sheet.set({trackId: null, title: p.name, artist: "", pid: p.id,
+                                                             folderId: p.folder_id, count: p.tracks.length})}];
+}
+
 /** A set folder's Liked songs and Liked sets (§21): made with the folder and going with it, so no rename, move or
  * delete; Liked songs keeps a playlist's picture, Download, Sync and Results. */
 function likedItems(p: Playlist, m: PlaylistModel, after: () => void): MenuItem[] {
@@ -73,6 +81,7 @@ function likedItems(p: Playlist, m: PlaylistModel, after: () => void): MenuItem[
     if (f) { await m.picture(f); after(); }
   }}];
   if (p.kind === "likedsets") return items;
+  items.unshift(...addAllItem(p));
   const app = typeof window !== "undefined" ? window.MHApp : undefined;
   if (app) {
     let st: {on?: boolean; tracks?: number; stored?: number} = {};
@@ -219,37 +228,4 @@ function watchSync(pid: number, id: string, seen: (s: Playlist["sync"]) => void)
     if (!s || (s.on && syncLabel(s) !== "Synced")) watching = setTimeout(tick, 3000);
   };
   watching = setTimeout(tick, 0);
-}
-
-/** Add to set… (§20.15): a song's menu item that opens the list of my own sets (and New set…). */
-export function addToSetItem(t: {id: number; title: string}): MenuItem {
-  return {label: "Add to set…", keep: true, act: async () => {
-    const at = menu.get();
-    type Summary = {id: number; name: string; kind?: string; locked?: number | boolean};
-    const open = (q: Summary) => q.kind === "mix" && !q.locked;           // (a locked set takes no more songs, §21)
-    let mixes = (cached<Summary[]>("next:playlists") ?? []).filter(open);
-    try { mixes = (await api<Summary[]>("/api/playlists")).filter(open); }
-    catch { /* what's kept */ }
-    const add = (pid: number, name: string) => async () => {
-      try {
-        const r = await api<{added: boolean}>(`/api/playlists/${pid}/mix-songs`, {track_id: t.id});
-        toast(r.added ? `Added to ${name}` : `Already in ${name}`);
-        void playlistModel(pid).load(true);
-      } catch (e) { toast(`Couldn't add it: ${(e as Error).message}`); }
-    };
-    const items: MenuItem[] = [
-      {heading: "Add to set"},
-      ...mixes.map((q): MenuItem => ({label: q.name, act: add(q.id, q.name)})),
-      {label: "New set…", act: async () => {
-        const name = await askText("New set", {placeholder: "Set name", ok: "Create", value: ""});
-        if (!name) return;
-        try {
-          const r = await api<{playlist_id: number}>("/api/mixes", {name});
-          await add(r.playlist_id, name)();
-          window.dispatchEvent(new Event("mh:playlists"));
-        } catch (e) { toast(`Couldn't create it: ${(e as Error).message}`); }
-      }},
-    ];
-    if (at) menu.set({...at, items, key: undefined} as MenuSpec);
-  }};
 }

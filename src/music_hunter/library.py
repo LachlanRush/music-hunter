@@ -484,13 +484,59 @@ def order_tracks(conn: sqlite3.Connection, playlist_id: int, ids: list[int]) -> 
 
 
 def track_playlists(conn: sqlite3.Connection, track_id: int) -> list[dict]:
-    """Every playlist, and whether this track is in it (the Add to playlist sheet)."""
+    """Where a song can go, and whether it's there (the Add to… sheet, thread #143): playlists, set folders' Liked
+    songs and my own sets (`locked`: complete, not offered). Not DJ sets: they hold their tracklist only."""
     return [{**dict(r), "image": cover_url(r["id"], r["image_path"]), "has": bool(r["has"])} for r in conn.execute(
-        "SELECT p.id, p.name, p.image_path, p.folder_id, EXISTS (SELECT 1 FROM playlist_tracks pt WHERE pt.playlist_id = p.id"
-        " AND pt.track_id = ?) AS has, p.kind FROM playlists p WHERE p.kind IN ('playlist', 'liked')"   # (sets hold their tracklist only;
-                                                                                     # my own sets: Add to set…)
+        "SELECT p.id, p.name, p.image_path, p.folder_id, p.kind, p.locked, EXISTS (SELECT 1 FROM playlist_tracks pt"
+        " WHERE pt.playlist_id = p.id AND pt.track_id = ?) AS has FROM playlists p"
+        " WHERE p.kind IN ('playlist', 'liked', 'mix')"
         " ORDER BY p.position IS NULL, p.position, p.created_at, p.id",
         (track_id,))]
+
+
+def add_all_songs(conn: sqlite3.Connection, source: int, target: int) -> dict:
+    """Every song of a playlist (or Liked songs) into another playlist, Liked songs or one of my sets (thread #143);
+    the source stays as it is, and songs the target already has are left alone. Into a playlist or Liked songs: with
+    their stars, To rate staying To rate. Into a set: at its end, in the playlist's order, without stars (there they
+    say how a song fits that set). Returns how many were added and already there, and the playlists whose stars
+    followed (share_stars)."""
+    kinds = {r["id"]: r for r in conn.execute("SELECT id, kind, locked FROM playlists WHERE id IN (?, ?)",
+                                              (source, target))}
+    if source == target:
+        raise ValueError("Pick another playlist")
+    if source not in kinds or kinds[source]["kind"] not in ("playlist", "liked"):
+        raise ValueError("Only a playlist's songs can be added")
+    if target not in kinds or kinds[target]["kind"] not in ("playlist", "liked", "mix"):
+        raise ValueError("Songs can't be added there")
+    if kinds[target]["locked"]:
+        raise ValueError("That set is locked")
+    mix = kinds[target]["kind"] == "mix"
+    have = {r[0] for r in conn.execute("SELECT track_id FROM playlist_tracks WHERE playlist_id = ?", (target,))}
+    songs = playlist_tracks(conn, source)
+    new = [t for t in songs if t["id"] not in have]
+    with conn:
+        if mix:                                       # (numbered afresh, as add_to_mix does: a song without a place
+            order = [t["id"] for t in playlist_tracks(conn, target)]          # would otherwise come after these)
+            for i, tid in enumerate(order):
+                conn.execute("UPDATE playlist_tracks SET position = ? WHERE playlist_id = ? AND track_id = ?",
+                             (i, target, tid))
+        for i, t in enumerate(new):
+            conn.execute("DELETE FROM deleted_tracks WHERE playlist_id = ? AND track_id = ?", (target, t["id"]))
+            conn.execute("DELETE FROM removed_tracks WHERE playlist_id = ? AND track_id = ?", (target, t["id"]))
+            if mix:
+                conn.execute("INSERT INTO playlist_tracks (playlist_id, track_id, status, position)"
+                             " VALUES (?, ?, 'member', ?)", (target, t["id"], len(order) + i))
+            else:
+                conn.execute("INSERT INTO playlist_tracks (playlist_id, track_id, stars, status, added_at, starred_at)"
+                             " VALUES (?, ?, ?, ?, coalesce(?, strftime('%Y-%m-%d %H:%M:%f', 'now')), ?)",
+                             (target, t["id"], t["stars"], t["status"], t["added_at"], t["starred_at"]))
+    db.log_event(conn, "playlist_songs_added", source=source, target=target, added=len(new), had=len(songs) - len(new))
+    shared: set[int] = set()
+    if not mix:
+        for t in new:
+            if t["stars"]:
+                shared.update(share_stars(conn, target, t["id"], t["stars"]))
+    return {"added": len(new), "had": len(songs) - len(new), "shared": sorted(shared)}
 
 
 def add_to_playlist(conn: sqlite3.Connection, playlist_id: int, track_id: int, status: str = "member") -> bool:

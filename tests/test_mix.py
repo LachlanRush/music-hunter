@@ -46,8 +46,10 @@ def test_order_and_add(scratch):
         library.move_to_folder(conn, pid, pf)
     with pytest.raises(ValueError):
         library.move_to_folder(conn, plain, sf)
-    # Add to playlist… doesn't offer my sets
-    assert pid not in [p["id"] for p in library.track_playlists(conn, a)]
+    # Add to… offers my sets too (thread #143), saying which are locked
+    library.set_locked(conn, pid, True)
+    assert {p["id"]: (p["kind"], p["has"], bool(p["locked"])) for p in library.track_playlists(conn, a)}[pid] \
+        == ("mix", True, True)
 
 
 def test_grid_and_fix(scratch):

@@ -58,7 +58,7 @@ export function pickPicture(): Promise<File | null> {
   });
 }
 
-// A tap or click outside any open box (Add to playlist, Edit details, a question) cancels and closes it.
+// A tap or click outside any open box (Add to…, Edit details, a question) cancels and closes it.
 if (typeof document !== "undefined") {
   document.addEventListener("click", (e) => {
     const d = e.target;
