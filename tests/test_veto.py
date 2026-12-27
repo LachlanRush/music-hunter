@@ -5,7 +5,7 @@ import json
 import numpy as np
 
 import music_hunter.config as config
-from music_hunter import pool, ratings, veto
+from music_hunter import names, pool, ratings, veto
 
 
 def test_robust_z_ignores_a_long_tail():
@@ -411,3 +411,162 @@ def test_fill_takes_dj_set_songs_first_in_their_order(conn, monkeypatch):
     pool._fill_pass(conn, gen, ready_limit=10)
     assert tried[:5] == [(c, seed) for c in waiting]  # the DJ set songs first, in order, credited to their seed
     assert djsets.untried(conn) == [] and not djsets.short(conn)
+
+
+def _name(conn, tid, artist, title="Tune"):
+    """Name a pool track (and its candidate) for the per-artist rule."""
+    with conn:
+        conn.execute("UPDATE tracks SET artist = ?, title = ? WHERE id = ?", (artist, title, tid))
+        conn.execute("UPDATE candidates SET artist = ?, title = ?, song_artists = ? WHERE id ="
+                     " (SELECT candidate_id FROM tracks WHERE id = ?)",
+                     (artist, title, json.dumps(sorted(names.split_artists(artist))), tid))
+
+
+def _dj_pool(conn, monkeypatch, n):
+    """n unplayed pool songs inside the tempo band, made DJ set songs that pass every limit; all by other artists."""
+    from music_hunter import djsets
+
+    monkeypatch.setattr(djsets, "enabled", lambda conn=None: True)
+    monkeypatch.setattr(veto, "DJ_FLOOR", -1.0)
+    veto.update(conn)
+    ids = [r[0] for r in conn.execute("SELECT id, veto FROM tracks WHERE origin = 'pool' AND veto_state IN"
+                                      " ('playable', 'vetoed') AND id NOT IN (SELECT track_id FROM plays) ORDER BY id")
+           if (lambda v: v["z"] < 0 and not (v["rules"]["backstop"] or v["rules"]["tempo_band"]))(json.loads(r[1]))][:n]
+    assert len(ids) == n
+    for i, t in enumerate(ids):
+        _name(conn, t, f"Someone {i}", f"Tune {i}")
+    _as_dj_songs(conn, ids)
+    return ids
+
+
+def test_two_dj_set_songs_per_artist_wait_at_a_time(conn, monkeypatch):
+    """Thread #157: Kolter was 14 of a new folder's first 42 songs. At most max_per_artist by one artist wait, a
+    remixer named in the title included; the next comes once one has played."""
+    from music_hunter import djsets
+
+    ids = _dj_pool(conn, monkeypatch, 6)
+    for t, (a, title) in zip(ids, [("Kolter", "One"), ("Stussko, Kolter", "Two"), ("Diana Ross", "Upside (Kolter Edit)"),
+                                   ("Kolter", "Four"), ("Trace", "Good Time (Extended Mix)"), ("Mochakk", "Jealous")]):
+        _name(conn, t, a, title)
+    state = lambda t: conn.execute("SELECT veto_state FROM tracks WHERE id = ?", (t,)).fetchone()[0]   # noqa: E731
+    veto.update(conn)
+    assert [state(t) for t in ids] == ["playable", "playable", "vetoed", "vetoed", "playable", "playable"]
+    veto.update(conn)
+    assert [state(t) for t in ids] == ["playable", "playable", "vetoed", "vetoed", "playable", "playable"]   # stable
+    ratings.skip(conn, ratings.show(conn, track_id=ids[0]))
+    veto.update(conn)
+    assert [state(t) for t in ids[1:4]] == ["playable", "playable", "vetoed"]
+    # Songs not downloaded yet: those by an artist with enough waiting aren't fetched, nor keep places for them.
+    with conn:
+        for t in ids[2:4]:
+            conn.execute("UPDATE candidates SET status = 'candidate', track_id = NULL WHERE id ="
+                         " (SELECT candidate_id FROM tracks WHERE id = ?)", (t,))
+    assert ids[1] and djsets.untried(conn) == []                       # (One's gone, Two and Upside wait)
+    assert not djsets.short(conn) and djsets.reserved(conn) == djsets.held(conn)
+    ratings.skip(conn, ratings.show(conn, track_id=ids[1]))
+    assert len(djsets.untried(conn)) == 2 and djsets.short(conn)
+
+
+def test_an_artist_i_mostly_rate_off_loses_the_exemption(conn, monkeypatch):
+    """Thread #157: my − counts for DJ set songs too."""
+    from music_hunter import artist
+
+    ids = _dj_pool(conn, monkeypatch, 3)
+    _name(conn, ids[0], "Badly Rated", "X")
+    real = artist.values
+
+    def values(c, tracks):
+        v, n = real(c, tracks)
+        for i, (a, _) in enumerate(tracks):
+            if a == "Badly Rated":
+                v[i], n[i] = -0.8, 6
+        return v, n
+    monkeypatch.setattr(artist, "values", values)
+    veto.update(conn)
+    states = [conn.execute("SELECT veto_state FROM tracks WHERE id = ?", (t,)).fetchone()[0] for t in ids]
+    assert states == ["vetoed", "playable", "playable"]
+
+
+def test_dj_set_songs_are_checked_from_the_first(conn, monkeypatch):
+    """Thread #157: nothing was filtered until 40 songs were analysed. The sound floor and the tempo band need no
+    statistics, so DJ set songs are held to them at once; other songs wait for the statistics as before."""
+    ids = _dj_pool(conn, monkeypatch, 4)
+    other = conn.execute("SELECT id FROM tracks WHERE origin = 'pool' AND id NOT IN (SELECT track_id FROM plays)"
+                         f" AND id NOT IN ({','.join(map(str, ids))}) AND veto_state = 'vetoed' LIMIT 1").fetchone()[0]
+    close = [json.loads(conn.execute("SELECT veto FROM tracks WHERE id = ?", (t,)).fetchone()[0])["seed_max"] for t in ids]
+    monkeypatch.setitem(config.CONFIG["veto"], "min_analysed", 10 ** 6)               # (not active yet)
+    monkeypatch.setattr(veto, "DJ_FLOOR", (min(close) + max(close)) / 2)
+    counts = veto.update(conn)
+    assert not counts["active"]
+    state = lambda t: conn.execute("SELECT veto_state FROM tracks WHERE id = ?", (t,)).fetchone()[0]   # noqa: E731
+    assert [state(t) for t in ids] == ["vetoed" if c < veto.DJ_FLOOR else "playable" for c in close]
+    assert state(other) == "playable"
+
+
+def test_dj_sets_and_seeds_fill_side_by_side(conn, monkeypatch):
+    """Thread #157: DJ set songs took whole passes until their places were full, so all of a new folder's first 30
+    picks came from them. Each pass now gives them only their share while the seeds are short too."""
+    from music_hunter import db, djsets
+
+    monkeypatch.setattr(djsets, "enabled", lambda conn=None: True)
+    monkeypatch.setitem(config.CONFIG["djsets"], "share", 0.5)
+    monkeypatch.setitem(config.CONFIG["pool"], "target_size", 400)                    # (everything is short)
+    with conn:
+        conn.execute("UPDATE candidates SET status = 'candidate' WHERE status = 'not_selected'")
+    waiting = [r[0] for r in conn.execute("SELECT id FROM candidates WHERE status = 'candidate' AND track_id IS NULL"
+                                          " ORDER BY id DESC LIMIT 20")]
+    gen = conn.execute("SELECT max(id) FROM generations").fetchone()[0]
+    seed = conn.execute("SELECT min(seed_track_id) FROM suggestions").fetchone()[0]
+    with conn:
+        for i, cid in enumerate(waiting, 1):
+            conn.execute("INSERT INTO suggestions (generation, seed_track_id, source, rank, artist, title, outcome,"
+                         " candidate_id) VALUES (?, ?, 'djsets', ?, 'a', 't', 'merged', ?)", (gen, seed, i, cid))
+            conn.execute("UPDATE candidates SET artist = ?, song_artists = ? WHERE id = ?",
+                         (f"Dj {cid}", json.dumps([f"dj {cid}"]), cid))
+    db.set_setting(conn, "djsets_order", waiting, log=False)
+    got = []
+
+    class Stub:                                       # (every download works, nothing is stored)
+        failed: list = []
+
+        def __init__(self, *a):
+            self.ready = 0
+
+        def process(self, cid, seed=None):
+            got.append(cid)
+            self.ready += 1
+            with conn:
+                conn.execute("UPDATE candidates SET status = 'known' WHERE id = ?", (cid,))
+            return True
+    monkeypatch.setattr(pool, "Filler", Stub)
+    pool._fill_pass(conn, gen, ready_limit=10)
+    assert got[:5] == waiting[:5] and len(got) == 10 and not set(got[5:]) & set(waiting[:5])
+    # (a seed's list may hold a DJ set song too; what matters is that the seeds' lists got the other half)
+
+
+def test_a_refusing_lastfm_doesnt_lose_songs(monkeypatch):
+    """Thread #157: Last.fm answered 403 to everything; its reason is read, the key stays out of the log, and a song
+    whose length it can't give is matched by name alone."""
+    import pytest
+
+    from music_hunter import sources
+
+    class Resp:
+        status_code = 403
+
+        def json(self):
+            return {"error": 26, "message": "Suspended API key"}
+
+        def raise_for_status(self):
+            raise AssertionError("the body comes first")
+    monkeypatch.setenv("LASTFM_API_KEY", "sekrit")
+    monkeypatch.setattr(sources, "_pause", lambda: None)
+    monkeypatch.setattr(sources.requests, "get", lambda *a, **k: Resp())
+    lf = sources.LastFM()
+    assert lf.duration("PAWSA", "Roll Play") is None
+    with pytest.raises(RuntimeError, match="Suspended API key") as e:
+        lf.similar_by_artist("PAWSA")
+    assert "sekrit" not in str(e.value)
+    monkeypatch.setattr(Resp, "json", lambda self: (_ for _ in ()).throw(ValueError("not JSON")))
+    with pytest.raises(RuntimeError, match="HTTP 403"):
+        lf.similar_by_artist("PAWSA")

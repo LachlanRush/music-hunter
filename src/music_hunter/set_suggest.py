@@ -158,7 +158,7 @@ def _song_hit(k: Known, s: names.Song):
 def score(k: Known, lines: list[dict]) -> dict:
     """How well a tracklist fits: my songs in it (points by stars), songs by artists I know, Find music + / −."""
     songs, artist_lines, disliked, finds = 0.0, 0, 0, 0.0
-    matched, seen, known_artists = [], set(), set()
+    matched, seen, known_artists, line_artists = [], set(), set(), set()
     fits = Counter()
     for ln in lines:
         if ln.get("shazam"):                       # named by Shazam (§20.17)
@@ -195,7 +195,9 @@ def score(k: Known, lines: list[dict]) -> dict:
             disliked += 1
         elif mine or any(v > 0 for v in values):
             artist_lines += 1
-            known_artists |= set(mine) | {a for a in arts if k.value.get(a, 0) > 0}
+            these = set(mine) | {a for a in arts if k.value.get(a, 0) > 0}
+            known_artists |= these
+            line_artists |= these
             for a in mine:
                 fits[k.artists[a].most_common(1)[0][0]] += 1
             if not rated:
@@ -203,6 +205,7 @@ def score(k: Known, lines: list[dict]) -> dict:
                                 "start_s": ln.get("start_s")})
     return {"songs": round(songs, 2), "artist_lines": artist_lines, "disliked": disliked, "finds": round(finds, 2),
             "rest": round(artist_lines - disliked + finds, 2), "artists": len(known_artists),
+            "line_artists": len(line_artists),        # (each once, however many songs: djsets.set_value)
             "fits": fits.most_common(1)[0][0] if fits else None, "matched": matched}
 
 

@@ -158,6 +158,26 @@ def test_dj_sets_wide_net(conn):
     assert titles.index("B0") < titles.index("G1")
 
 
+def test_an_artists_own_set_doesnt_come_out_on_top(conn):
+    """Thread #157: an artist I know counts once per set, so Kolter's own set of Kolter songs ranks under one that plays
+    two of my songs, and level with a set playing one of his."""
+    from music_hunter import djsets, set_suggest
+
+    set_suggest.forget()
+    f = library.create_folder(conn, "hard house", "sets")
+    p = parts(conn, f)
+    for i, (a, t) in enumerate([("Kolter", "Trapped"), ("The Trip", "Pasion"), ("Us Two", "Bamako")]):
+        library.add_to_playlist(conn, p["liked"], track(conn, a, t, f"mine000000{i}"))
+    own = [("Kolter", f"K{i}") for i in range(15)]
+    suggested(conn, "kolterset01", own, found=set(range(15)))
+    suggested(conn, "goodset0002", [("The Trip", "Pasion"), ("Us Two", "Bamako"), ("Else", "E1"), ("Other", "O1")],
+              found={0, 1, 2, 3})
+    got = {s.key: s for s in djsets.folder_sets(conn, p["liked"])}
+    rest = config.CONFIG["set_suggest"]["rest_weight"]
+    assert got["kolterset01"].score == rest and len(got["kolterset01"].songs) == 15      # every song still listed
+    assert got["goodset0002"].score == 2.0
+
+
 def test_order_has_no_limit_per_set_or_per_song():
     """Thread #120: no limit on songs from one set (djsets_max is gone), and a song in many sets only ranks higher."""
     from music_hunter import djsets

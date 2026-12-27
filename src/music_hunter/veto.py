@@ -206,16 +206,39 @@ def update_here(conn: sqlite3.Connection) -> dict:
                                                                    # can pick them below the gate)
     from . import djsets
     # DJ set songs (thread #120): no score cut-off for as many as their share of the places, in the sets' order (those
-    # already playable first, so they don't churn); the rest go through the gate like any song.
+    # already playable first, so they don't churn); the rest go through the gate like any song. Thread #157: at most
+    # max_per_artist by one artist wait at a time (more are held back whatever they score), and an artist I mostly rate
+    # − gets no exemption.
     dj: set[int] = set()
+    dj_back: set[int] = set()                          # held back: their artist has enough waiting
+    dj_misfit: set[int] = set()                        # outside the tempo band or under the sound floor
     if djsets.enabled(conn):
+        disliked = CONFIG["set_suggest"]["disliked_below"]
         live = {t: (r["veto_state"] or "playable") for t, r in rows.items() if not r["played"]}
-        passing = [t for t in djsets.track_order(conn) if t in details and t in live
-                   and live[t] in ("playable", "vetoed")
-                   and not (details[t]["rules"]["backstop"] or details[t]["rules"]["tempo_band"]
-                            or details[t]["rules"]["sound_floor"])]
-        now = [t for t in passing if live[t] == "playable"]
-        dj = set((now + [t for t in passing if live[t] != "playable"])[:djsets.places(conn)])
+        order = [t for t in djsets.track_order(conn) if t in details and live.get(t) in ("playable", "vetoed")]
+        passing = []
+        for t in order:
+            rules, value = details[t]["rules"], details[t]["artist"]["value"]
+            if rules["tempo_band"] or rules["sound_floor"]:
+                dj_misfit.add(t)
+            elif not (active and rules["backstop"]) and (value is None or value > disliked):
+                passing.append(t)
+        keys = djsets.artist_keys(conn, [(t, rows[t]["artist"], rows[t]["title"]) for t in order])
+        passing.sort(key=lambda t: live[t] != "playable")                     # (stable: the sets' order within each)
+        counts: dict[str, int] = {}
+        taken, back = djsets.pick([(t, keys[t]) for t in passing], counts, djsets.places(conn))
+        dj, dj_back = set(taken), set(back)
+        # Songs beyond the places, or without the exemption, can still pass the gate: they count for their artist too.
+
+        def through_gate(t: int) -> bool:
+            if not active:
+                return t not in dj_misfit
+            line = CFG["cut_sd"] if live[t] == "playable" else CFG["return_sd"]
+            return details[t]["z"] > -line and not (details[t]["rules"]["backstop"] or details[t]["rules"]["tempo_band"])
+
+        others = sorted((t for t in order if t not in dj and t not in dj_back and through_gate(t)),
+                        key=lambda t: (live[t] != "playable", -details[t]["z"]))
+        dj_back |= set(djsets.pick([(t, keys[t]) for t in others], counts)[1])
     vetoed_now, returned, drop_audio, gone = [], [], [], []
     with conn:
         # Read again now: scoring takes a while, and a song may have started playing meanwhile (2026-11-25, #139: a
@@ -240,12 +263,14 @@ def update_here(conn: sqlite3.Connection) -> dict:
             if state in ("dropped", "owned", "surplus", "unavailable"):   # (unavailable: taken down on YouTube)  # v5: its seeds left the playlist (find.drop_orphans), it's
                 pass                                  # already in the playlist (find.mark_owned), or its seed's share
                                                       # was over-full (pool.park_surplus)
-            elif active and not r["played"]:
-                hard = d["rules"]["backstop"] or d["rules"].get("tempo_band", False)
-                if tid in dj:                            # only the tempo band, the backstop and the sound floor
+            elif not r["played"] and (active or tid in dj_misfit or tid in dj_back):
+                # (a DJ set song is checked from the first one: its limits don't need the run's statistics, #157)
+                hard = (active and d["rules"]["backstop"]) or d["rules"].get("tempo_band", False) or tid in dj_back
+                if tid in dj:                            # past the tempo band, the backstop and the sound floor above
                     d["djsets"] = True
-                    down = hard or d["rules"]["sound_floor"]
-                    up = not down
+                    down, up = False, True
+                elif not active:
+                    down, up = True, False
                 else:
                     down = d["z"] < -CFG["cut_sd"] or hard
                     up = d["z"] > -CFG["return_sd"] and not hard

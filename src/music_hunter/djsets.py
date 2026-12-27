@@ -8,14 +8,20 @@ in the DJ sets around the folder, not only those played near my songs:
   ([set_suggest] min_found only decides whether a set is listed; its found songs are good all the same). A saved set
   counts even if it plays none of my songs or artists. No limit per set, and a song played in many sets is never held
   back for it: it only ranks higher.
-- **Order**: a set's score is set_suggest.value (my songs by stars, plus rest_weight for each song by an artist I
-  know), plus [djsets] saved_bonus for a set I saved; a song's score is the sum over the sets that play it. Songs come
+- **Order**: a set's score is my songs by stars, plus rest_weight for each artist I know it plays (once each, however
+  many of their songs: thread #157, 2026-12-27 — counted per song, Kolter's own sets came out on top), plus [djsets]
+  saved_bonus for a set I saved; a song's score is the sum over the sets that play it. Songs come
   from across the sets: each next song is the one with the best score ÷ (1 + songs already taken from its set), so the
   top set doesn't give all its songs first (only the order changes; every song is listed).
 - **Share**: DJ set songs hold [djsets] share of the pool's places ([pool] target_size) while untried ones wait; the
-  seeds' shares split the rest (pool.py). When none wait, the other sources take the places back.
-- **Filter**: DJ set songs skip the veto's score cut-off, as lane songs do (veto.update_here); only the tempo band, the
-  backstop and a loose sound floor ([djsets] min_similarity: the nearest seed by MAEST) drop clear misfits.
+  seeds' shares split the rest (pool.py), both filling side by side (thread #157: DJ set songs used to go first, so a
+  new folder's first 30 picks all came from them). When none wait, the other sources take the places back.
+- **Filter**: DJ set songs skip the veto's score cut-off, as lane songs do (veto.update_here); the tempo band, the
+  backstop and a sound floor ([djsets] min_similarity: the nearest seed by MAEST) drop the rest, from the first song on.
+  An artist I mostly rate − (artist value at or below [set_suggest] disliked_below) loses the exemption: their songs
+  go through the ordinary gate.
+- **At most [djsets] max_per_artist songs by one artist wait at a time** (thread #157), a remixer or editor named in the
+  title included; the next one comes once one has played. Not a limit per set or on how many come in all.
 - As before: nothing already in the folder's sets or Liked songs, and nothing rated (pull.Pull's filters). Ratings
   teach the veto as any play's do.
 
@@ -27,6 +33,7 @@ best set, else a seed whose artist the set plays, else the most-starred seed. Th
 import hashlib
 import heapq
 import json
+import re
 import sqlite3
 import time
 from dataclasses import dataclass, field
@@ -37,6 +44,8 @@ from .sources import Item
 
 CFG = CONFIG.get("djsets", {})
 UNTRIED = ("candidate", "not_selected")
+RULES = 2                    # part of the signature: a change of the order's rules lists the songs again (2: thread #157)
+_REWORK = re.compile(r"\b(?:re)?mix\b|\bremixes\b|\bedit\b|\bdub\b|\brework\b|\bbootleg\b|\bversion\b|\bflip\b|\bvip\b")
 
 
 @dataclass
@@ -70,6 +79,13 @@ def enabled(conn: sqlite3.Connection | None = None) -> bool:
     return folder_of(db.connect_library(), db.SESSION.get()) is not None
 
 
+def set_value(parts: dict) -> float:
+    """A set's score for the order: my songs in it, plus rest_weight for each artist I know (once each), less disliked
+    artists' songs, plus Find music + / −. (The suggestions' list keeps set_suggest.value, per song.)"""
+    from .set_suggest import CFG as SUGGEST
+    return parts["songs"] + SUGGEST.get("rest_weight", 0.3) * (parts["line_artists"] - parts["disliked"] + parts["finds"])
+
+
 def folder_sets(lib: sqlite3.Connection, playlist_id: int) -> list[DjSet]:
     """The DJ sets around a Liked songs playlist's folder, each with its score and found songs."""
     from . import set_suggest
@@ -90,7 +106,7 @@ def folder_sets(lib: sqlite3.Connection, playlist_id: int) -> list[DjSet]:
         songs = [Item(r["ta"] or r["artist"] or "", r["tt"] or r["title"] or "", r["duration_s"], r["video_id"])
                  for r in rows if r["status"] == "found" and r["video_id"] and ":" not in r["video_id"]]   # (YouTube Music only)
         saved_keys.add(p["key"])
-        score = max(set_suggest.value(set_suggest.score(k, lines)), 0.0) + CFG.get("saved_bonus", 2.0)
+        score = max(set_value(set_suggest.score(k, lines)), 0.0) + CFG.get("saved_bonus", 2.0)
         if songs:
             out.append(DjSet(p["key"] or f"playlist:{p['id']}", True, score, songs))
     for r in lib.execute("SELECT video_id, lines, checked FROM set_candidates WHERE state IN ('read', 'added')"
@@ -103,8 +119,8 @@ def folder_sets(lib: sqlite3.Connection, playlist_id: int) -> list[DjSet]:
             continue                                  # doesn't fit this folder
         songs = [Item(h.get("a") or "", h.get("t") or "", None, h["v"])
                  for h in json.loads(r["checked"] or "[]") if h and h.get("v")]
-        if songs:                                     # (the list floor doesn't apply here: value without the share)
-            out.append(DjSet(r["video_id"], False, max(set_suggest.value(parts), CFG.get("min_set_score", 0.05)),
+        if songs:                                     # (the list floor doesn't apply here)
+            out.append(DjSet(r["video_id"], False, max(set_value(parts), CFG.get("min_set_score", 0.05)),
                              songs))
     return out
 
@@ -195,7 +211,7 @@ def _signature(lib: sqlite3.Connection, playlist_id: int) -> str:
         lib.execute("SELECT count(*), coalesce(sum(pt.stars), 0), coalesce(max(pt.track_id), 0) FROM playlist_tracks pt"
                     " JOIN playlists p ON p.id = pt.playlist_id WHERE p.folder_id = ?", (folder,)).fetchone(),
     ]
-    return hashlib.sha1(json.dumps([list(p) for p in parts]).encode()).hexdigest()[:16]
+    return hashlib.sha1(json.dumps([RULES] + [list(p) for p in parts]).encode()).hexdigest()[:16]
 
 
 def stale(conn: sqlite3.Connection) -> bool:
@@ -277,14 +293,65 @@ def track_order(conn: sqlite3.Connection) -> list[int]:
     return out + sorted(t for t in tid.values() if t not in seen)
 
 
+def artist_keys(conn: sqlite3.Connection, rows) -> dict[int, set[str]]:
+    """Each DJ set song's artists, for max_per_artist: {id: names} for (id, artist, title) rows. A remixer or editor
+    named in the title counts too ("Upside Down (Kolter Edit)"), when they're an artist of some DJ set song."""
+    rows = list(rows)
+    known = set()
+    for (arts,) in conn.execute("SELECT song_artists FROM candidates WHERE id IN (SELECT candidate_id FROM suggestions"
+                                " WHERE source = 'djsets')"):
+        known |= set(json.loads(arts or "[]"))
+    out = {}
+    for i, artist, title in rows:
+        keys = set(names.split_artists(artist or ""))
+        for part in re.findall(r"[\(\[]([^\(\)\[\]]*)[\)\]]", title or "") + re.split(r"\s+-\s+", title or "")[1:]:
+            words = names.fold(part)
+            if _REWORK.search(words):
+                keys |= {a for a in known if len(a) > 2 and f" {a} " in f" {words} "}
+        out[i] = keys
+    return out
+
+
+def pick(rows, counts: dict[str, int], limit: int | None = None) -> tuple[list[int], list[int]]:
+    """(taken, held back) from [(id, artist keys)] in order: a song is held back while any of its artists already has
+    max_per_artist. `counts` (songs per artist so far) is updated."""
+    cap = CFG.get("max_per_artist") or 10 ** 9
+    taken, back = [], []
+    for i, keys in rows:
+        if any(counts.get(a, 0) >= cap for a in keys):
+            back.append(i)
+        elif limit is None or len(taken) < limit:
+            taken.append(i)
+            for a in keys:
+                counts[a] = counts.get(a, 0) + 1
+    return taken, back
+
+
 def untried(conn: sqlite3.Connection) -> list[int]:
-    """DJ set songs not downloaded yet, in order."""
+    """DJ set songs that can be downloaded now, in order: not tried yet, and none of their artists already has
+    max_per_artist waiting."""
+    from .veto import PLAYABLE
+
     order = db.get_setting(conn, "djsets_order") or []
     if not order:
         return []
-    state = dict(conn.execute(f"SELECT id, status FROM candidates WHERE id IN ({','.join('?' * len(order))})",
-                              order).fetchall())
-    return [c for c in order if state.get(c) in UNTRIED]
+    rows = {r[0]: r for r in conn.execute(f"SELECT id, artist, title, status FROM candidates"
+                                          f" WHERE id IN ({','.join('?' * len(order))})", order)}
+    left = [c for c in order if c in rows and rows[c][3] in UNTRIED]
+    cap = CFG.get("max_per_artist")
+    if not left or not cap:
+        return left
+    held_rows = conn.execute(f"SELECT t.id, t.artist, t.title FROM tracks t WHERE {PLAYABLE} AND t.candidate_id IN"
+                             " (SELECT candidate_id FROM suggestions WHERE source = 'djsets')").fetchall()
+    counts: dict[str, int] = {}
+    for keys in artist_keys(conn, held_rows).values():
+        for a in keys:
+            counts[a] = counts.get(a, 0) + 1
+    full = {a for a, n in counts.items() if n >= cap}
+    if not full:
+        return left
+    keys = artist_keys(conn, [rows[c][:3] for c in left])
+    return [c for c in left if not keys[c] & full]
 
 
 def places(conn: sqlite3.Connection) -> int:

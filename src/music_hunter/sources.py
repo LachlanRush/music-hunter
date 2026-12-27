@@ -159,10 +159,17 @@ class LastFM:
         _pause()
         resp = self.stats.timed(requests.get, LASTFM_URL, timeout=30, params={
             "method": method, **params, "autocorrect": 1, "api_key": self.key, "format": "json"})
-        resp.raise_for_status()
-        data = resp.json()
+        try:
+            data = resp.json()
+        except ValueError:
+            data = {}
+        # (read before the HTTP status: Last.fm says why in the body, e.g. 403 with a suspended key — and the status
+        # error's own text carried the key in its URL into the log. A RuntimeError, so an unanswered track.getInfo is
+        # "no length known", not a lost candidate; thread #157)
         if "error" in data:
             raise RuntimeError(f"Last.fm {method} error {data['error']}: {data.get('message')}")
+        if resp.status_code >= 400:
+            raise RuntimeError(f"Last.fm {method}: HTTP {resp.status_code}")
         return data
 
     def similar_by_artist(self, seed_artist: str) -> list[Item]:

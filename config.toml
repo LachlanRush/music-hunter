@@ -157,17 +157,20 @@ add_seed_stars = 3               # an Add's one-off pull is weighted like a seed
 # §21, thread #120 (2026-12-22): DJ sets as a wide net for a set folder's Liked songs. Every song found on YouTube Music
 # in the DJ sets saved in its Liked sets and in every suggested set that fits the folder (also those under
 # [set_suggest] min_found, which only decides whether a set is listed), with no limit per set. Ordered by the sets'
-# scores (my songs by stars + rest_weight × songs by artists I know; a song in several sets adds them up), spread
+# scores (my songs by stars + rest_weight × artists I know, once each; a song in several sets adds them up), spread
 # across the sets. (Until thread #120: only songs played near a seed, ≤ 100 per seed, one source among six.)
 enabled = true
 share = 0.5                      # of the pool's places ([pool] target_size) while DJ set songs wait to be downloaded
 saved_bonus = 2.0                # a set I saved counts this much more (it counts even with none of my songs)
 refresh_minutes = 10             # the sets' songs listed again at most this often when the sets change
 min_set_score = 0.05             # a suggested set that fits but scores nothing (disliked artists) still gives its songs
-min_similarity = 0.80            # DJ set songs skip the score cut-off; only the tempo band, the backstop and this loose
-                                 # floor (MAEST cosine to the nearest seed) drop misfits. On the Pi's playlists (snapshot
-                                 # 2026-12-07) ~10–25% of analysed songs sit below 0.80; rated plays there: Off ~50–80%,
-                                 # 1 Add in 66
+min_similarity = 0.88            # DJ set songs skip the score cut-off; the tempo band, the backstop and this floor (MAEST
+                                 # cosine to the nearest seed) drop the rest. 0.80 until 2026-12-27 (thread #157: it
+                                 # dropped 1 of a new folder's first 40, and the picks were the wrong genre). 1,124 rated
+                                 # plays (snapshot 2026-12-07) by closeness to the nearest song then in their playlist:
+                                 # 0.88 and up Off 26% / Add 8%, below Off 42% / Add 4%
+max_per_artist = 2               # DJ set songs by one artist (remixers and editors too) waiting at a time (thread #157:
+                                 # 14 of the first 42 were Kolter's); the next comes once one has played. 0: no limit
 
 [veto]
 # SPEC.md §17.2–17.4 (v4) — every analysed track is scored; the bottom is vetoed (audio dropped, fingerprint
@@ -402,7 +405,9 @@ port = 8765
 # (http://lachlandesktop:8765). Only devices on my tailnet can reach it; nothing is opened on the home network.
 # Added 2026-10-30 at my request (phone access was out of scope in §1). [] = this PC only.
 extra_hosts = ["100.68.159.86"]
-early_start_tracks = 20          # first pull: playback starts once this many tracks are analysed
+early_start_tracks = 12          # first pull: playback starts once this many tracks are playable (20 until 2026-12-27:
+                                 # a set folder's DJ set songs are checked from the first one, thread #157, so 20 took
+                                 # ~120 downloads in a replay; 12 are there after ~20, as 20 were before)
 hide_names_until_rated = false   # names shown from the start (2026-11-11: Find music plays in the bar; was true from 2026-10-29)
 play_to_end = [2, 3]             # ratings that keep playing to the end (Close, Add; Close added 2026-10-30); Off skips
 preload_next = true              # v3: while a track plays, fetch the likely next track's audio into memory

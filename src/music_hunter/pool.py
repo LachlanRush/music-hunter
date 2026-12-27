@@ -493,6 +493,8 @@ def fill(conn: sqlite3.Connection, generation: int, progress=None) -> dict:
     started = time.monotonic()
     with conn:                                        # v3 set leftovers aside once its pool was full; v4 tops up from them
         conn.execute("UPDATE candidates SET status = 'candidate' WHERE status = 'not_selected'")
+        conn.execute("UPDATE candidates SET status = 'candidate', fail_reason = NULL WHERE status = 'match_failed'"
+                     " AND fail_reason LIKE 'error: 403%audioscrobbler%'")   # lost while Last.fm refused (thread #157)
     from . import djsets
     if djsets.enabled(conn):
         try:
@@ -564,17 +566,20 @@ def _fill_pass(conn: sqlite3.Connection, generation: int, progress=None, filler=
         f.progress = progress
         return f
 
-    # 0. DJ set songs (a set folder's Liked songs, thread #120): their own places, in the sets' order, before the seeds'
-    # shares; they skip the veto's cut-off, so only misfits leave again (veto.update_here).
+    # 0. DJ set songs (a set folder's Liked songs, thread #120): their own places, in the sets' order; they skip the
+    # veto's cut-off, so only misfits leave again (veto.update_here). While the seeds' shares are short too, they take
+    # only their share of the pass (thread #157: they took whole passes, so the seeds' lists got nothing until all the
+    # DJ sets' places were full, and playing emptied those again).
     from . import djsets
     dj_added = 0
     if djsets.enabled(conn):
         need = djsets.places(conn) - djsets.held(conn)
-        for cid in djsets.untried(conn) if need > 0 else []:
-            if need <= 0 or limit_hit():
+        if ready_limit and any(have.get(b[0], 0) < target.get(b[0], 0) for b in queues if queues[b]):
+            need = min(need, max(1, round(ready_limit * djsets.CFG.get("share", 0.5))))
+        while need > 0 and not limit_hit():
+            cid = next((c for c in djsets.untried(conn) if c not in tried), None)   # (again each time: who's waiting
+            if cid is None:                                                         # decides who can come next)
                 break
-            if cid in tried:
-                continue
             tried.add(cid)
             filler = get_filler()
             if filler.process(cid, djsets.seed_of(conn, cid)):
