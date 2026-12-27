@@ -10,7 +10,9 @@ connects the two:
 """
 
 import json
+import shutil
 import sqlite3
+import time
 
 from . import db, soundcloud
 from .config import CONFIG, path, relative, resolve
@@ -254,6 +256,71 @@ def drop_orphans(lib: sqlite3.Connection, sess: sqlite3.Connection, playlist_id:
     return {"dropped": len(dropped), "returned": len(returned)}
 
 
+def _save_to_library(lib: sqlite3.Connection, sess: sqlite3.Connection, t: sqlite3.Row, file_path: str | None) -> int:
+    """A new library entry for a Find music track: its details, cover and fingerprint, its audio at `file_path`."""
+    from .library import keep_art
+
+    vals = {**{k: t[k] for k in COPY}, "file_path": file_path}
+    vals["art_path"] = keep_art(vals["art_path"])
+    with lib:
+        lid = lib.execute(f"INSERT INTO tracks ({', '.join(vals)}, origin) VALUES"
+                          f" ({', '.join('?' * len(vals))}, 'library')", list(vals.values())).lastrowid
+        _copy_embedding(sess, t["id"], lib, lid)
+    return lid
+
+
+def library_track(lib: sqlite3.Connection, sess: sqlite3.Connection, track_id: int) -> int | None:
+    """The library's entry for a Find music track, if it has one: what it was saved as, the same video, or the same
+    song (any version) in one of my playlists."""
+    from . import names
+
+    t = sess.execute("SELECT library_id, video_id, artist, title FROM tracks WHERE id = ?", (track_id,)).fetchone()
+    if t is None:
+        raise ValueError("No such song")
+    row = lib.execute("SELECT id FROM tracks WHERE merged_into IS NULL AND (id = ? OR video_id = ?)"
+                      " ORDER BY id = ? DESC, id LIMIT 1", (t["library_id"], t["video_id"], t["library_id"])).fetchone()
+    if row:
+        return row[0]
+    me = names.song(t["artist"], t["title"])
+    for r in lib.execute("SELECT id, artist, title FROM tracks WHERE merged_into IS NULL AND file_path IS NOT NULL"
+                         " AND id IN (SELECT track_id FROM playlist_tracks) ORDER BY id"):
+        if names.song(r["artist"], r["title"]).same_song(me):
+            return r["id"]
+    return None
+
+
+def keep_in_library(lib: sqlite3.Connection, sess: sqlite3.Connection, track_id: int) -> int:
+    """A Find music track saved to the library, so it can go in another playlist (thread #155): its library ID. The
+    audio is copied: Find music's own copy stays where its − / + (or neither) puts it, and no rating is given here."""
+    from .ratings import _safe, _unique
+
+    lid = library_track(lib, sess, track_id)
+    have = lid is not None and lib.execute("SELECT file_path FROM tracks WHERE id = ?", (lid,)).fetchone()[0]
+    if not have:
+        for attempt in range(3):                       # (a − or next pressed just now may be moving the file)
+            t = sess.execute("SELECT * FROM tracks WHERE id = ?", (track_id,)).fetchone()
+            undo = sess.execute("SELECT undo_path FROM plays WHERE track_id = ? AND undo_path IS NOT NULL"
+                                " ORDER BY id DESC LIMIT 1", (track_id,)).fetchone()
+            src = resolve(t["file_path"] or (undo[0] if undo else "") or "missing")
+            dest = _unique(path("library") / f"{_safe(t['artist'])} - {_safe(t['title'])}{src.suffix}", src)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                shutil.copy2(src, dest)
+                break
+            except FileNotFoundError:
+                time.sleep(0.2)
+        else:
+            raise ValueError("Its audio is no longer on the Pi")
+        if lid is None:
+            lid = _save_to_library(lib, sess, t, relative(dest))
+        else:
+            with lib:
+                lib.execute("UPDATE tracks SET file_path = ? WHERE id = ?", (relative(dest), lid))
+    with sess:
+        sess.execute("UPDATE tracks SET library_id = ? WHERE id = ?", (lid, track_id))
+    return lid
+
+
 def sync_add(lib: sqlite3.Connection, sess: sqlite3.Connection, playlist_id: int, play_id: int) -> None:
     """After a rating (or a change): an Add joins the playlist's Added section; a changed-away Add leaves it."""
     p = sess.execute("SELECT p.rating, t.* FROM plays p JOIN tracks t ON t.id = p.track_id WHERE p.id = ?",
@@ -271,14 +338,7 @@ def sync_add(lib: sqlite3.Connection, sess: sqlite3.Connection, playlist_id: int
                     with lib:
                         lib.execute("UPDATE tracks SET file_path = coalesce(file_path, ?) WHERE id = ?", (p["file_path"], lid))
             else:
-                from .library import keep_art
-
-                vals = {k: p[k] for k in COPY}
-                vals["art_path"] = keep_art(vals["art_path"])
-                with lib:
-                    lid = lib.execute(f"INSERT INTO tracks ({', '.join(vals)}, origin) VALUES"
-                                      f" ({', '.join('?' * len(vals))}, 'library')", list(vals.values())).lastrowid
-                    _copy_embedding(sess, p["id"], lib, lid)
+                lid = _save_to_library(lib, sess, p, p["file_path"])
             with sess:
                 sess.execute("UPDATE tracks SET library_id = ? WHERE id = ?", (lid, p["id"]))
         from .library import add_to_playlist

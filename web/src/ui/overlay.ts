@@ -44,8 +44,9 @@ export function toast(text: string): void {
 /** Edit details (a playlist's name and description). */
 export const editing = new Store<{pid: number; name: string; description: string} | null>(null);
 
-/** Add to… for a song (`pid`: the playlist it was opened from), or for all of a playlist's songs (`trackId` null). */
-export interface AddSheet { trackId: number | null; title: string; artist: string; pid: number; folderId: number | null; count?: number; }
+/** Add to… for a song (`pid`: the playlist it was opened from), or for all of a playlist's songs (`trackId` null).
+ *  `find`: a pick of `pid`'s Find music (thread #155): `trackId` is Find music's, saved to the library when it's added. */
+export interface AddSheet { find?: boolean; trackId: number | null; title: string; artist: string; pid: number; folderId: number | null; count?: number; }
 export const sheet = new Store<AddSheet | null>(null);
 
 /** The playing song's full view. */

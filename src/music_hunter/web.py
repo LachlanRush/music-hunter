@@ -2569,6 +2569,28 @@ def change(body: ChangeBody) -> dict:
     return track_info(conn, conn.execute("SELECT * FROM plays WHERE id = ?", (play_id,)).fetchone())
 
 
+@router.get("/api/where/{track_id}")
+def where(track_id: int) -> list[dict]:
+    """Add to… for a pick (thread #155): the same list as for any song, ticked where the song already is."""
+    lib = db.connect_library()
+    try:
+        return library.track_playlists(lib, find.library_track(lib, db.connect(), track_id) or -1)
+    except ValueError as e:
+        raise HTTPException(404, str(e))
+
+
+@router.post("/api/keep/{track_id}")
+def keep(track_id: int) -> dict:
+    """Saves a pick to the library, so it can go in another playlist: no − or + here. Returns its library ID."""
+    lib, sess = db.connect_library(), db.connect()
+    try:
+        lid = find.keep_in_library(lib, sess, track_id)
+    except ValueError as e:
+        raise HTTPException(409, str(e))
+    db.log_event(sess, "find_song_kept", track_id=track_id, library_id=lid)
+    return {"track_id": lid}
+
+
 @router.post("/api/tags")
 def set_tags(body: TagsBody) -> dict:
     """Optional reason tags for the most recent rating (logged only)."""

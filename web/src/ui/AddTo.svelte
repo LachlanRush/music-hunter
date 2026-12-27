@@ -2,14 +2,15 @@
   // Add to… (thread #143, was Add to playlist… and Add to set…): Home's folders first, the current playlist's on top;
   // tapping one shows what's inside (a playlist folder's playlists; a set folder's Liked songs and my sets) to tick and
   // untick, then Done. For one song, or for all of a playlist's songs (`trackId` null: nothing ticked to begin with,
-  // and the playlist stays as it is). Locked sets aren't offered (§21).
+  // and the playlist stays as it is). For a Find music pick (`find`, thread #155) its own playlist isn't listed (that's
+  // its +), and adding it elsewhere gives it no − or + there. Locked sets aren't offered (§21).
   import { untrack } from "svelte";
-  import { api, cached, hearted, type Folder, type Kind, type Playlist, type PlaylistSummary } from "../core/api";
+  import { api, cached, hearted, type Folder, type Kind, type Playlist, type PlaylistSummary, type Track } from "../core/api";
   import { steady } from "../core/reconnect";
   import { playlistModel } from "../core/library";
   import { askText } from "./dialogs";
   import { CHEVRON } from "./icons";
-  import { sheet, toast } from "./overlay";
+  import { sheet, toast, type AddSheet } from "./overlay";
 
   const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
 
@@ -21,6 +22,7 @@
   let ticked = $state(new Set<number>());
   let inside = $state<number | null>(null);      // the folder open (null: the folders)
   let was = new Set<number>();
+  let here = false;                              // a Find music pick already in the playlist it's found for
   let error = $state("");
   let done = false;
   const whole = $derived($sheet?.trackId === null);
@@ -33,39 +35,43 @@
     done = false;
     inside = null;
     if (!dlg.open) dlg.showModal();
-    untrack(() => void load(s.trackId, s.pid));        // (what load reads mustn't re-run this)
+    untrack(() => void load(s));        // (what load reads mustn't re-run this)
   });
 
   const target = (p: {kind?: Kind}) => !p.kind || p.kind === "playlist" || p.kind === "liked" || p.kind === "mix";
 
   // Shown at once from what the device already knows (Home's playlists and each playlist's songs, kept as they were
   // last seen; feedback #119: it sometimes sat loading), then checked with the Pi; ticks I've changed meanwhile stay.
-  function local(trackId: number | null, pid: number): boolean {
+  function local(s: AddSheet): boolean {
     const l = cached<PlaylistSummary[]>("next:playlists"), f = cached<Folder[]>("next:folders");
     if (!l || !f) return false;
-    const has = (id: number) => trackId !== null && !!cached<Playlist>(`next:playlist:${id}`)?.tracks.some((t) => t.id === trackId);
-    show(l.filter(target).map((p) => ({...p, has: has(p.id)})), f, trackId, pid);
+    // (a pick isn't known here by its number, only by its names)
+    const same = (t: Track) => (s.find ? t.artist === s.artist && t.title === s.title : t.id === s.trackId);
+    const has = (id: number) => s.trackId !== null && !!cached<Playlist>(`next:playlist:${id}`)?.tracks.some(same);
+    show(l.filter(target).map((p) => ({...p, has: has(p.id)})), f, s);
     ticked = new Set(was);
     return true;
   }
 
-  function show(l: Pick[], f: Folder[], trackId: number | null, pid: number) {
-    was = new Set(l.filter((p) => p.has).map((p) => p.id));
+  function show(l: Pick[], f: Folder[], s: AddSheet) {
+    here = !!s.find && l.some((p) => p.id === s.pid && p.has);
+    lists = s.trackId === null || s.find ? l.filter((p) => p.id !== s.pid) : l;
+    was = new Set(lists.filter((p) => p.has).map((p) => p.id));
     folders = f;
-    lists = trackId === null ? l.filter((p) => p.id !== pid) : l;
   }
 
-  async function load(trackId: number | null, pid: number) {
-    const shown = local(trackId, pid);
-    const before = ticked;
+  async function load(s: AddSheet) {
+    const {trackId, pid} = s;
+    const shown = local(s);
     try {
       const [l, f] = await steady(() => Promise.all([
         trackId === null ? api<PlaylistSummary[]>("/api/playlists").then((x) => x.filter(target).map((p) => ({...p, has: false})))
-          : api<Pick[]>(`/api/tracks/${trackId}/playlists`),
+          : api<Pick[]>(s.find ? `/find/${pid}/api/where/${trackId}` : `/api/tracks/${trackId}/playlists`),
         api<Folder[]>("/api/folders")]));
-      if (done || !$sheet || $sheet.trackId !== trackId || $sheet.pid !== pid) return;
-      show(l, f, trackId, pid);
-      if (!shown || ticked === before) ticked = new Set(was);   // (toggled while the Pi answered: keep my ticks)
+      if (done || $sheet !== s) return;
+      const on = [...ticked].filter((id) => !was.has(id)), off = [...was].filter((id) => !ticked.has(id));
+      show(l, f, s);
+      ticked = new Set([...was, ...on].filter((id) => !off.includes(id)));   // (toggled while the Pi answered: kept)
     } catch (e) {
       if (!shown) error = `Couldn't load the playlists: ${(e as Error).message}`;
     }
@@ -148,7 +154,12 @@
       window.dispatchEvent(new Event("mh:playlists"));       // Home's counts
     } else {
       // Still ticked somewhere: a move, not a delete — it just leaves the unticked ones (#76).
-      const ok = await playlistModel(s.pid).changePlaylists(s.trackId, add, drop, ticked.size > 0);
+      let id = s.trackId;
+      if (s.find) {                                          // saved to the library first; it plays on, with no − or +
+        try { id = (await api<{track_id: number}>(`/find/${s.pid}/api/keep/${s.trackId}`, {})).track_id; }
+        catch (e) { toast(`Couldn't add it: ${(e as Error).message}`); return; }
+      }
+      const ok = await playlistModel(s.pid).changePlaylists(id, add, drop, ticked.size > 0 || here);
       if (!ok) toast("Couldn't change where it is");
       else if (add.length) toast(`Added to ${where}`);
     }

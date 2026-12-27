@@ -58,11 +58,15 @@
 
   let g: {x: number; y: number; t: number; axis: "x" | "y" | null; id: number; onArt: boolean} | null = null;
 
-  // The song's ⋯: its EQ, and adding it to other playlists.
+  // The song's ⋯: its EQ, and adding it to other playlists (all there is for a Find music pick, thread #155).
   function more(el: HTMLElement) {
     const src = $s.source, t = $s.track;
     if (!src || !t) return;
     const folderId = playlistModel(src.pid).data.get()?.folder_id ?? null;
+    if (src.kind === "find") {
+      return menuAt(el, [{label: "Add to…",
+        act: () => sheet.set({trackId: t.id, title: t.title, artist: t.artist, pid: src.pid, folderId, find: true})}]);
+    }
     menuAt(el, [
       {label: inList?.eq ? "EQ… (on)" : "EQ…", act: () => eqEdit.set({pid: src.pid, trackId: t.id})},
       {label: "Add to…", act: () => sheet.set({trackId: t.id, title: t.title, artist: t.artist, pid: src.pid, folderId})},
@@ -143,7 +147,7 @@
         <div class="from">{finding ? "Finding music for" : "Playing from"}
           {#if $s.source}<button class="go" onclick={() => { onclose(); go(`/playlist/${$s.source!.pid}${finding ? "" : `?track=${$s.track?.id ?? ""}`}`); }}>{$s.source.name}</button>{/if}
         </div>
-        {#if !finding && $s.source && $s.track}
+        {#if $s.source && $s.track}
           <button class="icon-btn" aria-label="More for this song" onclick={(e) => more(e.currentTarget)}>
             <svg viewBox="0 0 24 24"><circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/></svg></button>
         {:else}<span></span>{/if}
