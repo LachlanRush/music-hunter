@@ -585,3 +585,56 @@ describe("player and the playback log (thread #109)", () => {
     expect(sent[3][1]).toMatchObject({track_id: 2});
   });
 });
+
+describe("the phone app's player (thread #151)", () => {
+  const app = () => {
+    const calls: string[] = [];
+    const b = Object.fromEntries(["load", "setNext", "play", "pause", "seek", "setVolume", "setVotes", "setMix"].map((n) =>
+      [n, (...a: unknown[]) => { calls.push(n === "seek" ? `seek ${a[0]}` : n); }])) as unknown as import("../native").AppBridge;
+    return {calls, b};
+  };
+  const plan = {url: "/audio/2", gainDb: 0, outAt: 150, endAt: 180, inAt: 2, speed: 1};
+
+  it("stops a mix that may be running before loading another song, and only then", async () => {
+    vi.stubGlobal("window", {});
+    vi.stubGlobal("location", {href: "http://x/"});
+    const { NativeEngine } = await import("../native");
+    const {calls, b} = app();
+    const e = new NativeEngine(b);
+    e.load("/audio/1");
+    e.setMix(plan);
+    e.setMix(null);                                          // (doesn't stop one under way in the app)
+    e.load("/audio/1", 140);
+    e.load("/audio/3");
+    expect(calls).toEqual(["load", "setMix", "setMix", "seek 0", "load", "load"]);
+    e.setMix(plan);
+    window.__mhNative!("mixed", {url: "http://x/audio/2", t: 32});
+    expect(e.time).toBeCloseTo(32, 0);
+    e.load("/audio/3");
+    expect(calls.filter((c) => c === "seek 0").length).toBe(1);   // the mix had finished
+  });
+
+  it("a song just loaded doesn't take the last one's place from its late events", async () => {
+    vi.stubGlobal("window", {});
+    vi.stubGlobal("location", {href: "http://x/"});
+    const { NativeEngine } = await import("../native");
+    const e = new NativeEngine(app().b);
+    e.load("/audio/1");
+    window.__mhNative!("pause", {t: 358, d: 400});
+    expect(e.time).toBe(0);
+    expect(e.duration).toBe(0);
+    window.__mhNative!("loaded", {t: 0, d: 200});
+    window.__mhNative!("time", {t: 3, d: 200});
+    expect(e.time).toBeCloseTo(3, 0);
+    expect(e.duration).toBe(200);
+  });
+});
+
+describe("barAt", () => {
+  it("is atBar the other way round, before and after the grid too", async () => {
+    const { atBar, barAt } = await import("../mix");
+    const g = {bpm: 120, bars: [1, 3, 5.2, 7.2]} as import("../api").Grid;
+    for (const i of [-2, 0, 1, 2, 3, 6]) expect(barAt(g, atBar(g, i))).toBeCloseTo(i);
+    expect(barAt(g, 4.1)).toBeCloseTo(1.5);
+  });
+});

@@ -44,6 +44,8 @@ export class NativeEngine implements Engine {
   private gainDb = 0;
   private headroom = 6;
   private vol = 1;
+  private mixGiven = false;       // the app's player has a mix (§20.15) that may be running
+  private settling = false;       // a song was just loaded: the last one's late events still carry its place
   private eqLift = 0;             // dB the EQ's boost is taken down by in the app's player, given back in the volume
 
   constructor(private bridge: AppBridge) {
@@ -59,8 +61,11 @@ export class NativeEngine implements Engine {
 
   private event(type: string, data: Record<string, unknown>): void {
     if (type !== "time") this.trace("ev", type, data.url ?? "");
-    if (typeof data.t === "number") { this.t = data.t; this.at = performance.now(); }
-    if (typeof data.d === "number" && data.d > 0) this.d = data.d;
+    if (type === "loaded" || type === "playing" || type === "advanced" || type === "mixed") this.settling = false;
+    if (!this.settling) {
+      if (typeof data.t === "number") { this.t = data.t; this.at = performance.now(); }
+      if (typeof data.d === "number" && data.d > 0) this.d = data.d;
+    }
     switch (type) {
       case "playing": this.isPaused = false; return this.emit({type: "playing"});
       case "pause": this.isPaused = true; return this.emit({type: "pause"});
@@ -71,6 +76,7 @@ export class NativeEngine implements Engine {
       case "error": return this.emit({type: "error", message: String(data.message ?? "")});
       case "mixed":                                 // a mix finished: the next song is playing, the last one stopped
         this.advanced = null;
+        this.mixGiven = false;
         this.loaded = String(data.url ?? "");
         this.isPaused = false;
         return this.emit({type: "mixed"});
@@ -110,6 +116,10 @@ export class NativeEngine implements Engine {
       return;
     }
     this.advanced = null;
+    // A mix under way isn't stopped by the app's load, only by a seek (up to app 0.5.8 at least): the next song ran on
+    // silently and came in wherever it had got to, near its end, at the next transition heard (thread #151).
+    if (this.mixGiven) { this.mixGiven = false; this.bridge.seek(0); }
+    this.settling = true;
     this.loaded = want;
     this.t = at; this.at = performance.now(); this.d = 0;
     this.bridge.load(want, Math.round(at * 1000), meta?.title ?? "", meta?.artist ?? "", absArt(meta));
@@ -178,6 +188,7 @@ export class NativeEngine implements Engine {
   /** An older app without mixing: the next song simply follows (setNext). */
   setMix(plan: MixPlan | null): void {
     if (typeof this.bridge.setMix !== "function") return;
+    if (plan) this.mixGiven = true;              // (taking it back doesn't stop one under way)
     this.trace("mix", plan ? plan.url.slice(-40) : "", plan?.outAt ?? "");
     this.bridge.setMix(plan ? JSON.stringify({
       url: absolute(plan.url), title: plan.meta?.title ?? "", artist: plan.meta?.artist ?? "", art: absArt(plan.meta),

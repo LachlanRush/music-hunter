@@ -343,7 +343,7 @@ def view(conn, playlist_id: int, track_ids: list[int]) -> dict:
             out.append(transition(conn, a, b, rows[a], rows[b], grids))
     return {"transitions": out,
             "grids": {str(i): (None if g is None else {"source": g["source"], "bpm": g["bpm"]}) for i, g in grids.items()},
-            "preview_bars": int(CFG.get("preview_bars", 4))}
+            "preview_bars": int(CFG.get("preview_bars", 8))}
 
 
 # --- waveforms --------------------------------------------------------------------------------------------------------

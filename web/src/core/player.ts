@@ -256,11 +256,11 @@ export class Player {
   }
 
   /** The song playing and where it is now, in its own audio's seconds (a stretched copy's time scaled back): the
-   *  transition editor's tap on a phrase's first beat. */
-  songTime(): {id: number; t: number; rate: number} | null {
-    const t = this.fm || this.pos < 0 ? null : this.queue[this.pos];
+   *  Beat grid's taps, and (`paused` too) the line moving through the transition editor. */
+  songTime(paused = false): {id: number; t: number; rate: number} | null {
+    const t = this.fm || this.pos < 0 || this.held ? null : this.queue[this.pos];
     const rate = this.tempo.loaded || 1;
-    return t && !this.engine.paused ? {id: t.id, t: this.engine.time * rate, rate} : null;
+    return t && (paused || !this.engine.paused) ? {id: t.id, t: this.engine.time * rate, rate} : null;
   }
 
   /** Whether my own set `pid` is what's playing. */

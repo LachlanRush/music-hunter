@@ -539,7 +539,7 @@ max_wait_s = 10.0
 grids = true             # the PC works out beat grids for songs in my sets (and, to compare, songs with Rekordbox's)
 rekordbox_grids = true   # read Rekordbox's exports from the Songs share for their grids ([sync] rekordbox_inbox)
 auto_bars = 16           # the automatic transition's length: 8, 16, 24 or 32 bars
-preview_bars = 4         # the editor's Play starts this many bars before the transition
+preview_bars = 8         # a transition's Play (the set's page and the editor) starts this many bars before it
 
 [uniqueness]
 # Thread #112 (2026-12-22): how unique my sets are within their set folder. A song in more than max_sets of the

@@ -9,6 +9,16 @@ export function atBar(g: Grid, i: number): number {
   return i >= bars.length ? bars[bars.length - 1] + (i - bars.length + 1) * bar : bars[0] + i * bar;
 }
 
+/** The bar a place in the song falls in, with how far through it (atBar's other way round). */
+export function barAt(g: Grid, t: number): number {
+  const bars = g.bars, bar = 240 / g.bpm, last = bars.length - 1;
+  if (t < bars[0]) return (t - bars[0]) / bar;
+  if (t >= bars[last]) return last + (t - bars[last]) / bar;
+  let lo = 0, hi = last;                         // bars[lo] ≤ t < bars[hi]
+  while (hi - lo > 1) { const m = (lo + hi) >> 1; if (bars[m] <= t) lo = m; else hi = m; }
+  return lo + (t - bars[lo]) / (bars[hi] - bars[lo]);
+}
+
 /** Kept inside both songs: the overlap can run to the end of each one's last whole bar at most. */
 export function clampBars(d: EditorData, aOut: number, bIn: number, bars: number): [number, number, number] {
   const endA = (d.a.last_bar ?? 0) + 1, endB = (d.b.last_bar ?? 0) + 1;

@@ -108,11 +108,11 @@
     if (!tr.ok) return tr.reason === "grid" ? "Waiting for the beat grid" : "No audio";
     return `${tr.bars} bars · ${tr.saved ? "saved" : "auto"}`;
   }
-  // A transition's ▶: the set from a few bars before it, so it's heard straight away (whatever's playing jumps there).
+  // A transition's ▶: the set from 8 bars before it, so it's heard straight away (whatever's playing jumps there).
   function hearTransition(a: number) {
     const tr = p?.mix?.transitions.find((x) => x.a === a);
     if (!p || !tr?.ok) return;
-    player.playMix(p, {first: a, at: previewAt(tr, p.mix?.preview_bars ?? 4)});
+    player.playMix(p, {first: a, at: previewAt(tr, p.mix?.preview_bars ?? 8)});
   }
   const finding = $derived($s.source?.kind === "find" && $s.source.pid === id);
   const passes = (t: Track) => !p?.min_stars || (t.stars || 0) >= p.min_stars;

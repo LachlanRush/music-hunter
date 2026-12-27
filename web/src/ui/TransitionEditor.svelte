@@ -1,14 +1,15 @@
 <script lang="ts">
   // A transition in one of my sets (§20.15): both songs' waveforms on one bar ruler, lined up where the next song
-  // comes in. Drag either song (it snaps to bars), choose 8, 16, 24 or 32 bars, Play to hear it from a few bars before
+  // comes in. Drag either song (it snaps to bars), choose 8, 16, 24 or 32 bars, Play to hear it from 8 bars before
   // (whatever's playing jumps there; while it's heard, each change jumps back there again), then Save it for this pair of songs (used wherever they follow each other), or Reset to the automatic one.
+  // While either song plays, a line moves through both at the place being heard (thread #151).
   // A fade for now: the next song comes in over the first half, this one goes out over the second.
   // Each song's grid is a setting of the song (its ⋯ → Beat grid…, also opened from here); the editor follows it.
   import { untrack } from "svelte";
   import { player } from "../app";
   import { api, type EditorData, type EditorSong } from "../core/api";
   import { playlistModel } from "../core/library";
-  import { atBar, clampBars, decodePeaks, times } from "../core/mix";
+  import { atBar, barAt, clampBars, decodePeaks, times } from "../core/mix";
   import { gridEdit, toast, transitionEdit } from "./overlay";
 
   const PRE = 16, POST = 16;                      // bars shown before and after the overlap
@@ -119,6 +120,24 @@
     x.fillRect((PRE + bars) * slotW - 1, 0, 2, h);
   }
 
+  // --- where it's playing: a line through both songs, in bars from the left edge --------------------------------------
+  let head = $state<number | null>(null);
+  function place(): number | null {
+    const src = s.get().source, now = player.songTime(true);
+    if (!d || !now || !src?.mix || src.pid !== transitionEdit.get()?.pid) return null;
+    const [song, start] = now.id === d.a.id ? [d.a, aOut] : now.id === d.b.id ? [d.b, bIn] : [null, 0];
+    if (!song?.grid) return null;
+    const k = PRE + barAt(song.grid, now.t) - start;
+    return k >= 0 && k <= slots ? k : null;
+  }
+  $effect(() => {
+    if (!d) { head = null; return; }
+    let frame = 0;
+    const step = () => { head = place(); frame = requestAnimationFrame(step); };
+    frame = requestAnimationFrame(step);
+    return () => cancelAnimationFrame(frame);
+  });
+
   // --- dragging: either song moves under the overlap, a bar at a time ---------------------------------------------
   let dragging: {lane: "a" | "b"; x0: number; from: number} | null = null;
   function down(lane: "a" | "b", e: PointerEvent) {
@@ -155,13 +174,13 @@
   function retime() {
     if (d) player.previewTransition(times(d, aOut, bIn, bars));
   }
-  // Play: from a few bars before the overlap, whatever was playing (the song on now jumps there too).
+  // Play: from 8 bars before the overlap, whatever was playing (the song on now jumps there too).
   function play() {
     clearTimeout(soon);
     const e = transitionEdit.get(), p = e && playlistModel(e.pid).data.get();
     if (!d || !p || !d.a.grid) return;
     player.previewTransition(times(d, aOut, bIn, bars));
-    const pre = p.mix?.preview_bars ?? 4;
+    const pre = p.mix?.preview_bars ?? 8;
     player.playMix(p, {first: d.a.id, at: Math.max(0, atBar(d.a.grid, aOut - pre))});
   }
   // While it's being heard, a change is heard at once: back to before the overlap (once the taps stop).
@@ -239,6 +258,7 @@
         <div class="wave" bind:clientWidth={width}>
           <canvas bind:this={canvases[l.lane]} style:height="72px" style:width="100%"
                   onpointerdown={(e) => down(l.lane, e)} onpointermove={move} onpointerup={up} onpointercancel={up}></canvas>
+          {#if head != null}<i class="head" style:transform={`translateX(${head * slotW}px)`}></i>{/if}
         </div>
         <div class="grid-line">
           <span class="faint">{gridNote(l.song.grid)}</span>
@@ -276,9 +296,11 @@
   .who { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; }
   .moves { display: inline-flex; align-items: center; gap: 2px; flex: none; }
   .barno { font: 600 12px var(--body); color: var(--muted); min-width: 52px; text-align: center; font-variant-numeric: tabular-nums; }
-  .wave { border-radius: 6px; background: rgba(0, 0, 0, 0.25); overflow: hidden; }
+  .wave { position: relative; border-radius: 6px; background: rgba(0, 0, 0, 0.25); overflow: hidden; }
   canvas { display: block; touch-action: none; cursor: grab; }
   canvas:active { cursor: grabbing; }
+  .head { position: absolute; top: 0; bottom: 0; left: -1px; width: 3px; border-radius: 2px; background: #ff4d3d;
+    box-shadow: 0 0 6px rgba(255, 77, 61, 0.8); pointer-events: none; will-change: transform; }
   .grid-line { display: flex; gap: 10px; align-items: center; font-size: 12px; }
   .mini { border: 1px solid rgba(255, 255, 255, 0.22); background: none; color: var(--fg); border-radius: 999px;
     padding: 3px 10px; font: 600 12px var(--body); cursor: pointer; }
