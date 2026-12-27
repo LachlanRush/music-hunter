@@ -2,7 +2,7 @@
 // ending without either = heard (Close). The next pick is fetched ahead, names and all, so − and next start it at once
 // while the Pi confirms behind. Back steps through the last few picks, whose − / + can still be changed. A pick that
 // won't play is loaded again until it does (retry.ts, #127).
-import type { Track } from "./api";
+import { failure, type Track } from "./api";
 import type { Engine } from "./engine";
 import { current, Retrier } from "./retry";
 import type { TempoFollower, TempoSource } from "./tempo";
@@ -97,7 +97,7 @@ export class FindDriver {
   private async call<T>(path: string, body?: unknown): Promise<T> {
     const r = await fetch(this.base + path, body === undefined ? {} : {method: "POST",
       headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
-    if (!r.ok) throw new Error(((await r.json().catch(() => ({}))) as {detail?: string}).detail || r.statusText);
+    if (!r.ok) throw await failure(r);
     return (await r.json()) as T;
   }
 

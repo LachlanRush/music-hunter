@@ -2,6 +2,7 @@
 // away and the Pi confirms it behind (on failure the Pi's view comes back with a message). Plain TypeScript, so any
 // screen can use it.
 import { api, busy, cached, keep, type DeletedTrack, type Eq, type Playlist, type Track } from "./api";
+import { away, Reconnect } from "./reconnect";
 import { Store } from "./store";
 
 const nowStamp = () => new Date().toISOString().replace("T", " ").slice(0, 23);
@@ -37,6 +38,7 @@ export class PlaylistModel {
   private watching = 0;
   private watchTimer: ReturnType<typeof setInterval> | undefined;
   private loadFailed = false;     // the message is a failed load's (cleared by the next load), not a failed change's
+  private reconnect = new Reconnect(() => { if (this.watching) void this.load(); else this.reconnect.stop(); });
   private edits = 0;              // changes shown at once so far
   private sending = 0;            // … whose request hasn't been answered yet
 
@@ -58,6 +60,7 @@ export class PlaylistModel {
     const at = this.edits;
     try {
       const p = await api<Playlist>(`/api/playlists/${this.id}`);
+      this.reconnect.stop();
       if (!force && (this.sending > 0 || this.edits !== at)) { this.settleLater(); return; }
       this.data.set(p);
       keep(this.key, p);
@@ -66,7 +69,13 @@ export class PlaylistModel {
       clearTimeout(this.pollTimer);
       if (busy(p.job)) this.pollTimer = setTimeout(() => this.load(), 3000);   // an import's progress
     } catch (e) {
-      this.error.set(`Couldn't load the playlist: ${(e as Error).message}`);
+      let message = `Couldn't load the playlist: ${(e as Error).message}`;
+      if (away(e)) {                                    // the Pi restarting, or no network: tried again by itself
+        if (!this.watching) return;                     // (fetched ahead, not on screen: loaded again when it's opened)
+        message = this.reconnect.failed(e, !this.p);
+        if (!message || (this.error.get() && !this.loadFailed)) return;   // (a failed change's message stays)
+      } else this.reconnect.stop();
+      this.error.set(message);
       this.loadFailed = true;
     }
   }
@@ -82,7 +91,12 @@ export class PlaylistModel {
         } catch { /* tries again */ }
       }, 5000);
     }
-    return () => { if (--this.watching === 0) clearInterval(this.watchTimer); };
+    return () => {
+      if (--this.watching) return;
+      clearInterval(this.watchTimer);
+      this.reconnect.stop();
+      if (this.loadFailed) { this.loadFailed = false; this.error.set(""); }   // (not still there when it's opened again)
+    };
   }
 
   /** After changes shown at once, the Pi's view is fetched once things go quiet (not under my finger). */

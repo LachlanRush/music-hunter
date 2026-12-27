@@ -9,6 +9,7 @@
   import { onMount } from "svelte";
   import { player } from "../app";
   import { api, cached, keep, type SetInfo, type Track } from "../core/api";
+  import { steady } from "../core/reconnect";
   import { go } from "../core/router";
   import { clock } from "../core/sets";
   import { toast } from "./overlay";
@@ -46,15 +47,16 @@
 
   async function load() {
     try {
-      data = await api<Answer>(`/api/folders/${folder}/suggested-sets`);
+      data = await steady(() => api<Answer>(`/api/folders/${folder}/suggested-sets`));
       keep(key, data);
       clearTimeout(again);
       const fetching = data.items.slice(0, data.show ?? 3).some((x) => x.preview && ["waiting", "downloading"].includes(x.preview.state));
-      if ((data.searching && !data.items.length) || fetching) again = setTimeout(load, 15000);   // the first ones, or previews, coming in
+      if (!left && ((data.searching && !data.items.length) || fetching)) again = setTimeout(load, 15000);   // the first ones, or previews, coming in
     } catch { /* the list stays as it was */ }
   }
   let again: ReturnType<typeof setTimeout> | undefined;
-  onMount(() => { void load(); return () => clearTimeout(again); });
+  let left = false;
+  onMount(() => { void load(); return () => { left = true; clearTimeout(again); }; });
   $effect(() => { if (refresh) void load(); });
 
   const mine = (s: Suggestion) => s.matched.filter((m) => m.kind === "song").length;

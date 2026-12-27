@@ -4,6 +4,7 @@ import { BrowserEngine } from "./core/engine";
 import { playlistModel } from "./core/library";
 import { NativeEngine } from "./core/native";
 import { Player } from "./core/player";
+import { steady } from "./core/reconnect";
 import { go, route, upPath } from "./core/router";
 import { fullView, menu, toast } from "./ui/overlay";
 
@@ -54,7 +55,7 @@ async function resume(): Promise<void> {
   } catch { /* storage blocked: resume anyway */ }
   if (route.get().name === "home") go(`/playlist/${last.pid}`, true);
   try {
-    const p = await api<Playlist>(`/api/playlists/${last.pid}`);
+    const p = await steady(() => api<Playlist>(`/api/playlists/${last!.pid}`));
     if (player.state.get().track) return;               // something started meanwhile
     if (last.mode === "find") player.startFind(p, false);
     else if (p.set?.track_id && p.set.track_id === last.track_id) player.playSet(p, undefined, {paused: true});

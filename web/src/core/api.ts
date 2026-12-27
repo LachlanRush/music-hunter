@@ -251,6 +251,14 @@ export class ApiError extends Error {
   }
 }
 
+/** Why a request failed, in words: the Pi's own message, else what its status means (the phone app and Cloudflare send
+ *  no message of their own: it used to read just "Error"). */
+export async function failure(r: Response): Promise<ApiError> {
+  const d = (await r.json().catch(() => null)) as {detail?: unknown} | null;
+  return new ApiError(typeof d?.detail === "string" && d.detail ? d.detail
+    : r.status > 500 ? "can't reach the Pi" : `error ${r.status}`, r.status);
+}
+
 export async function api<T>(path: string, body?: unknown, method?: string): Promise<T> {
   const init: RequestInit = body === undefined && !method ? {} : {
     method: method ?? "POST",
@@ -258,10 +266,7 @@ export async function api<T>(path: string, body?: unknown, method?: string): Pro
     body: body === undefined ? undefined : JSON.stringify(body),
   };
   const r = await fetch(path, init);
-  if (!r.ok) {
-    const d = await r.json().catch(() => ({}));
-    throw new ApiError((d as {detail?: string}).detail || r.statusText, r.status);
-  }
+  if (!r.ok) throw await failure(r);
   return (r.status === 204 ? null : await r.json()) as T;
 }
 

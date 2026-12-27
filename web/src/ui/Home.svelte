@@ -6,6 +6,7 @@
   import { api, busy, cached, keep, type Folder, type Job, type Playlist, type PlaylistSummary } from "../core/api";
   import { learn } from "../core/colour";
   import { playlistModel } from "../core/library";
+  import { Reconnect } from "../core/reconnect";
   import { go, href } from "../core/router";
   import { askText, ask } from "./dialogs";
   import Feedback from "./Feedback.svelte";
@@ -57,10 +58,13 @@
   let timer: ReturnType<typeof setTimeout> | undefined;
   let prefetched = false;
   let saving = 0, edits = 0;                         // moves and deletions shown at once, and the Pi not done yet
+  let left = false;                                  // (another screen now)
+  const reconnect = new Reconnect(() => void load());
   async function load() {
     const at = edits;
     try {
       const [l, f] = await Promise.all([api<PlaylistSummary[]>("/api/playlists"), api<Folder[]>("/api/folders")]);
+      reconnect.stop();
       if (cardDrag || secDrag) return;                  // not under something being dragged
       if (saving || at !== edits) return;               // (a view from before a move would put it back: #120)
       lists = l.filter((p) => !deleting.has(p.id));
@@ -79,7 +83,9 @@
         }, 300 + 150 * i));
       }
     } catch (e) {
-      error = `Can't reach the music-hunter server: ${(e as Error).message}`;
+      if (left) return;
+      const message = reconnect.failed(e, !lists.length);   // (the Pi restarting: tried again by itself)
+      if (message) error = message;
     }
   }
 
@@ -145,7 +151,7 @@
       end: () => void finish(),
       cancel: () => { cardDrag = null; secDrag = null; ghost = null; void load(); },
     });
-    return () => { stop(); clearInterval(poll); clearTimeout(timer); window.removeEventListener("mh:playlists", changed); };
+    return () => { left = true; stop(); clearInterval(poll); clearTimeout(timer); reconnect.stop(); window.removeEventListener("mh:playlists", changed); };
   });
 
   // The sections in my order, each with its playlists (a dragged one shown where it would go).

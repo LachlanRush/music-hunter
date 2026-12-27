@@ -3,6 +3,7 @@
   // sound, the star filter, Set to BPM, imports and Add a song, Recently deleted. Find music comes in milestone 3.
   import { onDestroy, onMount, tick } from "svelte";
   import { api, busy, cached, keep, type Playlist, type Track } from "../core/api";
+  import { steady } from "../core/reconnect";
   import { tint } from "../core/colour";
   import { findSimilar, playlistModel } from "../core/library";
   import { go, route, upPath } from "../core/router";
@@ -167,7 +168,7 @@
     const clock = setInterval(() => { if (busy(p?.job)) now = Date.now(); }, 1000);
     return () => { stop(); clearInterval(clock); };
   });
-  onDestroy(() => { stopWatch(); clearTimeout(findTimer); document.body.classList.remove("glow"); });
+  onDestroy(() => { left = true; stopWatch(); clearTimeout(findTimer); document.body.classList.remove("glow"); });
 
   const byId = (tid: number) => p?.tracks.find((t) => t.id === tid);
   $effect(() => { if ($route) void findSong(); });      // "Playing from …" while already here
@@ -331,11 +332,17 @@
   // svelte-ignore state_referenced_locally
   let find = $state<FindState | null>(cached<FindState>(`next:find:${id}`));
   let findTimer: ReturnType<typeof setTimeout> | undefined;
+  let left = false;                                 // (off the screen: no more looking)
   async function loadFind() {
-    try { find = await api<FindState>(`/api/playlists/${id}/find`); } catch { return; }
+    try { find = await steady(() => api<FindState>(`/api/playlists/${id}/find`)); }
+    catch {
+      clearTimeout(findTimer);
+      if (!left && find?.state === "preparing") findTimer = setTimeout(loadFind, 5000);
+      return;
+    }
     keep(`next:find:${id}`, find);
     clearTimeout(findTimer);
-    if (find.state === "preparing") findTimer = setTimeout(loadFind, 3000);
+    if (!left && find.state === "preparing") findTimer = setTimeout(loadFind, 3000);
   }
   async function findMusic() {
     if (!p) return;

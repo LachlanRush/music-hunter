@@ -5,6 +5,7 @@
   // and the playlist stays as it is). Locked sets aren't offered (§21).
   import { untrack } from "svelte";
   import { api, cached, type Folder, type Kind, type Playlist, type PlaylistSummary } from "../core/api";
+  import { steady } from "../core/reconnect";
   import { playlistModel } from "../core/library";
   import { askText } from "./dialogs";
   import { CHEVRON } from "./icons";
@@ -58,10 +59,10 @@
     const shown = local(trackId, pid);
     const before = ticked;
     try {
-      const [l, f] = await Promise.all([
+      const [l, f] = await steady(() => Promise.all([
         trackId === null ? api<PlaylistSummary[]>("/api/playlists").then((x) => x.filter(target).map((p) => ({...p, has: false})))
           : api<Pick[]>(`/api/tracks/${trackId}/playlists`),
-        api<Folder[]>("/api/folders")]);
+        api<Folder[]>("/api/folders")]));
       if (done || !$sheet || $sheet.trackId !== trackId || $sheet.pid !== pid) return;
       show(l, f, trackId, pid);
       if (!shown || ticked === before) ticked = new Set(was);   // (toggled while the Pi answered: keep my ticks)

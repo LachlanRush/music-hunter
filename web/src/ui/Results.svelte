@@ -2,6 +2,7 @@
   // A playlist's Find music results (SPEC.md §18.30): Off and Add by the track's score when it played.
   import { onMount } from "svelte";
   import { api } from "../core/api";
+  import { steady } from "../core/reconnect";
   import { go } from "../core/router";
   import Feedback from "./Feedback.svelte";
 
@@ -18,7 +19,7 @@
 
   onMount(async () => {
     try {
-      d = await api<Data>(`/api/playlists/${id}/results`);
+      d = await steady(() => api<Data>(`/api/playlists/${id}/results`));
       document.title = `${d.name} · Results · Music Hunter`;
     } catch (e) {
       error = `Couldn't load the results: ${(e as Error).message}`;

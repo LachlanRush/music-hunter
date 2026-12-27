@@ -1,6 +1,7 @@
 <script lang="ts">
   // A note for later review, at the bottom of every screen; the screen and the song playing go with it.
   import { build, player } from "../app";
+  import { failure } from "../core/api";
 
   let open = $state(false);
   let text = $state("");
@@ -15,7 +16,7 @@
     try {
       const r = await fetch("/api/feedback", {method: "POST", headers: {"Content-Type": "application/json"},
         body: JSON.stringify({text, page: location.pathname, context})});
-      if (!r.ok) throw new Error(r.statusText);
+      if (!r.ok) throw await failure(r);
       text = "";
       failed = "";
       open = false;
