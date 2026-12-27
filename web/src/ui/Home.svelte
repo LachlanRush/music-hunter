@@ -41,7 +41,7 @@
     const n = {...cardDrag, ...c};
     if (n.section !== cardDrag.section || n.index !== cardDrag.index || n.into !== cardDrag.into) cardDrag = n;
   };
-  let ghost = $state<{x: number; y: number; image: string | null; label: string} | null>(null);
+  let ghost = $state<{x: number; y: number; image: string | null; label: string; small?: boolean} | null>(null);
 
   function readClosed(): Set<string> {
     try { return new Set((JSON.parse(localStorage.getItem("closedFolders") || "[]") as unknown[]).map(String)); }
@@ -99,7 +99,7 @@
           const sec = sections.find((s) => s.lists.some((q) => q.id === id))!;
           const index = sec.lists.findIndex((q) => q.id === id);
           cardDrag = {id, section: sec.id, index, into: null, from: sec.id, fromIndex: index};
-          ghost = {x, y, image: p.image, label: p.name};
+          ghost = {x, y, image: p.image, label: p.name, small: sec.tab === "sets"};
         } else {
           const id = Number(el.dataset.head);
           const order = sections.map((s) => s.id);
@@ -338,20 +338,22 @@
             <div class="folder-more"><button class="icon-btn" aria-label={`More for ${f.name}`} onclick={(e) => folderMenu(e.currentTarget, f)}>⋯</button></div>
           {/if}
         </div>
-        <div class="grid" data-grid={f.id}>
+        <div class="grid" class:compact={f.tab === "sets"} data-grid={f.id}>
           {#each f.lists as p (p.id)}
             <a class="card" class:dragging={cardDrag?.id === p.id}
                class:drop-before={marker?.before === p.id} class:drop-after={marker?.after === p.id} href={href(`/playlist/${p.id}`)} data-card={p.id} draggable="false"
                onclick={(e) => { e.preventDefault(); go(`/playlist/${p.id}`); }}>
               <div class="cover" class:liked={fixed(p.kind)}>{#if p.image}<img src={p.image} alt="" draggable="false">{:else if p.kind === "liked"}♥{:else if p.kind === "likedsets" || p.kind === "set"}♪{:else}{(p.name || "?")[0].toUpperCase()}{/if}</div>
-              <b>{p.name}</b>
-              {#if p.description}<div class="desc">{p.description}</div>{/if}
-              {#if p.job && busy(p.job)}
-                <div class="bar live" role="progressbar" aria-valuenow={jobPct(p.job)} aria-valuemin={0} aria-valuemax={100}><i style:width={`${jobPct(p.job)}%`}></i></div>
-                <div class="meta">{p.kind === "set" ? setStatus(p.job) : p.job.state === "queued" ? "Waiting to import…" : `Importing ${p.job.progress?.done ?? 0} of ${p.job.progress?.total || "?"}`}</div>
-              {:else if cardMeta(p)}
-                <div class="meta">{cardMeta(p)}</div>
-              {/if}
+              <div class="text">
+                <b>{p.name}</b>
+                {#if p.description && f.tab !== "sets"}<div class="desc">{p.description}</div>{/if}
+                {#if p.job && busy(p.job)}
+                  <div class="bar live" role="progressbar" aria-valuenow={jobPct(p.job)} aria-valuemin={0} aria-valuemax={100}><i style:width={`${jobPct(p.job)}%`}></i></div>
+                  <div class="meta">{p.kind === "set" ? setStatus(p.job) : p.job.state === "queued" ? "Waiting to import…" : `Importing ${p.job.progress?.done ?? 0} of ${p.job.progress?.total || "?"}`}</div>
+                {:else if cardMeta(p)}
+                  <div class="meta">{cardMeta(p)}{#if p.description && f.tab === "sets"}{` · ${p.description}`}{/if}</div>
+                {/if}
+              </div>
             </a>
           {/each}
         </div>
@@ -372,7 +374,7 @@
 </main>
 
 {#if ghost}
-  <div class="ghost" class:folder-ghost={!!secDrag} style:left={`${ghost.x}px`} style:top={`${ghost.y}px`}>
+  <div class="ghost" class:folder-ghost={!!secDrag} class:small={ghost.small} style:left={`${ghost.x}px`} style:top={`${ghost.y}px`}>
     {#if secDrag}<b>{ghost.label}</b>{:else if ghost.image}<img src={ghost.image} alt="">{:else}<div>{ghost.label[0]?.toUpperCase() ?? "?"}</div>{/if}
   </div>
 {/if}
@@ -381,6 +383,7 @@
   .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 16px; padding: 4px 0 10px; }
   .card { display: grid; gap: 4px; align-content: start; text-decoration: none; color: inherit; min-width: 0;
     -webkit-touch-callout: none; user-select: none; -webkit-user-select: none; }
+  .card .text { display: grid; gap: 4px; min-width: 0; }
   .card:hover .cover { filter: brightness(1.08); }
   .cover { aspect-ratio: 1; border-radius: 6px; background: var(--raised); display: grid; place-items: center;
     overflow: hidden; font: 800 42px var(--display); color: var(--faint); margin-bottom: 8px; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45); }
@@ -405,11 +408,24 @@
   .card:global(.held) { transform: scale(.96); transition: transform .15s; }
   @media (max-width: 600px) {
     .grid { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
-    .card { gap: 2px; }
+    .card, .card .text { gap: 2px; }
     .cover { margin-bottom: 6px; font-size: 28px; box-shadow: 0 6px 16px rgba(0, 0, 0, 0.4); }
     .card b { font-size: 13px; }
     .card .meta { font-size: 11px; }
   }
+  /* A set folder's Liked songs, Liked sets and sets (#147): a small icon inline with the name, not a big cover. */
+  .grid.compact { grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 8px; }
+  .compact .card { grid-template-columns: 40px minmax(0, 1fr); gap: 10px; align-items: center; align-content: center;
+    padding: 4px 10px 4px 4px; border-radius: 6px; background: rgba(255, 255, 255, 0.05); }
+  @media (hover: hover) { .compact .card:hover { background: rgba(255, 255, 255, 0.1); } }
+  .compact .cover { width: 40px; margin: 0; border-radius: 4px; font-size: 18px; box-shadow: none; }
+  .compact .card .text { gap: 0; }
+  .compact .card b { font-size: 14px; }
+  .compact .card .meta { font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .compact .card .bar { margin: 3px 0; }
+  .compact .card.drop-before::before { left: -6px; }
+  .compact .card.drop-after::after { right: -6px; }
+  @media (max-width: 600px) { .grid.compact { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
   .home { display: grid; gap: 0; }
   .folder-head { display: flex; align-items: center; gap: 6px; min-height: 36px; cursor: grab; user-select: none;
     -webkit-user-select: none; -webkit-touch-callout: none; border-radius: 6px; }
@@ -431,6 +447,7 @@
     box-shadow: 0 16px 40px rgba(0, 0, 0, 0.6); transform: translate(-50%, -60%) scale(1.04); opacity: .95; }
   .ghost img, .ghost div { width: 120px; height: 120px; object-fit: cover; display: grid; place-items: center;
     background: var(--raised); font: 800 36px var(--display); color: var(--faint); }
+  .ghost.small, .ghost.small img, .ghost.small div { width: 48px; height: 48px; font-size: 20px; }
   .ghost.folder-ghost { width: auto; display: flex; align-items: center; gap: 10px; padding: 10px 16px; background: var(--raised);
     font: 700 15px var(--display); transform: translate(-50%, -50%); }
   .add { display: grid; gap: 12px; padding-top: 12px; }
