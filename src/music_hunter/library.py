@@ -983,7 +983,10 @@ def youtube_video_id(link: str) -> str | None:
 
 def add_song(conn: sqlite3.Connection, link: str, playlist_id: int, progress=None) -> dict:
     """Add one song to a playlist from a Spotify track link, or a YouTube / YouTube Music or SoundCloud link (added by
-    hand, so it comes back even if it was removed from this playlist before). It lands in "To rate", like every added track."""
+    hand, so it comes back even if it was removed from this playlist before). It lands in "To rate", like every added track.
+    A Spotify playlist link adds all its songs, as an import does (thread #145): into the main list, not To rate, and
+    songs removed from this playlist stay out."""
+    from . import spotify
     from .analysis import AnalysisFailed, DownloadFailed, backend
     from .ratings import _safe, _unique
     from .sources import YouTubeMusic
@@ -993,6 +996,8 @@ def add_song(conn: sqlite3.Connection, link: str, playlist_id: int, progress=Non
     sc = soundcloud.parse(link) if vid is None else None
     vid = vid or sc
     if vid is None:
+        if spotify.parse(link)[0] == "playlist":
+            return import_spotify(conn, link, playlist_id, progress)
         return import_spotify(conn, link, playlist_id, progress, skip_removed=False, status="added")
     report = lambda done, total, msg: progress and progress(done, total, msg)
     out = {"added": 0, "reused": 0, "skipped": 0, "failures": []}

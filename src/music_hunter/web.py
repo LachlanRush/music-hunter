@@ -1744,7 +1744,8 @@ class LinkBody(BaseModel):
 
 @app.post("/api/playlists/{playlist_id}/add")
 def add_song(playlist_id: int, body: LinkBody) -> dict:
-    """Add one song from a Spotify track, YouTube / YouTube Music or SoundCloud link (downloaded and analysed as a job)."""
+    """Add one song from a Spotify track, YouTube / YouTube Music or SoundCloud link, or every song of a Spotify playlist
+    (thread #145), into any playlist or Liked songs (downloaded and analysed as a job)."""
     from . import soundcloud, spotify
 
     conn = db.connect()
@@ -1760,11 +1761,16 @@ def add_song(playlist_id: int, body: LinkBody) -> dict:
             ok, link = True, soundcloud.url_of(sc)
     if not ok:
         try:
-            ok = spotify.parse(link)[0] == "track"
+            kind, sid = spotify.parse(link)
         except ValueError:
-            ok = False
-    if not ok:
-        raise HTTPException(400, "Paste a Spotify track, YouTube / YouTube Music or SoundCloud link")
+            raise HTTPException(400, "Paste a Spotify song or playlist, YouTube / YouTube Music or SoundCloud link")
+        if kind == "playlist":                      # read now, so a private or empty one is said straight away
+            try:
+                found = spotify.playlist_track_ids(sid)
+            except Exception as e:  # noqa: BLE001 — gone, private, or Spotify not answering
+                raise HTTPException(502, f"Couldn't read that Spotify playlist: {str(e)[:120]}")
+            if not found:
+                raise HTTPException(400, "No songs found in that Spotify playlist. Is it public?")
     job_id = jobs.enqueue(conn, "add", playlist_id, link=link)
     job_runner.kick()
     return {"job_id": job_id}

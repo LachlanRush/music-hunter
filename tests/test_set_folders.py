@@ -369,3 +369,35 @@ def test_add_all_songs_of_a_playlist(conn):
         assert client.post(f"/api/playlists/{target}/all-songs", json={"source": pl}).status_code == 400
     assert client.post(f"/api/playlists/{s2}/tracks", json={"track_id": b}).status_code == 400
     assert client.post(f"/api/playlists/{pl}/all-songs", json={"source": dj}).status_code == 400
+
+
+def test_a_spotify_playlist_into_liked_songs(conn, monkeypatch):
+    """Thread #145: Liked songs' link box takes a Spotify playlist too; its songs land in the main list, not To rate."""
+    from fastapi.testclient import TestClient
+    from music_hunter import jobs, spotify, web
+
+    liked = parts(conn, library.create_folder(conn, "warehouse", "sets"))["liked"]
+    a, b, c = (track(conn, "X", t) for t in ("A", "B", "C"))
+    sids = {t: "sp" + t * 20 for t in "ABC"}
+    with conn:
+        for t, tid in zip("ABC", (a, b, c)):
+            conn.execute("UPDATE tracks SET spotify_id = ? WHERE id = ?", (sids[t], tid))
+    library.add_to_playlist(conn, liked, a, "added")
+    library.set_stars(conn, liked, a, 4)
+    library.add_to_playlist(conn, liked, c)
+    library.remove_from_playlist(conn, liked, c)
+    monkeypatch.setattr(web.job_runner, "kick", lambda: None)
+    client = TestClient(web.app)
+    link = "https://open.spotify.com/playlist/" + "p" * 22 + "?si=1"
+
+    monkeypatch.setattr(spotify, "playlist_track_ids", lambda sid: [])
+    r = client.post(f"/api/playlists/{liked}/add", json={"link": link})
+    assert r.status_code == 400 and "public" in r.json()["detail"]
+
+    monkeypatch.setattr(spotify, "playlist_track_ids", lambda sid: list(sids.values()))
+    job = client.post(f"/api/playlists/{liked}/add", json={"link": link}).json()["job_id"]
+    jobs.run_job(conn, jobs.get(conn, job))
+    done = jobs.get(conn, job)
+    assert done["state"] == "done" and done["progress"]["reused"] == 1 and done["progress"]["skipped"] == 1
+    rows = {t["id"]: (t["stars"], t["status"]) for t in library.playlist_tracks(conn, liked)}
+    assert rows == {a: (4, "member"), b: (None, "member")}          # its stars kept; the one I'd removed stays out

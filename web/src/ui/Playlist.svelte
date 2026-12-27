@@ -299,7 +299,10 @@
     && (job.state === "failed" || fails.some((f) => /^(download|analysis) failed/.test(f.reason))));
   async function addSong(e: SubmitEvent) {
     e.preventDefault();
-    if (await model.addSong(link.trim())) link = "";
+    // (Also said in a toast: the progress and any error show at the top, out of sight from the box below a long list.)
+    const what = /\/playlist\//.test(link) ? "Importing the playlist…" : "Adding the song…";
+    if (await model.addSong(link.trim())) { link = ""; toast(what); }
+    else if (model.error.get()) toast(model.error.get());
   }
 
   // --- Recently deleted --------------------------------------------------------------------------------------------
@@ -585,7 +588,7 @@
 
     {#if !st && !mixed && !likedSets}
     <form class="add-song" onsubmit={addSong}>
-      <input type="url" bind:value={link} placeholder="Add a song — Spotify, YouTube Music or SoundCloud link" aria-label="Song link" required>
+      <input type="url" bind:value={link} placeholder="Spotify song or playlist, YouTube, SoundCloud link" aria-label="Song or Spotify playlist link" required>
       <button class="btn" type="submit">Add</button>
     </form>
     {/if}
