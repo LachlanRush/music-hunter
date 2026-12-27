@@ -9,6 +9,7 @@ within tolerance), downloads it into library/ and analyses it (loudness, MAEST f
 Tracks already in the library (same Spotify ID or YouTube video) are reused, not downloaded again.
 """
 
+import json
 import re
 import shutil
 import sqlite3
@@ -965,6 +966,34 @@ def import_spotify(conn: sqlite3.Connection, link: str, playlist_id: int, progre
     return out
 
 
+def imports_to_rate(conn: sqlite3.Connection) -> set[int]:
+    """Once (thread #154): songs a Spotify playlist pasted into a playlist or Liked songs put in the main list go into
+    To rate, unless starred since. Returns the playlists changed."""
+    from . import spotify
+
+    if db.get_setting(conn, "imports_to_rate"):
+        return set()
+    changed = set()
+    for j in conn.execute("SELECT * FROM jobs WHERE kind = 'add' AND playlist_id IS NOT NULL").fetchall():
+        try:
+            if spotify.parse(json.loads(j["payload"]).get("link") or "")[0] != "playlist":
+                continue
+        except ValueError:                               # a YouTube or SoundCloud link
+            continue
+        until = j["updated_at"] if j["state"] in ("done", "failed") else "9999"
+        where = (" WHERE playlist_id = ? AND stars IS NULL AND status = 'member'"
+                 " AND substr(added_at, 1, 19) BETWEEN ? AND ?")
+        args = (j["playlist_id"], j["created_at"], until)
+        ids = [r[0] for r in conn.execute("SELECT track_id FROM playlist_tracks" + where, args)]
+        if ids:
+            with conn:
+                conn.execute("UPDATE playlist_tracks SET status = 'added', position = NULL" + where, args)
+            changed.add(j["playlist_id"])
+            db.log_event(conn, "imports_to_rate", playlist_id=j["playlist_id"], track_ids=ids)
+    db.set_setting(conn, "imports_to_rate", True, log=False)
+    return changed
+
+
 def youtube_video_id(link: str) -> str | None:
     """The video ID in a YouTube / YouTube Music link (watch?v=…, youtu.be/…), or None."""
     import re
@@ -984,8 +1013,8 @@ def youtube_video_id(link: str) -> str | None:
 def add_song(conn: sqlite3.Connection, link: str, playlist_id: int, progress=None) -> dict:
     """Add one song to a playlist from a Spotify track link, or a YouTube / YouTube Music or SoundCloud link (added by
     hand, so it comes back even if it was removed from this playlist before). It lands in "To rate", like every added track.
-    A Spotify playlist link adds all its songs, as an import does (thread #145): into the main list, not To rate, and
-    songs removed from this playlist stay out."""
+    A Spotify playlist link adds all its songs (thread #145), into To rate too (#154); songs removed from this playlist
+    stay out."""
     from . import spotify
     from .analysis import AnalysisFailed, DownloadFailed, backend
     from .ratings import _safe, _unique
@@ -997,7 +1026,7 @@ def add_song(conn: sqlite3.Connection, link: str, playlist_id: int, progress=Non
     vid = vid or sc
     if vid is None:
         if spotify.parse(link)[0] == "playlist":
-            return import_spotify(conn, link, playlist_id, progress)
+            return import_spotify(conn, link, playlist_id, progress, status="added")
         return import_spotify(conn, link, playlist_id, progress, skip_removed=False, status="added")
     report = lambda done, total, msg: progress and progress(done, total, msg)
     out = {"added": 0, "reused": 0, "skipped": 0, "failures": []}

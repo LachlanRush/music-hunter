@@ -100,6 +100,7 @@ async def lifespan(app):
     library.ensure_set_folders(conn)                # §21: every set folder has its Liked songs and Liked sets
     library.remove_old_djsets(conn)                 # #116: the DJ sets saved before set folders (once)
     library.share_djset_stars(conn)                 # #113: songs starred in saved DJ sets into Liked songs (once)
+    to_rate = library.imports_to_rate(conn)         # #154: songs from pasted Spotify playlists into To rate (once)
     set_suggest.reenter_removed(conn)               # #100: those from the suggestions go back into them (once)
     set_suggest.recheck_unreleased(conn)            # #107: songs marked unreleased looked for too (once)
     set_suggest.recheck_missed(conn)                # #102: near names ("Backward Step"): missed songs looked for again (once)
@@ -125,6 +126,8 @@ async def lifespan(app):
             try:
                 priority.yield_to_player()
                 ratings.undo_leave_skips(db.connect(p["id"]))
+                if p["id"] in to_rate:              # (in Liked songs, To rate songs aren't seeds until starred)
+                    find.sync_seeds(lib, db.connect(p["id"]), p["id"])
                 veto.update(db.connect(p["id"]))
             except Exception as e:  # noqa: BLE001 — never block start-up
                 db.log_event(lib, "startup_rescore_failed", playlist_id=p["id"], error=str(e)[:200])
@@ -1745,7 +1748,7 @@ class LinkBody(BaseModel):
 @app.post("/api/playlists/{playlist_id}/add")
 def add_song(playlist_id: int, body: LinkBody) -> dict:
     """Add one song from a Spotify track, YouTube / YouTube Music or SoundCloud link, or every song of a Spotify playlist
-    (thread #145), into any playlist or Liked songs (downloaded and analysed as a job)."""
+    (thread #145), into any playlist's or Liked songs' To rate (downloaded and analysed as a job)."""
     from . import soundcloud, spotify
 
     conn = db.connect()

@@ -372,7 +372,7 @@ def test_add_all_songs_of_a_playlist(conn):
 
 
 def test_a_spotify_playlist_into_liked_songs(conn, monkeypatch):
-    """Thread #145: Liked songs' link box takes a Spotify playlist too; its songs land in the main list, not To rate."""
+    """Thread #145: Liked songs' link box takes a Spotify playlist too; its songs land in To rate (#154)."""
     from fastapi.testclient import TestClient
     from music_hunter import jobs, spotify, web
 
@@ -400,7 +400,7 @@ def test_a_spotify_playlist_into_liked_songs(conn, monkeypatch):
     done = jobs.get(conn, job)
     assert done["state"] == "done" and done["progress"]["reused"] == 1 and done["progress"]["skipped"] == 1
     rows = {t["id"]: (t["stars"], t["status"]) for t in library.playlist_tracks(conn, liked)}
-    assert rows == {a: (4, "member"), b: (None, "member")}          # its stars kept; the one I'd removed stays out
+    assert rows == {a: (4, "member"), b: (None, "added")}          # its stars kept; the one I'd removed stays out
 
 
 def test_a_liked_song_heard_from_a_set_keeps_its_copy_when_songs_are_added(conn, monkeypatch):
@@ -422,3 +422,32 @@ def test_a_liked_song_heard_from_a_set_keeps_its_copy_when_songs_are_added(conn,
     library.add_to_mix(conn, p["mix"], b)
     tempo.sync_playlist(conn, p["mix"])
     assert copy.exists() and not old.exists()
+
+
+def test_songs_already_imported_move_to_to_rate_once(conn):
+    """Thread #154: what a pasted Spotify playlist had put in the main list goes to To rate, once, unless starred."""
+    from music_hunter import jobs
+
+    liked = parts(conn, library.create_folder(conn, "warehouse", "sets"))["liked"]
+    before, a, b, after = (track(conn, "X", t) for t in ("Before", "A", "B", "After"))
+    playlist, single = "https://open.spotify.com/playlist/" + "p" * 22, "https://open.spotify.com/track/" + "t" * 22
+    jobs.enqueue(conn, "add", liked, link="https://youtu.be/1ORA5_EFQHo")
+    jobs.enqueue(conn, "add", liked, link=single)
+    job = jobs.enqueue(conn, "add", liked, link=playlist)
+    for t in (before, a, b, after):
+        library.add_to_playlist(conn, liked, t)
+    library.set_stars(conn, liked, b, 4)
+    with conn:
+        conn.execute("UPDATE jobs SET created_at = '2026-12-27 15:18:44', updated_at = '2026-12-27 15:27:59', state = 'done'"
+                     " WHERE id = ?", (job,))
+        conn.execute("UPDATE jobs SET created_at = '2026-12-27 10:00:00', updated_at = '2026-12-27 20:00:00', state = 'done'"
+                     " WHERE id != ?", (job,))
+        for t, at in ((before, "15:18:43.900"), (a, "15:27:59.400"), (b, "15:20:00.000"), (after, "15:28:00.100")):
+            conn.execute("UPDATE playlist_tracks SET added_at = ? WHERE track_id = ?", (f"2026-12-27 {at}", t))
+    assert library.imports_to_rate(conn) == {liked}
+    status = lambda: {r["track_id"]: r["status"] for r in conn.execute("SELECT track_id, status FROM playlist_tracks")}
+    assert status() == {before: "member", a: "added", b: "member", after: "member"}
+    assert {r["id"] for r in find.seed_rows(conn, liked)} == {before, b, after}
+    with conn:
+        conn.execute("UPDATE playlist_tracks SET status = 'member' WHERE track_id = ?", (a,))
+    assert library.imports_to_rate(conn) == set() and status()[a] == "member"
