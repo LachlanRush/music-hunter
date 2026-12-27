@@ -60,6 +60,7 @@ async function resume(): Promise<void> {
     if (last.mode === "find") player.startFind(p, false);
     else if (p.set?.track_id && p.set.track_id === last.track_id) player.playSet(p, undefined, {paused: true});
     else if (last.track_id && p.tracks.some((t) => t.id === last!.track_id && t.audio)) player.play(p, {first: last.track_id, paused: true});
+    else if (last.track_id) player.playPool(p, last.track_id, {paused: true});   // (one of its From Liked songs, if it is)
   } catch { /* the playlist, as it is */ }
 }
 

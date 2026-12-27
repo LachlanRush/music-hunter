@@ -38,7 +38,8 @@
   function playFrom(at: number) {
     const e = gridEdit.get(), p = e && playlistModel(e.pid).data.get();
     if (!p || !song) return;
-    if (p.kind === "mix") player.playMix(p, {first: song.id, at});
+    if (p.liked_pool?.some((t) => t.id === song!.id)) player.playPool(p, song.id, {at});
+    else if (p.kind === "mix") player.playMix(p, {first: song.id, at});
     else if (p.tracks.some((t) => t.id === song!.id)) player.play(p, {first: song.id, at});
   }
 

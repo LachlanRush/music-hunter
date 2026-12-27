@@ -450,8 +450,30 @@ def sync_playlist(lib, pid: int) -> dict:
         for rate in rates if eqt else rates - {1.0}:
             wanted.add((t["id"], rate, eqt))
             status(scope, t["id"], t["file_path"], rate, urgent=False, eqt=eqt)
-    _prune(scope, wanted)
+    _prune(scope, wanted | _pool_copies(lib, pid, scope, s, core))
     return s
+
+
+def _pool_copies(lib, pid: int, scope: str, s: dict, core: dict | None) -> set[tuple[int, float, str]]:
+    """My set's From Liked songs (thread #150) are heard at the set's tempo without being in it: their copies are made
+    only when one plays, and kept (or left rendering) while they're at the current target. Else adding any song to the
+    set deleted the copy of the one being listened to."""
+    from . import eq
+
+    with RENDERER.cv:
+        pending = list(RENDERER.pending)
+    have = {tuple(k) for _, *k in _copies(scope)} | {
+        _key(m) for m in (NAME.match(d.name) for d in pending) if m and m["scope"] == scope}
+    keep = set()
+    for t in lib.execute("SELECT t.id, t.bpm, t.eq, pt.bpm_override FROM playlists p"
+                         " JOIN playlists q ON q.folder_id = p.folder_id AND q.kind = 'liked'"
+                         " JOIN playlist_tracks pt ON pt.playlist_id = q.id JOIN tracks t ON t.id = pt.track_id"
+                         " WHERE p.id = ? AND p.kind = 'mix' AND t.file_path IS NOT NULL", (pid,)):
+        rates = {1.0, rate_for(t["bpm"], s, ignore_off=True)[0]}
+        if t["bpm_override"]:
+            rates.add(override_rate(t["bpm"], t["bpm_override"], core and core["center"]) or 1.0)
+        keep |= {(t["id"], r, eq.tag(eq.load(t["eq"]))) for r in rates}
+    return keep & have
 
 
 def sync_session(sess, session: int) -> None:

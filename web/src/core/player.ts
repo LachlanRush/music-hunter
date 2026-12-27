@@ -17,6 +17,7 @@ export interface Source {
   name: string;
   image: string | null;
   deleted?: boolean;     // playing through Recently deleted
+  pool?: boolean;        // hearing my set's From Liked songs (thread #150): songs not in the set, one after another
   set?: boolean;         // a DJ set's own file (§20.11): the bar names the song playing in it
   mix?: boolean;         // one of my own sets (§20.15): its songs in order, each mixing into the next
   preview?: string;      // a suggested DJ set's downloaded audio (thread #100; its video): played like a set's own file
@@ -152,7 +153,7 @@ export class Player {
     // (not for a song loaded again from its original: its copy may be what wouldn't play)
     if (t && t.audio && this.plain !== t) void this.tempo.retune(t.id, t.audio, this.rateOf(t), this.eqOf(t));
     this.applyEq();
-    if (filter !== this.minStars && !this.source.deleted && !this.source.mix) this.rebuildRest();   // the star filter changed
+    if (filter !== this.minStars && !this.source.deleted && !this.source.mix && !this.source.pool) this.rebuildRest();   // the star filter changed
     if (this.source.mix) this.armMix();
     this.publish();
   }
@@ -160,7 +161,7 @@ export class Player {
   /** Sort by sound like this (`ids`), or back to normal order (null): Play follows the order shown. */
   setOrder(pid: number, ids: number[] | null): void {
     this.order = ids ? {pid, ids} : null;
-    if (this.source?.pid === pid && !this.source.deleted && !this.source.set && !this.source.mix) this.rebuildRest();
+    if (this.source?.pid === pid && !this.source.deleted && !this.source.set && !this.source.mix && !this.source.pool) this.rebuildRest();
     this.publish();
   }
 
@@ -291,6 +292,23 @@ export class Player {
     void this.playAt(0);
   }
 
+  /** A song in my set's From Liked songs (thread #150), from `at` in its own audio's seconds: heard at the set's tempo
+   *  without adding it, then the rest of that list as shown (no shuffle, no star filter, no mixing). */
+  playPool(p: Playlist, trackId: number, opts: {paused?: boolean; at?: number} = {}): void {
+    const list = (p.liked_pool ?? []).filter((t) => t.audio);
+    if (!list.some((t) => t.id === trackId)) return;
+    this.leaveFind();
+    this.source = {kind: "playlist", pid: p.id, name: p.name, image: p.image, pool: true};
+    this.setInfo = null;
+    this.take(p);
+    this.shuffle = false;
+    this.round = null;
+    this.tempo.setSource(playlistCopies(p.id));
+    this.queue = buildQueue(list, list, {first: trackId, upNext: this.upNext});
+    this.upNext = [];
+    void this.playAt(0, !opts.paused, 0, opts.at);
+  }
+
   /** Play a playlist: from the top, from a tapped song (`first`), shuffled or not. */
   play(p: Playlist, opts: {first?: number | null; shuffle?: boolean; paused?: boolean; at?: number} = {}): void {
     this.leaveFind();
@@ -312,7 +330,11 @@ export class Player {
   /** Whether a song is the one playing (tapping it again doesn't restart it). */
   isCurrent(pid: number, trackId: number): boolean {
     return this.source?.kind === "playlist" && this.source.pid === pid && !this.source.deleted && !this.source.set
-      && this.queue[this.pos]?.id === trackId;
+      && !this.source.pool && this.queue[this.pos]?.id === trackId;
+  }
+
+  isCurrentPool(pid: number, trackId: number): boolean {
+    return !!this.source?.pool && this.source.pid === pid && this.queue[this.pos]?.id === trackId;
   }
 
   // --- Find music ------------------------------------------------------------------------------------------------
@@ -428,7 +450,7 @@ export class Player {
 
   /** Shuffle on or off: the song playing stays, the rest is reshuffled (or put back in order). */
   setShuffle(on: boolean): void {
-    if (this.fm || this.source?.mix) return;
+    if (this.fm || this.source?.mix || this.source?.pool) return;
     this.shuffle = on;
     if (this.round) this.round.on = on;
     if (this.pos >= 0 && this.round && !this.source?.deleted && !this.source?.set) {
@@ -501,7 +523,7 @@ export class Player {
   }
 
   private take(p: Playlist): void {
-    this.all = p.tracks;
+    this.all = this.source?.pool ? [...p.tracks, ...(p.liked_pool ?? [])] : p.tracks;   // (added to the set: still known)
     if (p.eq) this.eqCfg = p.eq;
     this.backRestart = p.back_restart_s ?? 5;
     this.headroom = p.phone_headroom_db ?? 6;
@@ -846,7 +868,7 @@ export class Player {
     if (!song || !src) return this.log.observe(null);
     const {key, ...rest} = song;
     const kind = this.fm ? "find" : src.preview ? "preview" : src.set && this.pos === 0 ? "set" : src.mix ? "mix"
-      : src.deleted ? "deleted" : "playlist";
+      : src.deleted ? "deleted" : src.pool ? "liked_pool" : "playlist";
     this.log.observe({key: `${kind}:${key}`, playing: s.playing, loading: s.loading, pos: s.t * rate, d: s.d * rate,
       data: {src: kind, pid: src.pid, playlist: src.name, ...rest, ...(rate !== 1 ? {rate} : {})}});
   }

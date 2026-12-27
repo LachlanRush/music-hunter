@@ -143,6 +143,29 @@ describe("player, milestone 2", () => {
     expect(p.state.get().nextTrack?.id).toBe(10);
   });
 
+  it("hears a set's From Liked songs one after another, at the set's tempo, and keeps going when one is added", async () => {
+    const e = new FakeEngine();
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => ({ok: true, json: async () =>
+      (url.startsWith("/tempo/20") ? {state: "ready", rate: 1.1, url: "/copy/20"} : {state: "ready", rate: 1, url: null})})));
+    const p = new Player(e, {played: () => {}, added: () => {}, notice: () => {}});
+    const pool = [track(20, {rate: 1.1}), track(21, {audio: null}), track(22)];
+    const mix = {transitions: [], grids: {}, preview_bars: 4};
+    const before = playlist([track(1)], {kind: "mix", mix, liked_pool: pool});
+    p.playPool(before, 20);
+    await vi.waitFor(() => expect(e.loaded).toEqual(["/copy/20"]));
+    expect(p.isCurrentPool(7, 20)).toBe(true);
+    expect(p.isCurrent(7, 20)).toBe(false);
+    expect(p.isMix(7)).toBe(false);
+    expect(p.state.get().nextTrack?.id).toBe(22);
+    p.update(playlist([track(1), track(20, {rate: 1.1})], {kind: "mix", mix, liked_pool: pool.slice(1)}));   // + tapped
+    await flush();
+    expect(e.loaded).toEqual(["/copy/20"]);
+    expect(p.state.get().track?.id).toBe(20);
+    e.emit({type: "ended"});
+    await vi.waitFor(() => expect(e.loaded).toEqual(["/copy/20", "/audio/22"]));
+    vi.unstubAllGlobals();
+  });
+
   it("a song queued from another playlist plays next, at the playing playlist's Set to BPM", async () => {
     const e = new FakeEngine();
     vi.stubGlobal("fetch", vi.fn(async (url: string) => ({ok: true, json: async () =>

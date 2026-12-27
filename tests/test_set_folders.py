@@ -401,3 +401,24 @@ def test_a_spotify_playlist_into_liked_songs(conn, monkeypatch):
     assert done["state"] == "done" and done["progress"]["reused"] == 1 and done["progress"]["skipped"] == 1
     rows = {t["id"]: (t["stars"], t["status"]) for t in library.playlist_tracks(conn, liked)}
     assert rows == {a: (4, "member"), b: (None, "member")}          # its stars kept; the one I'd removed stays out
+
+
+def test_a_liked_song_heard_from_a_set_keeps_its_copy_when_songs_are_added(conn, monkeypatch):
+    """Thread #150: From Liked songs plays at the set's tempo; adding a song to the set doesn't delete that copy."""
+    from music_hunter import tempo
+
+    monkeypatch.setattr(tempo, "status", lambda *a, **k: "ready")
+    p = parts(conn, library.create_folder(conn, "warehouse", "sets"))
+    a, b = track(conn, "A", "a"), track(conn, "B", "b")
+    with conn:
+        conn.execute("UPDATE tracks SET bpm = 130")
+    library.add_to_playlist(conn, p["liked"], a)
+    library.add_to_playlist(conn, p["liked"], b)
+    tempo.save(conn, tempo.playlist_key(p["mix"]), True, 135.0)
+    rate = tempo.rate_for(130, tempo.playlist_settings(conn, p["mix"]))[0]
+    copy, old = (tempo.target(f"pl{p['mix']}", a, r) for r in (rate, 1.2))
+    copy.parent.mkdir(parents=True, exist_ok=True)
+    copy.touch(), old.touch()
+    library.add_to_mix(conn, p["mix"], b)
+    tempo.sync_playlist(conn, p["mix"])
+    assert copy.exists() and not old.exists()

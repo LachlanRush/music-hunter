@@ -19,7 +19,8 @@
     if (!e || !d) return;
     untrack(() => {
       const p = playlistModel(e.pid).data.get();
-      const t = p?.tracks.find((x) => x.id === e.trackId) ?? p?.deleted?.find((x) => x.id === e.trackId) ?? null;
+      const t = p?.tracks.find((x) => x.id === e.trackId) ?? p?.deleted?.find((x) => x.id === e.trackId)
+        ?? p?.liked_pool?.find((x) => x.id === e.trackId) ?? null;
       if (!t) { eqEdit.set(null); return; }
       track = t;
       if (p?.eq) cfg = p.eq;
@@ -45,6 +46,7 @@
     const e = eqEdit.get(), p = e && playlistModel(e.pid).data.get();
     if (!p || !track) return;
     if (p.tracks.some((t) => t.id === track!.id)) player.play(p, {first: track.id});
+    else if (p.liked_pool?.some((t) => t.id === track!.id)) player.playPool(p, track.id);
     else player.playDeleted(p, track.id);
     player.previewEq(track.id, eq);
   }

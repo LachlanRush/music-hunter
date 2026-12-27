@@ -54,7 +54,9 @@
   $effect.pre(() => { void tint(p?.image ?? null); });   // (before drawing, so a known colour is there at once)
   $effect(() => { if (p) document.title = `${p.name} · Music Hunter`; });
 
-  const mine = $derived($s.source?.kind === "playlist" && $s.source.pid === id && !$s.source.deleted);
+  const mine = $derived($s.source?.kind === "playlist" && $s.source.pid === id && !$s.source.deleted && !$s.source.pool);
+  // A song from my set's From Liked songs playing (thread #150): its id. (Play and the Songs then still start the set.)
+  const poolOn = $derived($s.source?.pool && $s.source.pid === id ? $s.track?.id ?? null : null);
   // A DJ set (§20.11): a playlist with the set on top. While its own file plays, the songs playing are lit.
   const st = $derived(p?.kind === "set" ? p.set ?? null : null);
   const setOn = $derived(!!st && mine && !!$s.source?.set && $s.pos === 0);
@@ -179,7 +181,7 @@
     if (!want) return;
     history.replaceState(history.state, "", location.pathname);
     await tick();
-    const row = main?.querySelector(`li[data-row="${want}"]`);
+    const row = main?.querySelector(`li[data-row="${want}"], li[data-pool="${want}"]`);
     if (!row) return;
     row.scrollIntoView({block: "center"});
     found = want;
@@ -219,8 +221,15 @@
     if (mixed) return player.playMix(p, {first: t.id});
     player.play(p, {first: t.id});
   }
+  function playPooled(t: Track) {
+    if (!p || !t.audio) return;
+    if (player.isCurrentPool(id, t.id)) { if (!$s.playing) player.toggle(); return; }
+    player.playPool(p, t.id);
+  }
   function rowClick(e: MouseEvent) {
-    if ((e.target as HTMLElement).closest(".stars, .more")) return;
+    if ((e.target as HTMLElement).closest(".stars, .more, .add-one")) return;
+    const pooled = (e.target as HTMLElement).closest("[data-pool]") as HTMLElement | null;
+    if (pooled) { const t = p?.liked_pool?.find((x) => x.id === Number(pooled.dataset.pool)); if (t) playPooled(t); return; }
     const hear = (e.target as HTMLElement).closest("[data-hear]") as HTMLElement | null;
     if (hear) { hearTransition(Number(hear.dataset.hear)); return; }
     const tr = (e.target as HTMLElement).closest("[data-trans]") as HTMLElement | null;
@@ -506,7 +515,7 @@
           <h2>Songs {#if p.tracks.length}<span class="meta">{plural(p.tracks.length, "song")}</span>{/if}</h2>
           <ol class="tracks mixlist">
             {#each mixList as t, i (t.id)}
-              <TrackRow {t} playing={mine && $s.track?.id === t.id} found={found === t.id} dragging={drag?.id === t.id}
+              <TrackRow {t} playing={(mine && $s.track?.id === t.id) || poolOn === t.id} found={found === t.id} dragging={drag?.id === t.id}
                         marked={sharedIds.has(t.id)}
                         onstar={(n) => model.setStars(t.id, n)} onmore={(el) => menuAt(el, trackItems(t))} />
               {#if i + 1 < mixList.length && !drag}
@@ -531,7 +540,7 @@
             <h2>From Liked songs <span class="meta">{plural(p.liked_pool.length, "song")}</span></h2>
             <ol>
               {#each p.liked_pool as t (t.id)}
-                <li class="pool-row" class:unavailable={!t.audio}>
+                <li class="pool-row" data-pool={t.id} class:playing={poolOn === t.id} class:found={found === t.id} class:unavailable={!t.audio}>
                   {#if t.art}<img class="art" src={t.art} alt="" loading="lazy">{:else}<span class="art">♪</span>{/if}
                   <div class="t"><b>{t.title}</b><span>{t.artist}</span>
                     <span class="sub">{t.stars ? "★".repeat(t.stars) + " • " : ""}{t.bpm_shown ? `${t.bpm_shown} BPM` : ""}{#if t.in_sets}<span
@@ -654,15 +663,17 @@
   .kicker { font: 600 12px var(--body); text-transform: uppercase; letter-spacing: .08em; color: var(--muted); margin-bottom: 4px; }
   .cover.liked { background: linear-gradient(135deg, #3b2a6b, #1f5d64); color: rgba(255, 255, 255, 0.85); }
   .from-liked .pool-row { display: grid; grid-template-columns: 44px minmax(0, 1fr) auto; gap: 12px; align-items: center;
-    padding: 6px 8px; margin-inline: -8px; border-radius: 6px; }
-  @media (hover: hover) { .from-liked .pool-row:hover { background: rgba(255, 255, 255, 0.07); } }
+    padding: 6px 8px; margin-inline: -8px; border-radius: 6px; cursor: pointer; }
+  .from-liked .pool-row.playing .t b { color: var(--accent); }
+  .from-liked .pool-row.found { background: var(--accent-soft); }
+  @media (hover: hover) { .from-liked .pool-row:not(.unavailable):hover { background: rgba(255, 255, 255, 0.07); } }
   .from-liked .art { width: 44px; height: 44px; border-radius: 4px; background: var(--raised); object-fit: cover; display: grid;
     place-items: center; color: var(--faint); }
   .from-liked .t { display: grid; min-width: 0; }
   .from-liked .t b { font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .from-liked .t span { color: var(--muted); font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .from-liked .t .sub { color: var(--faint); font-size: 12px; }
-  .from-liked .unavailable { opacity: .45; }
+  .from-liked .unavailable { opacity: .45; cursor: default; }
   .from-liked .t .sub .in-sets { display: inline; color: var(--muted); font-size: inherit; white-space: nowrap; }
   .in-sets i, .overlap i { display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: #d9a441;
     margin-right: 5px; vertical-align: 1px; }

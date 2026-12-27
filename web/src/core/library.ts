@@ -237,7 +237,8 @@ export class PlaylistModel {
     try {
       const r = await api<{eq: Eq | null}>(`/api/tracks/${trackId}/eq`, eq ?? {low: 0, mid: 0, high: 0}, "PUT");
       const put = <T extends Track>(x: T): T => (x.id === trackId ? {...x, eq: r.eq} : x);
-      this.change((p) => ({...p, tracks: p.tracks.map(put), deleted: p.deleted?.map(put)}));
+      this.change((p) => ({...p, tracks: p.tracks.map(put), deleted: p.deleted?.map(put),
+                          liked_pool: p.liked_pool?.map(put)}));
       this.settleLater(300);
       return true;
     } catch (e) {
