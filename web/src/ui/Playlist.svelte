@@ -2,7 +2,7 @@
   // A playlist: its songs (To rate, Tracks, songs still downloading), stars, menus, dragging within stars, Sort by
   // sound, the star filter, Set to BPM, imports and Add a song, Recently deleted. Find music comes in milestone 3.
   import { onDestroy, onMount, tick } from "svelte";
-  import { api, busy, cached, keep, type Playlist, type Track } from "../core/api";
+  import { api, busy, cached, hearted, keep, type Playlist, type Track } from "../core/api";
   import { steady } from "../core/reconnect";
   import { tint } from "../core/colour";
   import { findSimilar, playlistModel } from "../core/library";
@@ -369,7 +369,7 @@
   {#if p}
     <section class="head">
       <button class="backlink" aria-label="Back" onclick={() => go(up)}>‹</button>
-      <div class="cover" class:liked={p.kind === "liked" || likedSets}>{#if p.image}<img src={p.image} alt="">{:else if p.kind === "liked"}♥{:else if likedSets}♪{:else}{p.name.slice(0, 1).toUpperCase()}{/if}</div>
+      <div class="cover" class:liked={hearted(p) || likedSets}>{#if p.image}<img src={p.image} alt="">{:else if hearted(p)}♥{:else if likedSets}♪{:else}{p.name.slice(0, 1).toUpperCase()}{/if}</div>
       <div class="head-text">
         {#if p.set_folder}<div class="kicker">{p.set_folder.name}</div>{/if}
         <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->

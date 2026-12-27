@@ -4,7 +4,7 @@
   // untick, then Done. For one song, or for all of a playlist's songs (`trackId` null: nothing ticked to begin with,
   // and the playlist stays as it is). Locked sets aren't offered (§21).
   import { untrack } from "svelte";
-  import { api, cached, type Folder, type Kind, type Playlist, type PlaylistSummary } from "../core/api";
+  import { api, cached, hearted, type Folder, type Kind, type Playlist, type PlaylistSummary } from "../core/api";
   import { steady } from "../core/reconnect";
   import { playlistModel } from "../core/library";
   import { askText } from "./dialogs";
@@ -170,7 +170,7 @@
       {#each open.lists as p (p.id)}
         <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_to_interactive_role -->
         <li class:on={ticked.has(p.id)} role="checkbox" aria-checked={ticked.has(p.id)} tabindex="0" onclick={() => toggle(p.id)}>
-          {#if p.image}<img class="pic" src={p.image} alt="">{:else}<span class="pic">{(p.name || "?")[0].toUpperCase()}</span>{/if}
+          {#if p.image}<img class="pic" src={p.image} alt="">{:else if hearted(p)}<span class="pic liked">♥</span>{:else}<span class="pic">{(p.name || "?")[0].toUpperCase()}</span>{/if}
           <b>{p.name}</b><span class="tick"></span>
         </li>
       {/each}
@@ -204,6 +204,7 @@
   li.empty:hover, li.error:hover { background: none; }
   .pic { width: 44px; height: 44px; border-radius: 4px; background: var(--surface); object-fit: cover; display: grid;
     place-items: center; color: var(--faint); font: 800 18px var(--display); }
+  .pic.liked { background: linear-gradient(135deg, #3b2a6b, #1f5d64); color: rgba(255, 255, 255, 0.85); }
   .pic svg { width: 22px; height: 22px; fill: var(--muted); }
   b { font: 500 15px var(--body); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .t { display: grid; gap: 2px; min-width: 0; }

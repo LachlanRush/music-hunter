@@ -125,6 +125,10 @@ export interface Playlist {
 /** playlist · DJ set · my own set · a set folder's Liked songs · its Liked sets (§21) */
 export type Kind = "playlist" | "set" | "mix" | "liked" | "likedsets";
 
+/** Shown with the heart cover while it has no picture: a set folder's Liked songs, and a playlist I named Liked (#148). */
+export const hearted = (p: {name: string; kind?: Kind}) =>
+  p.kind === "liked" || ((p.kind ?? "playlist") === "playlist" && /^liked( songs)?$/i.test(p.name.trim()));
+
 export interface DjSetSummary {
   id: number;
   name: string;

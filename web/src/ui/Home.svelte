@@ -3,7 +3,7 @@
   // go). Each section opens and closes with its arrow (remembered on this device); drag a playlist into a folder, out
   // of one or to a new place, and a section by its name row; a playlist's options by right-click or a held finger.
   import { onMount } from "svelte";
-  import { api, busy, cached, keep, type Folder, type Job, type Playlist, type PlaylistSummary } from "../core/api";
+  import { api, busy, cached, hearted, keep, type Folder, type Job, type Playlist, type PlaylistSummary } from "../core/api";
   import { learn } from "../core/colour";
   import { playlistModel } from "../core/library";
   import { Reconnect } from "../core/reconnect";
@@ -42,7 +42,7 @@
     const n = {...cardDrag, ...c};
     if (n.section !== cardDrag.section || n.index !== cardDrag.index || n.into !== cardDrag.into) cardDrag = n;
   };
-  let ghost = $state<{x: number; y: number; image: string | null; label: string; small?: boolean} | null>(null);
+  let ghost = $state<{x: number; y: number; image: string | null; label: string; small?: boolean; heart?: boolean} | null>(null);
 
   function readClosed(): Set<string> {
     try { return new Set((JSON.parse(localStorage.getItem("closedFolders") || "[]") as unknown[]).map(String)); }
@@ -105,7 +105,7 @@
           const sec = sections.find((s) => s.lists.some((q) => q.id === id))!;
           const index = sec.lists.findIndex((q) => q.id === id);
           cardDrag = {id, section: sec.id, index, into: null, from: sec.id, fromIndex: index};
-          ghost = {x, y, image: p.image, label: p.name, small: sec.tab === "sets"};
+          ghost = {x, y, image: p.image, label: p.name, small: sec.tab === "sets", heart: hearted(p)};
         } else {
           const id = Number(el.dataset.head);
           const order = sections.map((s) => s.id);
@@ -349,7 +349,7 @@
             <a class="card" class:dragging={cardDrag?.id === p.id}
                class:drop-before={marker?.before === p.id} class:drop-after={marker?.after === p.id} href={href(`/playlist/${p.id}`)} data-card={p.id} draggable="false"
                onclick={(e) => { e.preventDefault(); go(`/playlist/${p.id}`); }}>
-              <div class="cover" class:liked={fixed(p.kind)}>{#if p.image}<img src={p.image} alt="" draggable="false">{:else if p.kind === "liked"}♥{:else if p.kind === "likedsets" || p.kind === "set"}♪{:else}{(p.name || "?")[0].toUpperCase()}{/if}</div>
+              <div class="cover" class:liked={fixed(p.kind) || hearted(p)}>{#if p.image}<img src={p.image} alt="" draggable="false">{:else if hearted(p)}♥{:else if p.kind === "likedsets" || p.kind === "set"}♪{:else}{(p.name || "?")[0].toUpperCase()}{/if}</div>
               <div class="text">
                 <b>{p.name}</b>
                 {#if p.description && f.tab !== "sets"}<div class="desc">{p.description}</div>{/if}
@@ -381,7 +381,7 @@
 
 {#if ghost}
   <div class="ghost" class:folder-ghost={!!secDrag} class:small={ghost.small} style:left={`${ghost.x}px`} style:top={`${ghost.y}px`}>
-    {#if secDrag}<b>{ghost.label}</b>{:else if ghost.image}<img src={ghost.image} alt="">{:else}<div>{ghost.label[0]?.toUpperCase() ?? "?"}</div>{/if}
+    {#if secDrag}<b>{ghost.label}</b>{:else if ghost.image}<img src={ghost.image} alt="">{:else if ghost.heart}<div class="liked">♥</div>{:else}<div>{ghost.label[0]?.toUpperCase() ?? "?"}</div>{/if}
   </div>
 {/if}
 
@@ -394,7 +394,7 @@
   .cover { aspect-ratio: 1; border-radius: 6px; background: var(--raised); display: grid; place-items: center;
     overflow: hidden; font: 800 42px var(--display); color: var(--faint); margin-bottom: 8px; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45); }
   .cover img { width: 100%; height: 100%; object-fit: cover; }
-  .cover.liked { background: linear-gradient(135deg, #3b2a6b, #1f5d64); color: rgba(255, 255, 255, 0.85); }
+  .cover.liked, .ghost div.liked { background: linear-gradient(135deg, #3b2a6b, #1f5d64); color: rgba(255, 255, 255, 0.85); }
   .card b { font: 700 15px/1.3 var(--display); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .card .desc { font-size: 12px; line-height: 1.35; color: var(--muted); display: -webkit-box; -webkit-line-clamp: 2; line-clamp: 2;
     -webkit-box-orient: vertical; overflow: hidden; }
