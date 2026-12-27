@@ -378,7 +378,7 @@
 {/if}
 
 <style>
-  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 16px; padding: 6px 0 18px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 16px; padding: 4px 0 10px; }
   .card { display: grid; gap: 4px; align-content: start; text-decoration: none; color: inherit; min-width: 0;
     -webkit-touch-callout: none; user-select: none; -webkit-user-select: none; }
   .card:hover .cover { filter: brightness(1.08); }
@@ -400,8 +400,8 @@
   .folder { position: relative; }
   .folder.drop-above::before, .folder.drop-below::after { content: ""; position: absolute; left: 0; right: 0; height: 4px;
     border-radius: 2px; background: var(--accent, #fff); box-shadow: 0 0 10px rgba(255, 255, 255, 0.4); }
-  .folder.drop-above::before { top: -4px; }
-  .folder.drop-below::after { bottom: -4px; }
+  .folder.drop-above::before { top: -2px; }
+  .folder.drop-below::after { bottom: -2px; }
   .card:global(.held) { transform: scale(.96); transition: transform .15s; }
   @media (max-width: 600px) {
     .grid { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
@@ -410,8 +410,8 @@
     .card b { font-size: 13px; }
     .card .meta { font-size: 11px; }
   }
-  .home { display: grid; gap: 6px; }
-  .folder-head { display: flex; align-items: center; gap: 6px; padding: 6px 0; cursor: grab; user-select: none;
+  .home { display: grid; gap: 0; }
+  .folder-head { display: flex; align-items: center; gap: 6px; min-height: 36px; cursor: grab; user-select: none;
     -webkit-user-select: none; -webkit-touch-callout: none; border-radius: 6px; }
   .folder-toggle { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; min-width: 0; }
   .chev { width: 20px; height: 20px; fill: var(--muted); transition: transform .2s; flex: none; }
