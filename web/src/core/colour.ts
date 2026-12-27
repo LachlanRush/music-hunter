@@ -79,6 +79,10 @@ export async function tint(url: string | null, el: HTMLElement = document.docume
   apply(rgb, el);
 }
 
+/** The purple of the ♥ / ♪ cover's background (.cover.liked): pages showing it take their colours from it (thread #156). */
+const LIKED = [0x3b, 0x2a, 0x6b];
+export const tintLiked = (el: HTMLElement = document.documentElement): void => apply(LIKED, el);
+
 /** Work out a cover's colours ahead (Home does it for every playlist), so its page opens in them. */
 export async function learn(url: string | null): Promise<void> {
   if (!url || known.has(url)) return;

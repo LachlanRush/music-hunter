@@ -4,7 +4,7 @@
   import { onDestroy, onMount, tick } from "svelte";
   import { api, busy, cached, hearted, keep, type Playlist, type Track } from "../core/api";
   import { steady } from "../core/reconnect";
-  import { tint } from "../core/colour";
+  import { tint, tintLiked } from "../core/colour";
   import { findSimilar, playlistModel } from "../core/library";
   import { go, route, upPath } from "../core/router";
   import { previewAt } from "../core/mix";
@@ -51,7 +51,8 @@
     catch (e) { toast(`Couldn't add it: ${(e as Error).message}`); }
     adding = null;
   }
-  $effect.pre(() => { void tint(p?.image ?? null); });   // (before drawing, so a known colour is there at once)
+  // (before drawing, so a known colour is there at once; the ♥ / ♪ cover's own purple while it's shown)
+  $effect.pre(() => { if (p && !p.image && (hearted(p) || likedSets)) tintLiked(); else void tint(p?.image ?? null); });
   $effect(() => { if (p) document.title = `${p.name} · Music Hunter`; });
 
   const mine = $derived($s.source?.kind === "playlist" && $s.source.pid === id && !$s.source.deleted && !$s.source.pool);
