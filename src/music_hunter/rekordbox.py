@@ -225,6 +225,24 @@ def valid(rb: dict | None, file_path: str | None) -> bool:
     return bool(rb and rb.get("markers") and rb.get("source") == file_path)
 
 
+def for_new_file(lib, track_id: int, new: str) -> str | None:
+    """Rekordbox's grid for the same recording in another file (its ~256 kbps M4A in place of the ~130): the times moved
+    by the difference between the two files' lead-ins. None if there's none that holds."""
+    t = lib.execute("SELECT rb_grid, file_path FROM tracks WHERE id = ?", (track_id,)).fetchone()
+    rb = json.loads(t["rb_grid"]) if t["rb_grid"] else None
+    if not valid(rb, t["file_path"]):
+        return None
+    lead = lead_in(resolve(new))
+    lead = _shift() if lead is None else lead
+    d = lead - shift_of(rb)
+    out = {**rb, "source": new, "shift": round(lead, 4),
+           "markers": [[round(max(0.0, m[0] + d), 4), *m[1:]] for m in rb["markers"]],
+           "cues": [{**c, **{k: f"{float(c[k]) + d:.3f}" for k in ("Start", "End") if k in c}} for c in rb.get("cues") or []]}
+    if rb.get("phrase") is not None:
+        out["phrase"] = round(rb["phrase"] + d, 4)
+    return json.dumps(out)
+
+
 def downbeats(rb: dict, duration: float) -> list[float]:
     from .grid import rekordbox_downbeats
 

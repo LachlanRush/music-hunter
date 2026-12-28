@@ -320,25 +320,27 @@ token_provider = "http://bgutil-provider:4416"
 retry_hours = 24
 
 [extended]
-# Feedback #41 (2026-11-11): playlist songs are swapped for their extended mix when YouTube Music has one (extended.py).
+# Thread #164 (2026-12-28; before that official extended mixes only, #41): every song in the set folders, then in the other
+# playlists, gets its longest version from YouTube Music or SoundCloud, down to [soundcloud] min_kbps, and at the same length
+# the better rate (extended.py). Never a shorter one for a better rate.
 enabled = true
-min_longer_s = 20        # at least this much longer than the version I have
+min_longer_pct = 10      # another version: more than this % longer … (the same version from another source: up to 8 %)
+min_longer_s = 30        # … and more than this many seconds: about 16 bars at 130–140 BPM, one transition
+free_longer_s = 20       # … or this many when it's at the same rate or better, so it costs nothing
+max_shorter_s = 20       # never this much shorter (nor min_longer_pct %), whatever its rate
+upload_max_longer = 2.5  # an upload (YouTube, SoundCloud) longer than this many times mine is a loop or a megamix
 min_similarity = 0.95    # MAEST fingerprints this close (cosine): the same recording, not a remix or edit
                          # (2026-11-12, was 0.85; measured: same recording 0.97–0.999 — radio edit vs upload 0.974,
                          # extended 0.988–0.999; another artist's edit 0.75, a different song 0.79)
 pause_seconds = 10       # between songs
-# 256 kbps (2026-11-12): a song stuck at ~130 kbps sits on an upload (YouTube only offers 256 kbps for official
-# tracks). It's swapped for the official version of the same recording, the longest one found, even if shorter
-# than mine by up to this share of its length.
-upgrade_max_shorter = 0.25
-soundcloud_recheck_days = 30   # a song from SoundCloud: an official version is looked for on YouTube Music this often
+recheck_days = 30        # songs still under 256 kbps are looked for again this often (one from SoundCloud: it may come out)
 wanted_min_similarity = 0.90   # a version asked for by hand (below): under this it's plainly another song
 
 [extended.wanted]
-# Versions I asked for by hand (thread #158): the YouTube video a song has = the version to have instead.
-# Bryson Hill – I Want You: 2:44 -> 5:05, only on SoundCloud, as a fan's upload at 96 kbps (checked 2026-12-27: the same
-# recording throughout with a 55 s DJ intro and a longer end; fingerprints 0.953).
-"Du0MnEDI0MQ" = "soundcloud:stijn-de-pauw-267090058/bryson-hill-i-want-you"
+# Versions I asked for by hand (thread #158): the video a song has = the version to have instead.
+# Bryson Hill – I Want You: its 5:05 version is only on SoundCloud, as a fan's upload at 96 kbps: under the floor, so back
+# to the 2:44 one at 256 (thread #164).
+"soundcloud:stijn-de-pauw-267090058/bryson-hill-i-want-you" = "Du0MnEDI0MQ"
 
 [sync]
 # §19: playlists with Sync on are kept here on the Pi: Playlists inside my Songs share (Syncthing, Send & Receive with
@@ -600,6 +602,7 @@ fill_within_s = 45
 enabled = true
 results = 10               # uploads read per search
 max_tries = 3              # uploads that fit a song, tried in turn
+min_kbps = 128             # nothing lower is taken by itself (thread #164; SoundCloud serves 96 or 160; a link I paste is)
 format = "bestaudio[format_id!*=preview]"   # (a 30-second preview is never taken)
 # Uploads whose names only roughly match are kept only when they reach [sets] sound_check in that part of the set.
 

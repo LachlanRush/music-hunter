@@ -394,7 +394,7 @@ def compare(conn) -> dict:
     for t in conn.execute("SELECT id, artist, title, duration_s, file_path, grid, rb_grid FROM tracks"
                           " WHERE grid IS NOT NULL AND rb_grid IS NOT NULL"):
         rb, ours = json.loads(t["rb_grid"]), json.loads(t["grid"])
-        if not rekordbox.valid(rb, t["file_path"]) or not ours.get("bpm") or ours.get("first_beat") is None:
+        if rb.get("carried") or not rekordbox.valid(rb, t["file_path"]) or not ours.get("bpm") or ours.get("first_beat") is None:
             continue
         dur = float(t["duration_s"] or 0)
         rbars = [b - rekordbox.shift_of(rb) for b in rekordbox.downbeats(rb, dur)]

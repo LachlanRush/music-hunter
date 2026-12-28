@@ -517,6 +517,12 @@ MIGRATIONS = [
     ("set_candidates", "preview_tried_at", "TEXT"),    # … and when (tried again after preview_retry_hours)
     ("folders", "tab", "TEXT NOT NULL DEFAULT 'playlists'"),   # §20.15: the Home tab it's on: 'playlists' | 'sets'
     ("tracks", "grid_fix", "TEXT"),                    # §20.15: my fix to its beat grid, JSON {"beats": ±1–3, "ms": ±}
+    # thread #164: a longer or better version of each song (extended.py, carry.py)
+    ("tracks", "versions_checked_at", "TEXT"),         # last looked for
+    ("tracks", "versions_rate", "INTEGER"),            # the rate its file had then (0: not settled yet, or a DJ set's song)
+    ("tracks", "versions_seen", "TEXT"),               # JSON: the versions it had before, and those refused by sound
+    ("tracks", "carry", "TEXT"),                       # JSON: the version just replaced (its file, grid, transitions), until the
+                                                       # PC has lined the two up
     ("playlists", "locked", "INTEGER NOT NULL DEFAULT 0"),   # §21: my set is complete (no adding, removing, reordering)
 ]
 

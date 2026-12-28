@@ -1949,6 +1949,7 @@ async def app_publish(request: Request, version_code: int, version_name: str):
 
 class GridBody(BaseModel):
     grid: dict | None = None
+    stretches: list | None = None                      # a swapped song: where its old version sits in this one (align.py)
 
 
 @app.post("/api/worker/grid/claim", dependencies=[Depends(worker_auth)])
@@ -1957,9 +1958,19 @@ def grid_claim():
     return item if item else Response(status_code=204)
 
 
+@app.get("/api/worker/carry/{track_id}", dependencies=[Depends(worker_auth)])
+def carry_audio(track_id: int):
+    """The version a song had before it was swapped, for the PC to line up with the new one (carry.py)."""
+    from . import carry
+    f = carry.old_file(db.connect_library(), track_id)
+    if f is None:
+        raise HTTPException(404, "Nothing held")
+    return FileResponse(f)
+
+
 @app.post("/api/worker/grid/{track_id}", dependencies=[Depends(worker_auth)])
 def grid_result(track_id: int, body: GridBody) -> dict:
-    analysis.grid_receive(db.connect_library(), track_id, body.grid)
+    analysis.grid_receive(db.connect_library(), track_id, body.grid, body.stretches)
     return {"ok": True}
 
 

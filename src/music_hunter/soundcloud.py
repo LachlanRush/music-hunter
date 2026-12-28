@@ -39,6 +39,11 @@ _NOT_SONGS = {"sets", "tracks", "albums", "likes", "reposts", "popular-tracks", 
               "spotlight", "recommended"}
 
 
+def floor() -> int:
+    """The lowest rate anything is taken at by itself (thread #164: 128 AAC; a link I paste is taken as it is)."""
+    return int(CFG.get("min_kbps", 128))
+
+
 def is_key(key: str | None) -> bool:
     return bool(key) and key.startswith(PREFIX)
 
@@ -262,11 +267,36 @@ class Hit:
     duration_s: float | None
     rank: int                       # SAME, NEAR or LOOSE
     kbps: int | None = None
+    own: bool = False               # on the account of one of its artists
 
 
-def find(artist: str, title: str) -> list[Hit]:
+def _own(e: dict, artist: str, title: str) -> bool:
+    return _squeeze(e["uploader"]) in {_squeeze(x) for y in (artist, title) for x in names.split_artists(y)}
+
+
+def versions(artist: str, title: str, fits) -> list[Hit]:
+    """Uploads of a song I have, by the same names (or a letter out, never loosely), of a length that `fits` and at
+    floor() or better: for a longer or better version of it (extended.py, thread #164). Raises when SoundCloud can't be asked."""
+    base = re.sub(r"[^\w]+", " ", f"{artist.split(',')[0]} {names.strip_versions(title)[0]}").strip()
+    found = {e["key"]: e for q in (f"{base} extended", base) for e in search(q)}
+    hits = []
+    for e in found.values():
+        if not e["duration_s"] or not fits(e["duration_s"]) or _rank(e, artist, title) not in (SAME, NEAR):
+            continue
+        try:
+            kbps = details(e["key"])["kbps"]
+        except Exception as x:  # noqa: BLE001
+            if re.search(r"DRM|\b40[34]\b|not available", str(x), re.I):     # copy-protected or gone
+                continue
+            raise                                      # (refused, or no connection: the song is asked for again)
+        if kbps and kbps >= floor():
+            hits.append(Hit(e["key"], *naming(e, (artist, title)), e["duration_s"], SAME, kbps, _own(e, artist, title)))
+    return hits
+
+
+def find(artist: str, title: str, low: list | None = None) -> list[Hit]:
     """A tracklist line's song on SoundCloud: the uploads that fit and can be downloaded, best first (at most
-    `max_tries`). Raises when the search itself fails."""
+    `max_tries`). Those under floor() are left out, their rates put in `low`. Raises when the search itself fails."""
     if not enabled() or not (artist or "").strip() or not (title or "").strip():
         return []
     query = re.sub(r"[^\w]+", " ", f"{artist} {title}").strip()
@@ -277,16 +307,18 @@ def find(artist: str, title: str) -> list[Hit]:
             continue
         r = _rank(e, artist, title)
         if r is not None:
-            own = _squeeze(e["uploader"]) in {_squeeze(x) for y in (artist, title) for x in names.split_artists(y)}
-            fits.append(((r, not own, i), e, r))
+            fits.append(((r, not _own(e, artist, title), i), e, r))
     hits = []
     for _, e, r in sorted(fits, key=lambda x: x[0]):
         try:
             kbps = details(e["key"])["kbps"]
         except Exception:  # noqa: BLE001 — gone or copy-protected: the next one
             continue
-        if kbps:
+        if kbps and kbps < floor():
+            if low is not None and r != LOOSE:
+                low.append(kbps)
+        elif kbps:
             hits.append(Hit(e["key"], *naming(e, (artist, title)), e["duration_s"], r, kbps))
         if len(hits) >= CFG.get("max_tries", 3):
             break
-    return sorted(hits, key=lambda h: (h.rank, h.kbps < 128))
+    return sorted(hits, key=lambda h: h.rank)

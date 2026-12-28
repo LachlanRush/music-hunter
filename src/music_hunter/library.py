@@ -174,7 +174,9 @@ def merge_tracks(conn: sqlite3.Connection, keep: int, drop: int) -> None:
     library under another name): `drop`'s places move to `keep` (a playlist holding both keeps the higher stars and
     the earlier place), Find music sessions point at `keep`, and `drop` stays as a record (no playlists, no audio
     unless something else uses it, `merged_into` set)."""
-    from . import find
+    from . import carry, find
+
+    carry.drop(conn, drop)
 
     with conn:
         for r in conn.execute("SELECT * FROM playlist_tracks WHERE track_id = ?", (drop,)).fetchall():

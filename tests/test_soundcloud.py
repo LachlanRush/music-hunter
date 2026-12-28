@@ -180,6 +180,17 @@ def test_saved_sets_asked_once_at_start_up(scratch, saved, monkeypatch):
     assert {ln["status"] for ln in sets.view(conn, pid)["lines"]} == {"not_found"}
 
 
+def test_nothing_under_128(scratch, saved, monkeypatch):
+    """Thread #164: a gap SoundCloud only has at 96 stays a gap, and says so."""
+    root, conn = scratch
+    monkeypatch.setattr(soundcloud, "details", lambda key: {"kbps": 96})
+    assert soundcloud.find("southstar", "falling") == []
+    pid, backend = make_set(root, conn, monkeypatch, COMMENT, {"vidSET00000": SET})
+    sets.run(conn, pid)
+    assert backend.calls == ["vidSET00000"]
+    assert sets.view(conn, pid)["lines"][2]["reason"] == f"{sets.NOT_ON_EITHER} (only at 96k on SoundCloud)"
+
+
 def test_kept_out_of_youtube_only_work(scratch, monkeypatch):
     """A SoundCloud song never goes to the 256 kbps fetch or Find music's YouTube lists; an official version is looked
     for monthly."""
@@ -196,13 +207,13 @@ def test_kept_out_of_youtube_only_work(scratch, monkeypatch):
     assert library.playlist_tracks(conn, pid)[0]["kbps"] == 160
     assert analysis.quality_claim(conn) is None and not analysis.quality_waiting(conn) and analysis.quality_retry(conn) == 0
     assert library.fix_quality_marks(conn) == 0
-    assert extended.due_upgrade(conn) == [tid]
+    assert extended.due(conn) == [tid]
     with conn:
-        conn.execute("UPDATE tracks SET upgrade_checked_at = datetime('now', '-3 days')")
-    assert extended.due_upgrade(conn) == []
+        conn.execute("UPDATE tracks SET versions_checked_at = datetime('now', '-3 days'), versions_rate = 160")
+    assert extended.due(conn) == []
     with conn:
-        conn.execute("UPDATE tracks SET upgrade_checked_at = datetime('now', '-31 days')")
-    assert extended.due_upgrade(conn) == [tid]
+        conn.execute("UPDATE tracks SET versions_checked_at = datetime('now', '-31 days')")
+    assert extended.due(conn) == [tid]
     sess = db.connect(pid)
     find.sync_seeds(conn, sess, pid)
     from music_hunter.pull import seeds
@@ -211,7 +222,8 @@ def test_kept_out_of_youtube_only_work(scratch, monkeypatch):
 
 def test_a_version_asked_for_by_hand(scratch, monkeypatch):
     """#158: I Want You's extended version is only on SoundCloud. The song keeps its place and stars; its length, file,
-    rate and bars are the new version's; done once, tried again after a failed download, another song refused."""
+    rate and bars are the new version's (its bars wait to be carried over, test_versions.py); done once, tried again after
+    a failed download, another song refused."""
     root, conn = scratch
     f = root / "library" / "short.m4a"
     f.write_bytes(b"0" * 1000)
@@ -248,7 +260,6 @@ def test_a_version_asked_for_by_hand(scratch, monkeypatch):
     assert (t["video_id"], t["duration_s"], t["quality"], t["kbps"]) == (key, 305, 1, 96)
     assert "Extended" in t["file_path"] and (root / t["file_path"]).exists() and not f.exists()
     assert t["grid"] is None and t["grid_checked_at"] is None and t["grid_fix"] is None
-    assert conn.execute("SELECT count(*) FROM transitions").fetchone()[0] == 0
     row = library.playlist_tracks(conn, pid)[0]
     assert row["id"] == tid and row["stars"] == 5
     assert not analysis.quality_waiting(conn)

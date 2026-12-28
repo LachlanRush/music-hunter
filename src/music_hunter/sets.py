@@ -825,7 +825,8 @@ def run(conn: sqlite3.Connection, playlist_id: int, progress=None, pasted: str |
         if p:                                      # (the right way round, as this tracklist's songs so far say)
             artist, title = (p.title, p.artist) if _title_first(conn, playlist_id) else (p.artist, p.title)
         try:
-            hits = soundcloud.find(artist, title)
+            low: list[int] = []
+            hits = soundcloud.find(artist, title, low)
         except Exception as e:  # noqa: BLE001 — the search failed: the reason stays, so the next run asks again
             db.log_event(conn, "soundcloud_search_failed", playlist_id=playlist_id, song=name, error=str(e)[:200])
             return None, None, None
@@ -842,7 +843,8 @@ def run(conn: sqlite3.Connection, playlist_id: int, progress=None, pasted: str |
                 return best, tid, None
             failed = failed or (why if "failed" in why else None)
         db.log_event(conn, "soundcloud_not_found", playlist_id=playlist_id, song=name, tried=tried)
-        return None, None, failed or f"{NOT_ON_EITHER} under this artist and title"
+        return None, None, failed or (f"{NOT_ON_EITHER} (only at {max(low)}k on SoundCloud)" if low else
+                                      f"{NOT_ON_EITHER} under this artist and title")
 
     for i, ln in enumerate(pending):
         name = f"{ln['artist']} – {ln['title']}"
