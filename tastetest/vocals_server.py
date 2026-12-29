@@ -4,16 +4,24 @@ Runs in this environment (Demucs and Essentia live here, not in the app's), star
 running so the models load once. Reads one audio file path per line on stdin, writes one JSON line per file on
 stdout: Demucs vocal share over the track, and Essentia's descriptors from the Discogs-EffNet heads.
 
+On the CPU, behind everything else (2026-12-29): on the GPU it held 2.8 GB for good, which the lessons' model on this PC
+needs. About 12 s for each minute of music instead of 1; the track has been sent by then, so nothing waits for it.
+
     uv run --project tastetest python tastetest/vocals_server.py
 """
 
 import json
+import os
 import sys
+
+os.environ["CUDA_VISIBLE_DEVICES"] = ""   # before anything loads torch or TensorFlow
 
 import numpy as np
 
 from common import decode
-from extract import DEVICE, HEADS, fetch_model
+from extract import HEADS, fetch_model
+
+DEVICE, THREADS = "cpu", 4
 
 WANTED = ("mood_happy", "timbre", "approachability", "voice_instrumental", "gender", "mood_relaxed",
           "mood_aggressive", "danceability", "engagement")
@@ -25,6 +33,8 @@ def main() -> None:
     from demucs.apply import apply_model
     from demucs.pretrained import get_model
 
+    os.nice(19)
+    torch.set_num_threads(THREADS)
     demucs = get_model("htdemucs").to(DEVICE).eval()
     vocal_idx = demucs.sources.index("vocals")
     effnet_pb, _ = fetch_model("feature-extractors/discogs-effnet/discogs-effnet-bs64-1")

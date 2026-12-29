@@ -23,7 +23,7 @@ device = "cuda"
 sample_rate = 16000          # model's native rate
 chunk_seconds = 30.0         # model's native patch length (1876 mel frames)
 min_last_chunk_seconds = 15.0   # a shorter final chunk is dropped (a track shorter than one chunk is padded)
-batch_size = 8               # chunks per GPU batch
+batch_size = 1               # chunks per GPU batch: 1 needs 0.5 GB, and a track still takes ~2 s
 
 [sources]
 # SPEC.md §4.1, §15.5, §16.3–16.4 — v3: ~100 suggestions per source per seed (was ~50)
@@ -362,7 +362,7 @@ rekordbox_check_s = 30
 # §18.34: the PC worker measures each new track's vocal share (Demucs) and mood (Essentia) in the taste-test
 # environment and sends them with the analysis; the Pi logs them for the replay test. Nothing uses them yet.
 enabled = true
-timeout_s = 120
+timeout_s = 900                   # on the CPU: ~12 s for each minute of music
 backlog = 300                     # copies waiting to be measured after their track was sent (2026-11-24); beyond: skipped
 
 [bpm]

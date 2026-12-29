@@ -58,9 +58,9 @@ class Embedder:
         from transformers import ASTForAudioClassification
         from transformers.audio_utils import mel_filter_bank, window_function
 
+        # In RAM, and on the GPU only for as long as a track takes (embed_track): the lessons' model needs the GPU's memory.
         self.device = CFG["device"] if torch.cuda.is_available() else "cpu"
-        self.model = ASTForAudioClassification.from_pretrained(CFG["model"], revision=CFG["revision"]) \
-            .to(self.device).eval()
+        self.model = ASTForAudioClassification.from_pretrained(CFG["model"], revision=CFG["revision"]).eval()
         self.window = window_function(N_FFT, "hann")
         self.mel_fb = mel_filter_bank(num_frequency_bins=N_FFT // 2 + 1, num_mel_filters=MEL_BINS, min_frequency=0,
                                       max_frequency=self.sample_rate / 2, sampling_rate=self.sample_rate,
@@ -89,6 +89,12 @@ class Embedder:
         if len(samples) == 0:
             raise ValueError("empty audio")
         pieces, spans = chunk(samples)
-        chunks = self.embed_chunks(pieces)
+        try:
+            self.model.to(self.device)
+            chunks = self.embed_chunks(pieces)
+        finally:
+            self.model.to("cpu")
+            if self.device != "cpu":
+                torch.cuda.empty_cache()     # or it keeps the most it ever needed, for good
         mean = chunks.mean(axis=0)
         return TrackEmbedding(mean / np.linalg.norm(mean), chunks, spans)
