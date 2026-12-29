@@ -5,9 +5,8 @@ lanes build this data) passes through one bucket per row. A bucket's Add chance 
 overall rate, judged against what each song's other buckets already predict (an Off that passed through one good
 bucket, but whose other buckets were all bad, hardly counts against the good one), and shrunk towards it while few
 songs have passed through ([groups] shrink; leaning on its neighbouring buckets first). Each bucket then counts by
-where it sits between its row's lowest and highest bucket. Rows: length; approachable,
-happy, vocal share, bright (the vocal analysis); artist rated before; closeness to seeds and to likes; number of
-sources; and the veto score in its 0.5 SD bands. A song's grid value is the sum of where its buckets sit; to it is added
+where it sits between its row's lowest and highest bucket. Rows: length; artist rated before; closeness to seeds
+and to likes; number of sources; and the veto score in its 0.5 SD bands. A song's grid value is the sum of where its buckets sit; to it is added
 how its 10 most similar rated songs went (Add rate − Off rate). Both are standardised over every analysed song in the
 score range the evidence covers ([groups] min_z and up), played or not.
 
@@ -18,7 +17,8 @@ playable song). The best qualifying songs keep their audio (or get it back, the 
 [groups] min_supply qualify, more candidates are downloaded (the 'groups' job, up to [groups] fetch_per_day).
 
 Chosen on a replay (2026-11-25, 471 random picks, each scored only from earlier ratings): Add-AUC 0.68–0.70, its top
-10% of random picks Add 21–25% / Off 17–19% (random 8% / 36%, lanes 14% / 24%). Each pick records its group score
+10% of random picks Add 21–25% / Off 17–19% (random 8% / 36%, lanes 14% / 24%), with four more rows measured by a
+vocal analysis (removed 2026-12-29: SPEC.md §18.34); not replayed without them. Each pick records its group score
 (plays.groups) and group picks are marked (plays.picked_by = 'groups'), so Results compares them with the lanes and
 random picks.
 """
@@ -33,8 +33,7 @@ from . import db, names
 from .config import CONFIG
 
 CFG = CONFIG.get("groups", {})
-ROWS = ("length", "approachable", "happy", "vocal share", "bright", "artist known", "seed closeness",
-        "like closeness", "sources", "score")
+ROWS = ("length", "artist known", "seed closeness", "like closeness", "sources", "score")
 Z_EDGES = (0, 0.5, 1, 1.5, 2)
 ADD, OFF = 3, 1
 GONE = ("dropped", "owned", "unavailable", "surplus")
@@ -59,25 +58,15 @@ def _sessions(pid: int | None) -> list:
     return pids
 
 
-def _vocals(conn) -> dict:
-    out = {}
-    for (d,) in conn.execute("SELECT data FROM events WHERE kind = 'vocals'"):
-        d = json.loads(d)
-        out[d.get("video_id")] = d.get("reason", {})
-    return out
-
-
 def _artists(text: str) -> frozenset:
     return frozenset(names.fold(a) for a in names._ARTIST_SPLIT.split(names._BRACKETS.sub("", text or "")) if a.strip())
 
 
-def _attrs(veto_json, duration, voc) -> dict:
+def _attrs(veto_json, duration) -> dict:
     v = json.loads(veto_json) if veto_json else {}
     zc, raw = v.get("z_components", {}), v.get("raw", {})
-    return {"length": duration, "approachable": voc.get("approachability"), "happy": voc.get("mood_happy:happy"),
-            "vocal share": voc.get("vocal_share_mean"), "bright": voc.get("timbre:bright"),
-            "seed closeness": zc.get("seed_closeness"), "like closeness": zc.get("like_closeness"),
-            "sources": raw.get("sources"), "score": v.get("z")}
+    return {"length": duration, "seed closeness": zc.get("seed_closeness"),
+            "like closeness": zc.get("like_closeness"), "sources": raw.get("sources"), "score": v.get("z")}
 
 
 def _training(conn: sqlite3.Connection, pid: int | None) -> list[dict]:
@@ -86,11 +75,10 @@ def _training(conn: sqlite3.Connection, pid: int | None) -> list[dict]:
     for p in _sessions(pid):
         s = conn if p == pid else db.connect(p)
         try:
-            voc = _vocals(s)
             emb = {t: db.from_blob(b) for t, b in s.execute(
                 "SELECT e.track_id, e.embedding FROM track_embeddings e JOIN plays p ON p.track_id = e.track_id"
                 " WHERE p.rating IS NOT NULL")}
-            for r in s.execute("SELECT p.track_id, p.rating, p.rated_at, p.veto, t.artist, t.duration_s, t.video_id"
+            for r in s.execute("SELECT p.track_id, p.rating, p.rated_at, p.veto, t.artist, t.duration_s"
                                " FROM plays p JOIN tracks t ON t.id = p.track_id WHERE p.rating IS NOT NULL"
                                " AND p.is_control = 0"):
                 e = emb.get(r["track_id"])
@@ -98,7 +86,7 @@ def _training(conn: sqlite3.Connection, pid: int | None) -> list[dict]:
                     continue
                 rows.append({"at": r["rated_at"] or "", "r": r["rating"], "e": e / (np.linalg.norm(e) or 1),
                              "arts": _artists(r["artist"]),
-                             "a": _attrs(r["veto"], r["duration_s"], voc.get(r["video_id"], {}))})
+                             "a": _attrs(r["veto"], r["duration_s"])})
         finally:
             if p != pid:
                 s.close()
@@ -193,8 +181,7 @@ def update(conn: sqlite3.Connection) -> dict:
     # Every analysed song in the score range the evidence covers ([groups] min_z and up, not shut out by the tempo
     # band or the backstop), played or not: the standard is set over all of them, so it stays put as the best are
     # played (2026-11-25, my note: a fixed standard, not the top of whatever is left).
-    voc = _vocals(conn)
-    rows_ = conn.execute("SELECT t.id, t.artist, t.duration_s, t.video_id, t.veto, t.veto_state, e.embedding,"
+    rows_ = conn.execute("SELECT t.id, t.artist, t.duration_s, t.veto, t.veto_state, e.embedding,"
                          " t.id IN (SELECT track_id FROM plays) AS played FROM tracks t"
                          " JOIN track_embeddings e ON e.track_id = t.id WHERE t.origin = 'pool' AND t.veto IS NOT NULL"
                          ).fetchall()
@@ -206,7 +193,7 @@ def update(conn: sqlite3.Connection) -> dict:
         if (v.get("z") is None or v["z"] < CFG.get("min_z", 0.0) or rules.get("tempo_band") or rules.get("backstop")
                 or (r["veto_state"] or "playable") in GONE):
             continue
-        a = _attrs(r["veto"], r["duration_s"], voc.get(r["video_id"], {}))
+        a = _attrs(r["veto"], r["duration_s"])
         a["artist known"] = bool(_artists(r["artist"]) & seen)
         e = db.from_blob(r["embedding"])
         grid.append(sum(placed[row].get(_bucket(row, a[row], edges), 0.0) for row in ROWS))

@@ -90,7 +90,6 @@ class Local:
     last_end: dict[str, float] = {}
 
     def __init__(self, folder: Path | None = None):
-        self.vocals_later = None    # the PC worker: (file, video_id) -> measured afterwards, off the critical path
         self.embedder = None
         self.yts = {}
         self.folder = folder        # the PC worker's own folder: its files are deleted once sent, so never cache/
@@ -130,8 +129,8 @@ class Local:
         except Exception as e:  # yt-dlp raises DownloadError and friends
             raise DownloadFailed(str(e), download_s=time.monotonic() - t0) from e
         download_s = time.monotonic() - t0 - wait      # without the pacing wait
-        # (2026-11-24) Only the audio model needs the GPU one track at a time, and the vocals helper takes one track
-        # at a time; loudness, tempo and cover art run alongside, and several tracks (one per download loop) at once.
+        # (2026-11-24) Only the audio model needs the GPU, one track at a time; loudness, tempo and cover art run
+        # alongside, and several tracks (one per download loop) at once.
         # Before, everything ran under one lock: ~6–7 s a track, one track at a time.
         with Local.setup:
             if self.embedder is None:
@@ -145,14 +144,10 @@ class Local:
         side = Local.helpers()
         loud = side.submit(loudness, file)
         bpm_sr = CONFIG["bpm"]["analysis_sample_rate"]
-        # §20.11: a DJ set (an hour or more) gets no tempo or vocals: one tempo means nothing for a set, and the
-        # vocals helper would time out on it.
+        # §20.11: a DJ set (an hour or more) gets no tempo: one tempo means nothing for a set.
         long = (audio.duration(file) or 0) > CONFIG["sets"]["long_minutes"] * 60
         bpm = side.submit(lambda: None if long else estimate(audio.decode(file, bpm_sr), bpm_sr, bpm_prior))
         cover = side.submit(artwork.fetch, yt, video_id, self.folder and self.folder / "art")
-        vocal = None if self.vocals_later or long else side.submit(Local.vocals, file)
-        if self.vocals_later and not long:
-            self.vocals_later(file, video_id)          # measured after the result is sent (the PC worker)
         try:
             sr = self.embedder.sample_rate
             samples = audio.decode(file, sr)
@@ -166,9 +161,6 @@ class Local:
             tempo = bpm.result()
         except Exception as e:
             notes["bpm_failed"] = str(e)[:200]
-        vocals = vocal.result() if vocal else None     # §18.34: logged on the Pi for the replay test
-        if vocals:
-            notes["vocals"] = vocals
         t2 = time.monotonic()
         art, published = None, None
         try:
@@ -180,7 +172,6 @@ class Local:
                       notes)
 
     setup = threading.Lock()
-    vocal_lock = threading.Lock()
     _helpers = None
 
     @staticmethod
@@ -190,11 +181,6 @@ class Local:
             from concurrent.futures import ThreadPoolExecutor
             Local._helpers = ThreadPoolExecutor(CFG.get("analysis_threads", 8), thread_name_prefix="analyse")
         return Local._helpers
-
-    @staticmethod
-    def vocals(file):
-        with Local.vocal_lock:                         # (one helper process, one track at a time)
-            return Vocals.measure(file)
 
 
 class Quality:
@@ -302,101 +288,6 @@ class Quality:
             return download(video_id, folder, {"format": q["free_format"]}), 1, why
 
         return Local.paced(HOME, fetch)[0]          # my sign-in only ever from home
-
-
-class Vocals:
-    """How much of a track is vocals, and how happy, bright and approachable it sounds (SPEC.md §18.34).
-
-    Measured by a helper in the taste-test environment (tastetest/vocals_server.py: Demucs and Essentia, which the
-    app's environment doesn't carry), started once and kept running. Only where that environment exists (the PC);
-    anywhere else, or if it fails, tracks are simply not measured."""
-
-    proc = None
-    broken = False
-
-    @classmethod
-    def measure(cls, file: Path) -> dict | None:
-        import json
-        import select
-        import subprocess
-
-        if not CONFIG.get("vocals", {}).get("enabled", True) or cls.broken:
-            return None
-        from .config import PROJECT
-
-        python = PROJECT / "tastetest" / ".venv" / "bin" / "python"
-        if not python.exists():
-            return None
-        try:
-            if cls.proc is None or cls.proc.poll() is not None:
-                cls.proc = subprocess.Popen([str(python), "vocals_server.py"], cwd=PROJECT / "tastetest", text=True,
-                                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-                if cls._read(cls.proc, 180).get("ready") is not True:
-                    raise RuntimeError("the vocals helper didn't start")
-            cls.proc.stdin.write(f"{file}\n")
-            cls.proc.stdin.flush()
-            out = cls._read(cls.proc, CONFIG.get("vocals", {}).get("timeout_s", 120))
-            return out.get("features")
-        except Exception as e:
-            print(f"Vocals not measured ({e}); the helper is off until the worker restarts", flush=True)
-            cls.broken = True
-            if cls.proc:
-                cls.proc.kill()
-            return None
-
-    @staticmethod
-    def _read(proc, timeout: float) -> dict:
-        """The helper's next JSON answer (Essentia prints its own lines on the same output; those are skipped)."""
-        import json
-        import select
-
-        end = time.monotonic() + timeout
-        while time.monotonic() < end:
-            ready, _, _ = select.select([proc.stdout], [], [], max(0.0, end - time.monotonic()))
-            if not ready:
-                break
-            line = proc.stdout.readline()
-            if not line:
-                raise RuntimeError("the vocals helper stopped")
-            if line.startswith("{"):
-                return json.loads(line)
-        raise TimeoutError("the vocals helper took too long")
-
-
-class VocalsLater:
-    """(2026-11-24) The vocals helper takes ~7 s a track, one at a time, and every track waited for it before being
-    sent: the analysis ran at ~7 s a track. Now the worker keeps a copy of the audio, sends the track at once, and
-    measures vocals here in turn, posting each result to the app (logged there as before). At most
-    [vocals] backlog copies wait; beyond that a track isn't measured."""
-
-    def __init__(self, folder: Path, http, base: str):
-        import queue
-        self.folder, self.http, self.base = folder, http, base
-        self.q: "queue.Queue" = queue.Queue()
-        folder.mkdir(parents=True, exist_ok=True)
-        for old in folder.glob("*"):                   # (copies left by a restart: measured again)
-            self.q.put((old, old.stem.split("~")[0]))
-
-    def add(self, file: Path, video_id: str) -> None:
-        import shutil
-        if self.q.qsize() >= CONFIG.get("vocals", {}).get("backlog", 300):
-            return
-        from .sets import file_key
-        copy = self.folder / f"{file_key(video_id)}~{file.name}"
-        shutil.copy2(file, copy)
-        self.q.put((copy, video_id))
-
-    def run(self) -> None:
-        while True:
-            copy, video_id = self.q.get()
-            try:
-                features = Local.vocals(copy)
-                if features:
-                    self.http.post(f"{self.base}/vocals", json={"video_id": video_id, "features": features}, timeout=60)
-            except Exception as e:  # noqa: BLE001 — never stops the worker; that track just isn't measured
-                print(f"  vocals for {video_id}: {str(e)[:120]}", flush=True)
-            finally:
-                copy.unlink(missing_ok=True)
 
 
 class Remote:
@@ -622,10 +513,6 @@ def run_worker(server: str, once: bool = False, http=None, local=None) -> int:
     if not once and CONFIG.get("shazam", {}).get("enabled"):          # Shazam for the gaps in DJ sets (§20.17)
         threads.append(threading.Thread(target=_shazam_loop, args=(session(), base, shared), daemon=True,
                                         name="shazam"))
-    if not once and hasattr(local, "vocals_later") and local.folder:   # vocals measured after each track is sent
-        later = VocalsLater(local.folder / "vocals", session(), base)
-        local.vocals_later = later.add
-        threads.append(threading.Thread(target=later.run, daemon=True, name="vocals"))
     for t in threads:
         t.start()
     _lane(ls[0], server, base, http, local, once, shared)

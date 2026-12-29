@@ -358,13 +358,6 @@ syncthing_device = "LM55SJL-K4ESI66-AXXQUZV-5XAWSW2-AVQ5ZXZ-SV3DREO-U22VMDE-3WVO
 syncthing_check_s = 10
 rekordbox_check_s = 30
 
-[vocals]
-# §18.34: the PC worker measures each new track's vocal share (Demucs) and mood (Essentia) in the taste-test
-# environment and sends them with the analysis; the Pi logs them for the replay test. Nothing uses them yet.
-enabled = true
-timeout_s = 900                   # on the CPU: ~12 s for each minute of music
-backlog = 300                     # copies waiting to be measured after their track was sent (2026-11-24); beyond: skipped
-
 [bpm]
 # SPEC.md §15.6 — tempo measured from the audio, folded into [min, max) to undo half/double errors
 min = 85.0
@@ -489,7 +482,7 @@ pia_proxy = "proxy-nl.privateinternetaccess.com:1080"
 # (it's also the Pi's address and the signed-in 256 kbps downloads').
 lane_interval_seconds = {home = 18, pia = 12}
 lane_gap_seconds = {home = 5, pia = 5, soundcloud = 3}   # soundcloud: its own pace, from home (not YouTube's limit)
-analysis_threads = 8                 # loudness, tempo, cover art and vocals alongside the audio model (one at a time)
+analysis_threads = 8                 # loudness, tempo and cover art alongside the audio model (one at a time)
 pia_loops = 2                        # PIA loops sharing its address: one downloads while another's track is analysed
 
 [worker.wake]
@@ -583,7 +576,7 @@ step_db = 0.5
 min_lines = 4              # a source needs this many timed songs to be used (else the one with the most)
 max_comments = 300         # comments read from a YouTube set (top first)
 uploader_bonus = 1.5       # the uploader's own comment counts this many times its lines when choosing
-long_minutes = 20          # audio longer than this is a set: no tempo or vocals measured (§20.11)
+long_minutes = 20          # audio longer than this is a set: no tempo measured (§20.11)
 overlap_s = 30             # while the set plays, the outgoing song stays lit this long after the next one starts
 default_song_s = 300       # a song's assumed length when nothing follows it (the sound check's window)
 # Sound check: the song's fingerprint sections against the set's 30 s sections in its stretch. At or above this it

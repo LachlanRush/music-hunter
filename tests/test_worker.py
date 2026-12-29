@@ -334,39 +334,6 @@ def test_grid_from_the_pis_copy_into_rekordbox(remote, tmp_path, monkeypatch):
     assert '<TEMPO Inizio="0.435" Bpm="150.00"' in xml and 'Start="26.035"' in xml   # (bar 16: 32.5 s / 1.25 + its lead-in)
 
 
-def test_vocals_measured_after_the_track_is_sent(remote, monkeypatch):
-    """2026-11-24: the PC sends a track without waiting for the vocals helper (~7 s a track, one at a time); it measures
-    a kept copy afterwards and posts the result, logged in each Find music that has the track."""
-    import json
-    from music_hunter import library
-    http, _, root = remote
-    http.headers["Authorization"] = "Bearer secret"
-    lib = db.connect_library()
-    pid = library.create_playlist(lib, "p")
-    sess = db.connect(pid)
-    with sess:
-        sess.execute("INSERT INTO generations (id) VALUES (4)")
-        sess.execute("INSERT INTO tracks (artist, title, origin, video_id, generation) VALUES ('A', 'B', 'pool', 'vidV', 4)")
-    monkeypatch.setattr("music_hunter.find.started", lambda p: p == pid)
-    monkeypatch.setattr(analysis.Local, "vocals", staticmethod(lambda f: {"vocal_share_mean": 0.1}))
-    later = analysis.VocalsLater(root / "pc" / "vocals", http, "http://testserver/api/worker")
-    src = root / "song.webm"
-    src.write_bytes(b"audio")
-    later.add(src, "vidV")
-    copy, vid = later.q.get_nowait()
-    assert copy.exists() and vid == "vidV"
-    later.q.put((copy, vid))
-    import threading
-    threading.Thread(target=later.run, daemon=True).start()
-    for _ in range(100):
-        if not copy.exists():
-            break
-        time.sleep(0.02)
-    ev = sess.execute("SELECT data FROM events WHERE kind = 'vocals'").fetchone()
-    assert ev and json.loads(ev[0])["reason"] == {"vocal_share_mean": 0.1} and json.loads(ev[0])["generation"] == 4
-    assert not copy.exists()                                             # the copy goes once measured
-
-
 GOOD_COOKIES = ("# Netscape HTTP Cookie File\r\n"
                 ".youtube.com\tTRUE\t/\tTRUE\t1999999999\tSID\tabc123\r\n"
                 "#HttpOnly_.youtube.com\tTRUE\t/\tTRUE\t1999999999\tLOGIN_INFO\txyz\r\n"

@@ -1974,27 +1974,6 @@ def grid_result(track_id: int, body: GridBody) -> dict:
     return {"ok": True}
 
 
-class VocalsBody(BaseModel):
-    video_id: str
-    features: dict
-
-
-@app.post("/api/worker/vocals", dependencies=[Depends(worker_auth)])
-def vocals_result(body: VocalsBody) -> dict:
-    """A track's vocals, measured by the PC after the track was sent (2026-11-24): logged in every Find music that
-    has the track, as the 'vocals' event was before."""
-    n = 0
-    for p in library.list_playlists(db.connect_library()):
-        if not find.started(p["id"]):
-            continue
-        sess = db.connect(p["id"])
-        row = sess.execute("SELECT generation FROM tracks WHERE video_id = ? ORDER BY id DESC LIMIT 1", (body.video_id,)).fetchone()
-        if row:
-            db.log_event(sess, "vocals", generation=row[0], video_id=body.video_id, reason=body.features)
-            n += 1
-    return {"logged": n}
-
-
 @app.post("/api/worker/setfind/claim", dependencies=[Depends(worker_auth)])
 def setfind_claim():
     """The next suggested-set search or read for the PC worker (§20.13)."""
