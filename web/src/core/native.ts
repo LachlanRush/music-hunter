@@ -20,7 +20,7 @@ export interface AppBridge {
   setEq?(json: string): void;
   /** The mix into the next song (app 0.5.6+, §20.15): JSON {url, title, artist, art, volume, outMs, endMs, inMs,
    *  speed, inLevel, bassHz, bassDb}, or "" for none. The player brings the next song in on A's beat by itself: a bass
-   *  swap from app 0.5.9 (thread #225), before that a plain fade. */
+   *  swap from app 0.5.10 (thread #225), before that a plain fade. */
   setMix?(json: string): void;
 }
 

@@ -45,7 +45,7 @@ import kotlin.math.roundToInt
  * My own sets (§20.15, app 0.5.6): the page also says how the song playing mixes into the next (`setMix`). A second
  * player brings the next song in on this one's beat at the out point, at the speed that keeps it there, and at the
  * overlap's end it becomes the one playing (the notification follows it). Done here, so it carries on with the screen
- * off. A bass swap (thread #225, app 0.5.9): in at half volume without its bass, at full halfway, its bass in and the
+ * off. A bass swap (thread #225, app 0.5.10): in at half volume without its bass, at full halfway, its bass in and the
  * old song out at the end; on the samples themselves (MixProcessor), so each step falls on the beat.
  */
 @UnstableApi
