@@ -17,9 +17,9 @@ def scratch(tmp_path, monkeypatch):
     return tmp_path, db.connect()
 
 
-def song(conn, name, bpm=128.0, first=0.5, dur=300.0, drop=None, grid=True):
-    g = {"v": analysis.GRID_VERSION, "bpm": bpm, "first_beat": first, "drop": drop if drop is not None else first,
-         "phrase_bars": 8, "agreement": 0.5} if grid else None
+def song(conn, name, bpm=128.0, first=0.5, dur=300.0, line=None, grid=True, **more):
+    g = {"v": analysis.GRID_VERSION, "by": "rekordbox", "bpm": bpm, "markers": [[first, bpm, 1]],
+         "line_s": line if line is not None else first, "agreement": 0.9, **more} if grid else None
     with conn:
         return conn.execute("INSERT INTO tracks (artist, title, duration_s, bpm, file_path, origin, grid)"
                             " VALUES ('A', ?, ?, ?, ?, 'library', ?)",
@@ -52,34 +52,35 @@ def test_order_and_add(scratch):
         == ("mix", True, True)
 
 
-def test_grid_and_fix(scratch):
+def test_grid_and_my_marks(scratch):
     _, conn = scratch
-    t = song(conn, "a", bpm=120, first=0.25, dur=100, drop=16.25)    # bar = 2 s; drop at bar 8
-    row = mix._track(conn, t)
-    g = mix.grid_of(row)
-    assert g["source"] == "ours" and g["bars"][:3] == [0.25, 2.25, 4.25] and g["anchor"] == 0
-    mix.set_fix(conn, t, 1, 0)                                      # bar 1 a beat later: 0.75; a bar before it
+    t = song(conn, "a", bpm=120, first=0.25, dur=100, line=2.25)     # bar = 2 s; the PC found bar 1 (of 0 …) starts an 8
     g = mix.grid_of(mix._track(conn, t))
-    assert g["bars"][:2] == [0.75, 2.75]
-    mix.set_fix(conn, t, -1, 0)                                     # a beat earlier: -0.25 → the bar at 1.75 first
-    g = mix.grid_of(mix._track(conn, t))
-    assert g["bars"][0] == 0.0 or abs(g["bars"][0] - 1.75) < 1e-6
-    mix.set_fix(conn, t, 0, 20)
-    assert abs(mix.grid_of(mix._track(conn, t))["bars"][0] - 0.27) < 1e-6
-    # A tap on a phrase's first beat: the nearest bar moves there and starts a phrase (here 0.9 s late, bar 9 → anchor 1)
-    mix.set_fix(conn, t, 0, 0, tap=19.15)
-    g = mix.grid_of(mix._track(conn, t))
-    assert g["fix"]["tap"] == 19.15 and abs(g["bars"][0] - 1.15) < 1e-6 and abs(g["bars"][9] - 19.15) < 1e-6
-    assert g["anchor"] == 1
-    mix.set_fix(conn, t, 0, 0, tap=19.15, bpm=125)                  # and a tapped tempo: even bars through the tap
-    g = mix.grid_of(mix._track(conn, t))
-    assert g["bpm"] == 125 and g["fix"]["bpm"] == 125
-    assert any(abs(b - 19.15) < 1e-6 for b in g["bars"]) and abs(g["bars"][1] - g["bars"][0] - 1.92) < 1e-6
-    assert mix.song_grid(conn, t)["grid"]["bpm"] == 125
-    mix.set_fix(conn, t, 0, 0)                                      # back to the grid as worked out
-    assert mix.grid_of(mix._track(conn, t))["bars"][:2] == [0.25, 2.25]
+    assert g["source"] == "rekordbox" and g["bars"][:3] == [0.25, 2.25, 4.25] and g["eights"] == [1, 9, 17, 25, 33, 41, 49]
+    # One mark, a little late: the nearest bar starts an 8, all through the song; the bars themselves don't move.
+    got = mix.set_marks(conn, t, [18.6])
+    assert got["grid"]["marks"] == [9] and got["grid"]["eights"][:3] == [1, 9, 17] and got["auto"][:2] == [1, 9]
+    got = mix.set_marks(conn, t, [20.4])["grid"]
+    assert got["marks"] == [10] and got["eights"] == [2, 10, 18, 26, 34, 42] and got["bars"][:2] == [0.25, 2.25]
+    # Another later, off that count (bars added mid-song): it counts from there on; one on the count changes nothing.
+    got = mix.set_marks(conn, t, [20.4, 72.3])["grid"]
+    assert got["marks"] == [10, 36] and got["eights"] == [2, 10, 18, 26, 34, 36, 44]
+    assert mix.set_marks(conn, t, [20.4, 68.3])["grid"]["eights"] == [2, 10, 18, 26, 34, 42]
+    got = mix.set_marks(conn, t, [])                                 # none: back to those found
+    assert got["grid"]["marks"] == [] and got["grid"]["eights"] == got["auto"]
+    # A song that doesn't start on a bar's first beat: the bar before it counts if its start is in the song.
+    late = song(conn, "late", bpm=120, dur=60, markers=[[0.2, 120, 3]])     # beat 3 at 0.2: bars at 1.2, 3.2 …
+    assert mix.grid_of(mix._track(conn, late))["bars"][:2] == [1.2, 3.2]
     assert song(conn, "none", grid=False) and mix.grid_of(mix._track(conn, conn.execute(
         "SELECT max(id) FROM tracks").fetchone()[0])) is None
+    with pytest.raises(ValueError):
+        mix.set_marks(conn, 999, [1.0])
+    # A grid from before 2026-12-31 is used until the PC has done it again.
+    with conn:
+        conn.execute("UPDATE tracks SET grid = ? WHERE id = ?",
+                     (json.dumps({"v": 8, "bpm": 120, "first_beat": 0.5, "drop": 16.5}), t))
+    g = mix.grid_of(mix._track(conn, t))
+    assert g["source"] == "ours" and g["bars"][0] == 0.5 and g["eights"][:2] == [0, 8]
 
 
 def test_auto_and_saved_transition(scratch):
@@ -117,13 +118,15 @@ def test_api(scratch, monkeypatch):
     assert [(x["a"], x["b"], x["ok"]) for x in p["mix"]["transitions"]] == [(a, b, True)]
     assert client.post(f"/api/playlists/{pid}/find").status_code == 400          # no Find music for sets
     e = client.get(f"/api/mix/transition?a={a}&b={b}").json()
-    assert e["a"]["grid"]["source"] == "ours" and e["transition"]["bars"] == 16
+    assert e["a"]["grid"]["source"] == "rekordbox" and e["transition"]["bars"] == 16
     r = client.put("/api/mix/transition", json={"a": a, "b": b, "a_out_bar": 60, "b_in_bar": 4, "bars": 8}).json()
     assert r["saved"] and r["a_out_bar"] == 60
     assert client.get(f"/api/playlists/{pid}").json()["mix"]["transitions"][0]["a_out_bar"] == 60
     assert not client.delete(f"/api/mix/transition?a={a}&b={b}").json()["saved"]
-    assert client.put(f"/api/tracks/{a}/grid-fix", json={"beats": 9, "ms": 5}).json() == {"beats": 3, "ms": 5.0, "tap": None, "bpm": None}
-    assert client.get(f"/api/tracks/{a}/grid").json()["grid"]["fix"]["beats"] == 3
+    assert client.put(f"/api/tracks/{a}/eights", json={"at": [6.2]}).json()["grid"]["eights"][:2] == [3, 11]
+    assert client.get(f"/api/tracks/{a}/grid").json()["grid"]["marks"] == [3]
+    assert client.get(f"/api/mix/transition?a={b}&b={a}").json()["transition"]["b_in_bar"] == 3     # comes in on my mark
+    assert client.put("/api/tracks/999/eights", json={"at": [1]}).status_code == 404
     client.put(f"/api/playlists/{pid}/track-order", json={"ids": [b, a]})
     assert [t["id"] for t in client.get(f"/api/playlists/{pid}").json()["tracks"]] == [b, a]
     # set folders sit on Home beside playlist folders (#116: one list, the built-in Playlists only)
@@ -152,26 +155,119 @@ def test_peaks(scratch):
     assert mix.peaks(tid) == out                                    # cached
 
 
-def test_grid_claim_for_mix_songs(scratch):
+def test_grid_claim(scratch):
+    """Every playlist song gets its beat grid, songs in my own sets first; ours, standing in, is tried again next day."""
     _, conn = scratch
-    pid = library.create_mix(conn, "set")
     a = song(conn, "a", grid=False)
     other = song(conn, "b", grid=False)
-    library.add_to_playlist(conn, library.create_playlist(conn, "pool"), other)
-    library.add_to_mix(conn, pid, a)
+    song(conn, "in no playlist", grid=False)
+    library.add_to_playlist(conn, library.create_playlist(conn, "pool"), a)
+    pid = library.create_mix(conn, "set")
+    library.add_to_mix(conn, pid, other)
     assert analysis.grids_waiting(conn)
-    item = analysis.grid_claim(conn)
-    assert item["track_id"] == a and "downbeats" not in item
-    assert analysis.grid_claim(conn) is None          # (a plain playlist's songs: not with the phrase marks off)
+    assert analysis.grid_claim(conn)["track_id"] == other
     assert not analysis.grids_waiting(conn)
+    assert analysis.grid_claim(conn)["track_id"] == a and analysis.grid_claim(conn) is None
+    new = {"v": analysis.GRID_VERSION, "bpm": 141.0, "markers": [[0.1, 141.0, 1]], "line_s": 0.1}
+    analysis.grid_receive(conn, a, {**new, "by": "rekordbox"})
+    analysis.grid_receive(conn, other, {**new, "by": "ours", "why": "no beats"})
+    assert conn.execute("SELECT bpm FROM tracks WHERE id = ?", (a,)).fetchone()[0] == 141.0      # its tempo too
+    assert analysis.grid_claim(conn) is None
+    with conn:
+        conn.execute("UPDATE tracks SET grid_checked_at = datetime('now', '-25 hours')")
+    assert analysis.grid_claim(conn)["track_id"] == other and analysis.grid_claim(conn) is None
+    with conn:                                                       # an older version's: done again
+        conn.execute("UPDATE tracks SET grid = json_set(grid, '$.v', 8) WHERE id = ?", (a,))
+    assert analysis.grid_claim(conn)["track_id"] == a
 
 
-def test_rekordbox_bars_counted_once_across_a_marker():
+def test_clean_slate_once(scratch):
+    """2026-12-31: my old fixes, saved transitions and the grids from Rekordbox's exports go, once."""
+    _, conn = scratch
+    pid = library.create_mix(conn, "set")
+    a, b = song(conn, "a"), song(conn, "b")
+    for t in (a, b):
+        library.add_to_mix(conn, pid, t)
+    mix.save(conn, a, b, 20, 0, 16)
+    with conn:
+        conn.execute("UPDATE tracks SET grid = json_set(grid, '$.v', 8), grid_fix = '{\"tap\": 3.0}', rb_grid = '{}',"
+                     " grid_checked_at = datetime('now')")
+    mix.clean_slate(conn)
+    assert conn.execute("SELECT count(*) FROM transitions").fetchone()[0] == 0
+    assert [tuple(r) for r in conn.execute("SELECT DISTINCT grid_fix, rb_grid, grid_checked_at FROM tracks")] == [(None, None, None)]
+    assert mix.transition(conn, a, b)["ok"]                          # (still mixes, on the grid it has)
+    mix.set_marks(conn, a, [4.5])
+    mix.save(conn, a, b, 20, 0, 16)
+    mix.clean_slate(conn)
+    assert mix.transition(conn, a, b)["saved"] and mix.song_grid(conn, a)["grid"]["marks"]
+
+
+def test_rekordbox_markers_from_its_beats():
+    """One marker for a steady song (Rekordbox's beats are whole ms, up to 1 off the line), another where they leave it."""
+    from music_hunter import rbgrid
+    p = 60000 / 141
+    beats = [[35.487 + k * p, k % 4 + 1, 14100] for k in range(700)]
+    assert rbgrid.markers(beats) == [[35, 141.0, 1]]
+    moved = beats[:101] + [[ms + 30, n, b] for ms, n, b in beats[101:]]
+    got = rbgrid.markers(moved)
+    assert len(got) == 2 and got[1][1:] == [141.0, 102 % 4]          # the 102nd beat: 2nd of its bar
+    skipped = beats[:100] + [[ms, n % 4 + 1, b] for ms, n, b in beats[100:]]
+    assert [m[2] for m in rbgrid.markers(skipped)] == [1, 2]
+
+
+def test_the_eights_from_rekordboxs_phrases():
+    from music_hunter import rbgrid
+    bars = [0.1 + 2 * i for i in range(200)]
+    at = lambda *i: [bars[k] for k in i]
+    assert rbgrid.eight_line(bars, at(3, 11, 27, 43, 47, 59)) == (3, pytest.approx(5 / 6))
+    # bars added mid-song move the later ones: only those before count
+    assert rbgrid.eight_line(bars, at(0, 8, 24, 42, 50, 58, 66, 74), before=bars[34])[0] == 0
+    assert rbgrid.eight_line(bars, at(0, 8)) is None and rbgrid.eight_line(bars, [1.1, 3.1, 5.1]) is None
+
+
+def test_ours_stands_in(scratch, monkeypatch):
+    """No tool, or a song it can't read: our own grid, with the reason."""
+    from music_hunter import grid, rbgrid
+    root, _ = scratch
+    y = _club(96, {b for b in range(7, 96, 8)})
+    monkeypatch.setattr(rbgrid, "HOME", root / "nothing")
+    g = analysis.work_out_grid(root / "x.audio", y, 120.0)
+    assert g["by"] == "ours" and "built" in g["why"] and g["bpm"] == pytest.approx(120, abs=0.05) and g["v"] == analysis.GRID_VERSION
+    monkeypatch.setattr(rbgrid, "available", lambda: True)
+    monkeypatch.setattr(rbgrid, "run", lambda f: {"bpm": 120.0, "markers": [[0.0, 120.0, 1]],
+                                                 "phrases": [2.0 * b for b in (4, 12, 28, 44)]})
+    g = analysis.work_out_grid(root / "x.audio", y, None)
+    assert g["by"] == "rekordbox" and "why" not in g and g["line_s"] == 8.0
+    G = mix.grid_of({"grid": json.dumps(g), "grid_fix": None, "duration_s": len(y) / grid.SR})
+    assert G["eights"][:3] == [4, 12, 20]
+
+
+def test_rekordbox_tool_on_real_audio(tmp_path):
+    """The tool itself, where it's built (the PC): a made-up track at 120 BPM, as M4A and as the .webm YouTube gives, is
+    put on the same beats in the player's time (an M4A's lead-in taken off)."""
+    from music_hunter import rbgrid
+    if not rbgrid.available():
+        pytest.skip("rbgrid isn't built here")
+    import soundfile
+    soundfile.write(tmp_path / "x.wav", _club(48, {b for b in range(7, 48, 8)}, sr=44100), 44100)
+    starts = []
+    for name, codec in (("a.m4a", "aac"), ("b.webm", "libopus")):
+        subprocess.run(["ffmpeg", "-v", "error", "-i", str(tmp_path / "x.wav"), "-c:a", codec, "-b:a", "160k",
+                        str(tmp_path / name)], check=True)
+        f = (tmp_path / name).rename(tmp_path / f"grid-{name[0]}.audio")      # (as the worker names it)
+        got = rbgrid.run(f)
+        assert got["bpm"] == pytest.approx(120, abs=0.02) and len(got["markers"]) == 1
+        starts.append(got["markers"][0])
+    assert starts[0][2] == starts[1][2] and starts[0][0] == pytest.approx(starts[1][0], abs=0.004)
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["grid-a.audio", "grid-b.audio", "x.wav"]
+
+
+def test_bars_counted_once_across_a_marker():
     """2026-12-20: a marker on a bar line (Rekordbox rounds Inizio to the ms) gave that bar twice, so every later bar
     was numbered one too high (Feel The Pressure, 69.392 s)."""
-    from music_hunter.grid import rekordbox_downbeats
+    from music_hunter.grid import downbeats
     p = 60 / 141.86
-    bars = rekordbox_downbeats([[0.027, 141.86, 1], [round(0.027 + 164 * p, 3), 141.86, 1]], 100)
+    bars = downbeats([[0.027, 141.86, 1], [round(0.027 + 164 * p, 3), 141.86, 1]], 100)
     assert np.allclose(np.diff(bars), 4 * p, atol=0.002)
 
 
@@ -186,62 +282,32 @@ def test_lead_in_from_the_m4a(tmp_path):
     assert rekordbox.lead_in(tmp_path / "y.m4a") is None
 
 
-def test_rekordbox_export_of_a_sped_up_copy(scratch, monkeypatch):
-    """2026-12-20: the Untitled set's laptop copies are sped up to 142; the export's grid and cues are put back into
-    the original's time, my cues give the 8-bar spacing, the song's tempo becomes the grid's, and rekordbox.xml writes
-    the grid and the 8-bar marks back in the copy's time. An export of a copy made exactly for 142 but read at
-    another tempo is of the copy before it, and is left."""
-    from music_hunter import rekordbox
-    root, conn = scratch
-    sid = song(conn, "orig", bpm=135.07, grid=False)
-    rate = 1.05185
-    share = root / "share"
-    (share / "Set").mkdir(parents=True)
-    (share / "Set" / "x.m4a").write_bytes(b"x" * 100)
-    monkeypatch.setitem(config.CONFIG["sync"], "folder", str(share))
-    (root / "data" / "sync").mkdir(parents=True)
-    state = {"v": 2, "folder": "Set", "tracks": {str(sid): {"file": "x.m4a", "source": "library/orig.webm", "rate": rate,
-                                                           "bpm": 142.0, "size": 100, "exact": True}}}
-    (root / "data" / "sync" / "1.json").write_text(json.dumps(state))
-    monkeypatch.setattr(rekordbox, "lead_in", lambda f: 0.0352 if "share" in str(f) else 0.0483)
-    loc = "file://localhost/C:/Users/lachl/Music/Songs/Playlists/Set/x.m4a"
-    b = 60 / 142.0
-    hot = [0.0352 + (16 + 8 * k) * 4 * b for k in range(4)]             # E–H on bars 17, 25, 33, 41 of the copy
-    xml = (f'<DJ_PLAYLISTS><COLLECTION><TRACK Size="1" TotalTime="290" Location="{loc}">'
-           '<TEMPO Inizio="0.035" Bpm="{}" Metro="4/4" Battito="1"/>'
-           + "".join(f'<POSITION_MARK Name="" Type="0" Start="{t:.3f}" Num="{4 + k}"/>' for k, t in enumerate(hot))
-           + '</TRACK></COLLECTION></DJ_PLAYLISTS>')
-    f = root / "e.xml"
-    f.write_text(xml.format("141.88"))
-    assert rekordbox.import_file(conn, f)["stale"] == 1                  # Rekordbox's grid for the copy before
-    f.write_text(xml.format("142.00"))
-    assert rekordbox.import_file(conn, f) == {"songs": 1, "new_grids": 1, "stale": 0}
-    rb = json.loads(conn.execute("SELECT rb_grid FROM tracks WHERE id = ?", (sid,)).fetchone()[0])
-    assert rb["markers"] == [[pytest.approx(0.0483 - 0.0002 * rate, abs=1e-3), 135.0, 1]]   # 142 / 1.05185
-    assert rb["shift"] == 0.0483 and rb["duration"] == pytest.approx(290 * rate)
-    assert rb["phrase"] == pytest.approx(rb["markers"][0][0], abs=1e-3)  # bars 17, 25 … : phrases from bar 1
-    t = mix._track(conn, sid)
-    assert t["bpm"] == 135.0                                             # the song's tempo is its grid's
-    g = mix.grid_of(t)
-    assert g["source"] == "rekordbox" and g["anchor"] == 0 and g["bpm"] == 135.0
-    out = rekordbox.marks(rb, g, 300.0, rate, 0.0352)
-    assert '<TEMPO Inizio="0.035" Bpm="142.00"' in out and 'Num="4"' not in out
+def test_rekordbox_marks_of_a_sped_up_copy():
+    """rekordbox.xml writes a song's grid and cues in the time of its copy on the laptop, sped up to its set's tempo."""
     import re
-    starts = [float(x) for x in re.findall(r'Start="([\d.]+)"', out)]
-    assert starts[:3] == pytest.approx([0.035 + 64 * b * k for k in (1, 2, 3)], abs=0.002)  # every 16 bars, the copy's time
+
+    from music_hunter import rekordbox
+    g = {"bpm": 135.0, "markers": [[0.05, 135.0, 1]], "bars": [0.05 + i * 240 / 135 for i in range(160)],
+         "eights": list(range(0, 160, 8)), "end": None}
+    rate = 142 / 135
+    out = rekordbox.marks(g, 285.0, rate, 0.0352)
+    assert f'<TEMPO Inizio="{0.05 / rate + 0.0352:.3f}" Bpm="142.00" Metro="4/4" Battito="1"/>' in out
+    starts = [float(x) for x in re.findall(r'Start="([\d.]+)" Num="-1"', out)]
+    assert starts[:3] == pytest.approx([0.05 / rate + 0.0352 + 64 * 60 / 142 * k for k in (1, 2, 3)], abs=0.002)
 
 
-def test_rekordbox_marks_from_both_ends():
-    """Memory cues every 16 bars, 5 from the first phrase line and 5 back from the last before the music ends, neither
+def test_rekordbox_cues_from_both_ends():
+    """Memory cues every 16 bars, 5 from the first 8-bar line and 5 back from the last before the music ends, neither
     of those marked (2026-12-20, my choice: Rekordbox keeps 10)."""
     from music_hunter import rekordbox
-    g = {"bpm": 120.0, "bars": [1.0 + 2.0 * i for i in range(300)], "anchor": 3}   # phrases on bars 3, 11 …
-    # 200 whole bars (to 401 s): the last phrase line before the end is bar 195
-    assert rekordbox.ends(g, 402.0) == [19, 35, 51, 67, 83, 115, 131, 147, 163, 179]
+    g = {"bpm": 120.0, "bars": [1.0 + 2.0 * i for i in range(300)], "eights": list(range(3, 300, 8)), "end": None}
+    # 200 whole bars (to 401 s): the last 8-bar line before the end is bar 195
+    short = lambda n: {**g, "bars": g["bars"][:n], "eights": [i for i in g["eights"] if i < n]}
+    assert rekordbox.cues(short(200), 402.0) == [19, 35, 51, 67, 83, 115, 131, 147, 163, 179]
     # 120 bars: those counted back that fall on or before the start's last (83) are left out
-    assert rekordbox.ends(g, 242.0) == [19, 35, 51, 67, 83, 99]
+    assert rekordbox.cues(short(120), 242.0) == [19, 35, 51, 67, 83, 99]
     # a song shorter than 16 bars gets none
-    assert rekordbox.ends({**g, "anchor": 0}, 30.0) == []
+    assert rekordbox.cues({**short(15), "eights": [0, 8]}, 30.0) == []
 
 
 def _club(n_bars: int, fills: set, quiet: set = frozenset(), sr: int = 22050) -> np.ndarray:
@@ -281,38 +347,32 @@ def test_end_line_on_the_ends_own_phrases():
     assert grid.end_phrases(_club(144, {b for b in range(7, 144, 8)}), 22050, beats) == (144, None)
 
 
-def test_marks_and_transition_follow_the_found_end(scratch, monkeypatch):
-    """The end found (the grid's end_s and split_s: times, put on Rekordbox's bars) sets the marks counted back from
-    the end and where an automatic transition's overlap ends; without one, the start's phrases go on to the end."""
+def test_cues_and_transition_follow_the_found_end(scratch):
+    """The end found (end_s, split_s) sets the cues counted back from the end and where an automatic transition's overlap
+    ends; my own marks win over it where they disagree."""
     from music_hunter import rekordbox
     _, conn = scratch
-    rb = {"markers": [[0.048, 120.0, 1]], "source": "library/x.webm", "shift": 0.048, "duration": 300.0}
-    ours = {"v": analysis.GRID_VERSION, "rb": rekordbox.key(rb), "anchor_bar": 8, "phrase_bars": 8, "agreement": 0.5,
-            "end_s": 264.0, "split_s": 200.0}                     # bars 132 and 100 (2 s a bar); 4 added in 96–99
-    with conn:
-        t = conn.execute("INSERT INTO tracks (artist, title, duration_s, bpm, file_path, origin, grid, rb_grid)"
-                         " VALUES ('A', 'x', 300, 120, 'library/x.webm', 'library', ?, ?)",
-                         (json.dumps(ours), json.dumps(rb))).lastrowid
+    # bars 132 and 100 (2 s a bar); 4 added in 96–99
+    t = song(conn, "x", bpm=120, first=0.0, dur=300, end_s=264.0, split_s=200.0)
     g = mix.grid_of(mix._track(conn, t))
-    assert g["source"] == "rekordbox" and g["anchor"] == 0 and g["end"] == 132 and g["split"] == 100
+    assert g["eights"][:13] == [*range(0, 97, 8)] and g["eights"][13:15] == [100, 108] and g["end"] == 132
     assert mix.music_end(g, 300.0) == 132                          # (the start's count would end on bar 144)
     # the start's count up to the added bars (bar 96 is one of them), the end's from 100
-    assert rekordbox.ends(g, 300.0) == [16, 32, 48, 64, 80, 100, 116]
-    assert rekordbox.ends({**g, "split": None}, 300.0) == [16, 32, 48, 64, 80, 84, 100, 116]
+    assert rekordbox.cues(g, 300.0) == [16, 32, 48, 64, 80, 100, 116]
     assert mix.auto(g, 300.0, g, 16)["a_out_bar"] == 116
-    assert mix.music_end({**g, "end": None}, 300.0) == 144
-    assert rekordbox.ends({**g, "end": 144, "split": 8}, 300.0) == [16, 32, 48, 64, 80, 96, 112, 128]   # on the start's
+    assert mix.music_end({**g, "end": None}, 300.0) == 148
+    got = mix.set_marks(conn, t, [32.0])["grid"]                   # my mark: the same 8s all through
+    assert got["eights"][-1] == 144 and got["end"] is None and mix.music_end(got, 300.0) == 144
+    got = mix.set_marks(conn, t, [32.0, 216.0])["grid"]            # and from bar 108 as found: the end found holds
+    assert got["end"] == 132 and got["eights"][12:16] == [96, 104, 108, 116]
 
 
-def test_misread_grid_tempo_reset(scratch):
-    """#164: our grid took Late Monday's 3:2 (130 -> 195); the song gets 130 back and its grid is worked out again."""
+def test_our_grid_out_of_range_is_not_a_tempo(scratch):
+    """#164: our own grid took Late Monday's 3:2 (130 -> 195); Rekordbox's tempos (70–180) are taken as they are."""
     _, conn = scratch
-    bad = song(conn, "Late Monday", bpm=195.0)
-    good = song(conn, "Blast", bpm=127.0)
-    d_and_b = song(conn, "Roller", bpm=174.0)
-    assert mix.true_bpm(conn, bad, resync=False) is None          # never stored from an out-of-range grid
+    bad = song(conn, "Late Monday", bpm=195.0, by="ours")
+    slow = song(conn, "What A Man", bpm=71.2)
+    with conn:
+        conn.execute("UPDATE tracks SET bpm = 130")
     mix.true_bpms(conn)
-    rows = {r["id"]: r for r in conn.execute("SELECT id, bpm, grid, grid_checked_at FROM tracks")}
-    assert rows[bad]["bpm"] == pytest.approx(130.0) and rows[bad]["grid"] is None
-    assert rows[good]["bpm"] == 127.0 and rows[good]["grid"] is not None
-    assert rows[d_and_b]["bpm"] == 174.0 and rows[d_and_b]["grid"] is not None
+    assert dict(conn.execute("SELECT id, bpm FROM tracks").fetchall()) == {bad: 130, slow: 71.2}

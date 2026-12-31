@@ -1,5 +1,5 @@
 """Lining up two versions of one recording (thread #164): where each stretch of the old one sits in the new one, so a
-song's beat grid, my grid fix and its saved transitions can be carried over when it's swapped for a longer version.
+song's 8-bar marks and saved transitions can be carried over when it's swapped for a longer version.
 
 An extended mix adds an intro and an outro, and often bars in the middle, so one offset isn't enough: the result is a
 list of stretches [from, to, offset] (seconds in the old version; the same moment in the new one is at t + offset).

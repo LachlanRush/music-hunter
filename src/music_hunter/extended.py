@@ -9,7 +9,7 @@ more than a better rate). Each song in the set folders, then in the other playli
 
 The PC downloads and analyses it, and it's kept only if it sounds like the same recording (MAEST fingerprints at least
 `min_similarity` apart): never a remix, an edit or a cover. Stars, playlists and places stay as they were; its beat grid
-(Rekordbox's too), my grid fix and its saved transitions are carried over to the same moments (carry.py), in locked sets
+is worked out again, and my 8-bar marks and saved transitions are carried over to the same moments (carry.py), in locked sets
 too. The 256 kbps fetch and the laptop copy follow for the new file.
 
 It runs in the background, one song at a time, giving way while any playlist's Find music is busy. Songs still without

@@ -256,7 +256,7 @@ export class Player {
   }
 
   /** The song playing and where it is now, in its own audio's seconds (a stretched copy's time scaled back): the
-   *  Beat grid's taps, and (`paused` too) the line moving through the transition editor. */
+   *  taps in 8 bars…, and (`paused` too) the line moving through its waveform and the transition editor's. */
   songTime(paused = false): {id: number; t: number; rate: number} | null {
     const t = this.fm || this.pos < 0 || this.held ? null : this.queue[this.pos];
     const rate = this.tempo.loaded || 1;

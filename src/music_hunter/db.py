@@ -490,8 +490,8 @@ MIGRATIONS = [
     ("playlists", "played_at", "TEXT"),
     ("tracks", "grid", "TEXT"),                      # beat grid and phrase marks for Rekordbox (grid.py, JSON; 2026-11-13)
     ("tracks", "grid_checked_at", "TEXT"),
-    ("tracks", "rb_grid", "TEXT"),                   # Rekordbox's own grid and my cues, from its export (rekordbox.py)
-    ("tracks", "rb_grid_at", "TEXT"),                # …when that grid last changed (the PC finds the phrases again)
+    ("tracks", "rb_grid", "TEXT"),                   # until 2026-12-31: Rekordbox's grid from its exports (now in `grid`)
+    ("tracks", "rb_grid_at", "TEXT"),
     ("tracks", "upgrade_checked_at", "TEXT"),        # looked for an official 256 kbps version of this upload (2026-11-12)
     ("tracks", "merged_into", "INTEGER"),            # the same recording as this library track (merged, 2026-11-12)
     ("tracks", "eq", "TEXT"),                        # the song's EQ: {"low", "mid", "high"} in dB (JSON; eq.py, 2026-12-10)
@@ -516,7 +516,7 @@ MIGRATIONS = [
     ("set_candidates", "preview_error", "TEXT"),       # why the last download failed
     ("set_candidates", "preview_tried_at", "TEXT"),    # … and when (tried again after preview_retry_hours)
     ("folders", "tab", "TEXT NOT NULL DEFAULT 'playlists'"),   # §20.15: the Home tab it's on: 'playlists' | 'sets'
-    ("tracks", "grid_fix", "TEXT"),                    # §20.15: my fix to its beat grid, JSON {"beats": ±1–3, "ms": ±}
+    ("tracks", "grid_fix", "TEXT"),                    # §20.21: where I marked its 8 bars, JSON {"eights": [s, …]}
     # thread #164: a longer or better version of each song (extended.py, carry.py)
     ("tracks", "versions_checked_at", "TEXT"),         # last looked for
     ("tracks", "versions_rate", "INTEGER"),            # the rate its file had then (0: not settled yet, or a DJ set's song)

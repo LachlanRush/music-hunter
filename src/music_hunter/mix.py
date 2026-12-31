@@ -13,10 +13,10 @@ how long the overlap lasts and how fast B must run to stay on A's beat (web/src/
 AudioBridge.kt). With Set to BPM off and the tempos different, B runs at A's tempo through the overlap, then goes back
 to its own tempo on the overlap's last downbeat.
 
-Beat grids: Rekordbox's own (from its exports, rekordbox.py) when there is one for the audio we have, else ours
-(grid.py, worked out on the PC), with my fix on top, a setting of the song like its EQ (its ⋯ → Beat grid…): taps on
-the first beat of each new 8 bars while it plays (the bars line up on them, and with two or more 8-bar lines tapped,
-take their tempo too), or, from before 2026-12-18, bar 1 moved by whole beats and a nudge in ms.
+Beat grids: Rekordbox's own, worked out on the PC (rbgrid.py, §20.21; ours, grid.py, for a song that can't be read).
+Tempo, beats and bars are always the grid's. Which bars start a new 8 is found by the PC too, or marked by me (a song's
+⋯ → 8 bars…, a setting of the song like its EQ): one mark sets them for the whole song; another later in the song, where
+bars were added in the middle, counts from there on.
 """
 
 import json
@@ -40,84 +40,65 @@ def _bars_default() -> int:
 
 # --- beat grids -------------------------------------------------------------------------------------------------------
 
-def load_fix(raw: str | None) -> dict:
+def load_marks(raw: str | None) -> list[float]:
+    """My 8-bar marks (tracks.grid_fix, {"eights": [s, …]}: times in the song's own audio), in order."""
     try:
         f = json.loads(raw) if raw else {}
     except ValueError:
         f = {}
-    tap = f.get("tap")
-    bpm = f.get("bpm")
-    return {"beats": int(f.get("beats") or 0), "ms": float(f.get("ms") or 0),
-            "tap": round(float(tap), 4) if isinstance(tap, (int, float)) else None,
-            "bpm": round(float(bpm), 3) if isinstance(bpm, (int, float)) and bpm > 0 else None}
+    return sorted(float(t) for t in f.get("eights") or [] if isinstance(t, (int, float)))
 
 
-def grid_of(t) -> dict | None:
-    """A song's bars: {bpm, bars: [start of each bar, s, in the song's own audio], anchor (a bar that starts an
-    8-bar phrase), end (the line where the music ends on the end's own phrases, grid.end_phrases; None: not found,
-    the start's phrases go on to the end), split (where the end's phrases begin; None: the whole song), source
-    ('rekordbox' | 'ours'), fix}. None until a grid is known."""
-    from . import rekordbox
+def _nearest(bars: list[float], t: float) -> int:
+    return min(range(len(bars)), key=lambda i: abs(bars[i] - t))
 
+
+def eight_lines(n: int, starts: list[int]) -> list[int]:
+    """The bars (of n) that start a new 8: counted from each of `starts` on to the next, from the first back to the
+    song's start too (web/src/core/eights.ts does the same)."""
+    out: list[int] = []
+    for k, at in enumerate(starts):
+        to = starts[k + 1] if k + 1 < len(starts) else n
+        out += range(at % 8 if k == 0 else at, to, 8)
+    return out
+
+
+def grid_of(t, automatic: bool = False) -> dict | None:
+    """A song's bars: {bpm, markers ([[s, BPM, beat in the bar], …]), bars: [start of each bar, s], eights: [the bars
+    that start a new 8], marks: [the bars I marked], end (the 8-bar line its music ends on; None: not found), source
+    ('rekordbox' | 'ours')}, times in the song's own audio. None until its grid is known. `automatic`: my marks left out."""
+    g = json.loads(t["grid"]) if t["grid"] else None
     dur = float(t["duration_s"] or 0)
-    fix = load_fix(t["grid_fix"])
-    rb = json.loads(t["rb_grid"]) if t["rb_grid"] else None
-    ours = json.loads(t["grid"]) if t["grid"] else None
-    anchor_t, phrase = None, "ours"
-    ends_t = {k: float(ours[f"{k}_s"]) for k in ("end", "split") if ours and ours.get(f"{k}_s") is not None}
-    if rb and rekordbox.valid(rb, t["file_path"]):
-        shift = rekordbox.shift_of(rb)
-        bars = [b - shift for b in rekordbox.downbeats(rb, dur)]
-        bpm = float(np.median([m[1] for m in rb["markers"]]))
-        source = "rekordbox"
-        if rb.get("phrase") is not None:                 # my cues' 8-bar spacing (2026-12-20)
-            anchor_t = float(rb["phrase"]) - shift
-            phrase = "cues"
-        elif ours and ours.get("rb") == rekordbox.key(rb) and ours.get("anchor_bar") is not None:
-            i = int(ours["anchor_bar"])
-            anchor_t = bars[i] if 0 <= i < len(bars) else None
-        elif ours and ours.get("drop") is not None:      # our own grid's drop: a phrase line on Rekordbox's bars
-            anchor_t = float(ours["drop"])
-    elif ours and ours.get("bpm") and ours.get("first_beat") is not None:
-        bpm = float(ours["bpm"])
-        bar = 240.0 / bpm
-        bars = [float(x) for x in np.arange(float(ours["first_beat"]), dur, bar)] if dur else []
-        source = "ours"
-        if ours.get("drop") is not None:
-            anchor_t = float(ours["drop"])
-    else:
+    if not g or not g.get("bpm") or not dur:
         return None
-    if not bars or not bpm:
+    if not g.get("markers"):                         # (a grid from before 2026-12-31, until the PC has done it again)
+        if g.get("first_beat") is None:
+            return None
+        g = {**g, "markers": [[g["first_beat"], g["bpm"], 1]], "line_s": g.get("drop")}
+    bar = 240.0 / float(g["bpm"])
+    bars = grid_mod.downbeats(g["markers"], dur)
+    if not bars:
         return None
-    if fix["tap"] is not None and fix["bpm"]:          # my tapped tempo: even bars through my tap
-        bpm = fix["bpm"]
-        step = 240.0 / bpm
-        first = fix["tap"] - (fix["tap"] // step) * step
-        bars = [float(x) for x in np.arange(first, max(dur, first + step), step)]
-    beat = 60.0 / bpm
-    bar = 4 * beat
-    if fix["tap"] is not None:                         # my tap: the nearest bar moves to it, and starts a phrase
-        tap = fix["tap"]
-        shift = tap - min(bars, key=lambda b: abs(b - tap))
-        anchor_t = tap - shift
-        phrase = "tap"
-    else:
-        shift = fix["beats"] * beat + fix["ms"] / 1000.0
-    bars = [b + shift for b in bars]
-    while bars and bars[0] - bar >= -0.02:            # (bar 1 moved later: the bar before it starts the song)
+    while bars[0] - bar >= -0.02:                     # (the first beat isn't a bar's first: the bars before it)
         bars.insert(0, bars[0] - bar)
-    bars = [b for b in bars if b >= -0.02]
-    if anchor_t is not None:
-        anchor_t += shift
+    bars = [round(max(0.0, b), 4) for b in bars if b >= -0.02]
+    marks = [] if automatic else sorted({_nearest(bars, m) for m in load_marks(t["grid_fix"])})
     at = {}
-    for k, x in ends_t.items():                       # (on the bars as moved; the end can be one past the last)
-        x += shift
-        at[k] = (min(range(len(bars)), key=lambda i: abs(bars[i] - x)) if x < bars[-1] + bar / 2
-                 else len(bars) - 1 + round((x - bars[-1]) / bar))
-    # (the bar nearest the phrase line, counted along the bars: Rekordbox's can skip a beat mid-song)
-    anchor = min(range(len(bars)), key=lambda i: abs(bars[i] - anchor_t)) % 8 if anchor_t is not None and bars else 0
-    return {"bpm": round(float(bpm), 4), "bars": [round(max(0.0, float(b)), 4) for b in bars], "anchor": anchor,
-            "end": at.get("end"), "split": at.get("split"), "source": source, "phrase": phrase, "fix": fix}
+    for k in ("end", "split"):                       # (the end can be one past the last bar)
+        x = g.get(f"{k}_s")
+        at[k] = None if x is None else (_nearest(bars, x) if x < bars[-1] + bar / 2
+                                        else len(bars) - 1 + round((x - bars[-1]) / bar))
+    if marks:
+        starts = marks[:1] + [m for a, m in zip(marks, marks[1:]) if (m - a) % 8]
+    else:
+        starts = [_nearest(bars, g["line_s"]) % 8 if g.get("line_s") is not None else 0]
+        if at["split"] is not None and (at["split"] - starts[0]) % 8:
+            starts.append(at["split"])
+    end = at["end"]
+    if marks and end is not None and (end - starts[-1]) % 8:
+        end = None                                    # (off my lines: they go on to the end)
+    return {"bpm": round(float(g["bpm"]), 4), "markers": g["markers"], "bars": bars, "eights": eight_lines(len(bars), starts),
+            "marks": marks, "end": end, "source": "rekordbox" if g.get("by") == "rekordbox" else "ours"}
 
 
 def _at_bar(g: dict, i: int) -> float:
@@ -130,13 +111,13 @@ def _at_bar(g: dict, i: int) -> float:
 
 
 def music_end(g: dict, duration: float) -> int:
-    """The phrase line where a song's music ends: the one found on its end's own phrases (grid.end_phrases: a song with
-    bars added mid-song), else the last 8-bar line counted from its start before the end of its last whole bar."""
+    """The 8-bar line where a song's music ends: the one found (grid.end_phrases), else the last before the end of its
+    last whole bar."""
     end = last_bar(g, duration) + 1
     if g.get("end") is not None and 0 < g["end"] <= end:
         return int(g["end"])
-    k = g["anchor"] % 8
-    return k + 8 * ((end - k) // 8)
+    lines = g["eights"] + [g["eights"][-1] + 8]       # (one can fall just past the last bar)
+    return max((i for i in lines if i <= end), default=lines[0])
 
 
 def last_bar(g: dict, duration: float) -> int:
@@ -150,14 +131,14 @@ def last_bar(g: dict, duration: float) -> int:
 
 def auto(ga: dict, dur_a: float, gb: dict, bars: int | None = None) -> dict:
     """The automatic transition: the overlap ends where A's music ends, on its end's phrases (music_end), and B comes in
-    at its first phrase line, `bars` bars before that."""
+    at its first 8-bar line, `bars` bars before that."""
     bars = bars or _bars_default()
     e = music_end(ga, dur_a)
     end = last_bar(ga, dur_a) + 1
     if e - bars < 0:
         e = min(end, bars)
     a_out = max(0, e - bars)
-    return {"a_out_bar": a_out, "b_in_bar": gb["anchor"] % 8, "bars": bars}
+    return {"a_out_bar": a_out, "b_in_bar": gb["eights"][0], "bars": bars}
 
 
 def clamp(ga: dict, dur_a: float, gb: dict, dur_b: float, a_out: int, b_in: int, bars: int) -> tuple[int, int, int]:
@@ -171,7 +152,7 @@ def clamp(ga: dict, dur_a: float, gb: dict, dur_b: float, a_out: int, b_in: int,
 
 
 def _track(conn, tid: int):
-    return conn.execute("SELECT id, artist, title, duration_s, bpm, file_path, grid, rb_grid, grid_fix FROM tracks"
+    return conn.execute("SELECT id, artist, title, duration_s, bpm, file_path, grid, grid_fix FROM tracks"
                         " WHERE id = ?", (tid,)).fetchone()
 
 
@@ -226,33 +207,45 @@ def forget(conn, a: int, b: int) -> None:
     db.log_event(conn, "transition_reset", a=a, b=b)
 
 
-def set_fix(conn, track_id: int, beats: int, ms: float, tap: float | None = None, bpm: float | None = None) -> dict:
-    """My fix to a song's beat grid: `tap`, where I tapped the first beat of a phrase (s, in the song's own audio),
-    with `bpm` the tempo my taps gave (or none: the grid's own); or bar 1 moved by whole beats (−3 … 3) and a nudge
-    (±200 ms). Nothing: back to the grid as worked out."""
-    if tap is not None:
-        beats, ms, tap = 0, 0.0, round(max(0.0, float(tap)), 4)
-        bpm = round(float(bpm), 3) if bpm and 40 <= bpm <= 250 else None
-        fix = {"tap": tap, **({"bpm": bpm} if bpm else {})}
-    else:
-        beats = int(max(-3, min(3, beats)))
-        ms = float(max(-200.0, min(200.0, round(ms, 1))))
-        fix = {"beats": beats, "ms": ms} if beats or ms else None
-    with conn:
-        n = conn.execute("UPDATE tracks SET grid_fix = ? WHERE id = ?",
-                         (json.dumps(fix) if fix else None, track_id)).rowcount
-    if not n:
+def set_marks(conn, track_id: int, at: list[float]) -> dict:
+    """Mark where a new 8 bars starts in a song (s, in its own audio): each mark goes to the nearest bar. None: back to
+    the lines the PC found."""
+    t = _track(conn, track_id)
+    if t is None:
         raise ValueError("No such song")
-    db.log_event(conn, "grid_fixed", track_id=track_id, beats=beats, ms=ms, tap=tap, bpm=bpm if tap is not None else None)
-    true_bpm(conn, track_id)
-    return {"beats": beats, "ms": ms, "tap": tap, "bpm": bpm if tap is not None else None}
+    g = grid_of(t)
+    if g is None:
+        raise ValueError("The beat grid isn't ready yet")
+    times = [g["bars"][i] for i in sorted({_nearest(g["bars"], max(0.0, float(x))) for x in at})]
+    with conn:
+        conn.execute("UPDATE tracks SET grid_fix = ? WHERE id = ?",
+                     (json.dumps({"eights": times}) if times else None, track_id))
+    db.log_event(conn, "eights_marked", track_id=track_id, at=times)
+    return song_grid(conn, track_id)
+
+
+def clean_slate(conn) -> None:
+    """Once (2026-12-31, my decision, thread #202): every beat grid is worked out again as Rekordbox's own, and my
+    grid fixes, saved transitions and the grids read from Rekordbox's exports go."""
+    if db.get_setting(conn, "grids_clean_slate"):
+        return
+    from . import carry
+    for (i,) in conn.execute("SELECT id FROM tracks WHERE carry IS NOT NULL").fetchall():
+        carry.drop(conn, i)
+    fixes = conn.execute("SELECT count(*) FROM tracks WHERE grid_fix IS NOT NULL").fetchone()[0]
+    with conn:
+        saved = conn.execute("DELETE FROM transitions").rowcount
+        n = conn.execute("UPDATE tracks SET grid_fix = NULL, rb_grid = NULL, rb_grid_at = NULL, grid_checked_at = NULL"
+                         " WHERE grid IS NOT NULL OR rb_grid IS NOT NULL OR grid_fix IS NOT NULL"
+                         " OR grid_checked_at IS NOT NULL").rowcount
+    db.set_setting(conn, "grids_clean_slate", True, log=False)
+    db.log_event(conn, "grids_clean_slate", songs=n, fixes=fixes, transitions=saved)
 
 
 def true_bpm(conn, track_id: int, resync: bool = True) -> float | None:
-    """A song's tempo is its beat grid's (Rekordbox's, my tapped one, else ours), not the first reading: that was up
-    to 0.16 BPM out, and Set to BPM's copies with it (2026-12-20: the Untitled set's copies for 142 read 141.84–142.07
-    in Rekordbox; the grids' tempos matched Rekordbox's on 43 of 44 songs). Its copies are made again at the new
-    speed (`resync`)."""
+    """A song's tempo is its beat grid's, not the first reading: that was up to 0.16 BPM out, and Set to BPM's copies
+    with it (2026-12-20), or 2:3 of the tempo (2026-12-31: Spaceman read 94, really 141). Its copies are made again at
+    the new speed (`resync`)."""
     t = _track(conn, track_id)
     g = grid_of(t) if t is not None else None
     if not g or not g.get("bpm"):
@@ -260,7 +253,7 @@ def true_bpm(conn, track_id: int, resync: bool = True) -> float | None:
     bpm = round(float(g["bpm"]), 3)
     lo, hi = grid_mod.tempo_range()
     if g.get("source") == "ours" and not lo <= bpm <= hi:
-        return None                                      # a 3:2 misread (#164): reworked at start-up, not kept
+        return None                                      # a 3:2 misread (#164)
     if t["bpm"] and abs(float(t["bpm"]) - bpm) < 0.0005:
         return bpm
     with conn:
@@ -275,48 +268,21 @@ def true_bpm(conn, track_id: int, resync: bool = True) -> float | None:
     return bpm
 
 
-def reset_misread_grids(conn) -> int:
-    """Our own grids at a tempo outside [bpm] min–max + 2 are 3:2 misreads of the reading they started from (the
-    grid's 3:2 check could go up to 200: Late Monday (Olivier Berge Remix), read 130, became 195, #164): the song gets
-    the reading back (the grid's tempo ÷ 1.5, or × 1.5 below the range) and its grid is worked out again."""
-    lo, hi = grid_mod.tempo_range()
-    n = 0
-    for r in conn.execute("SELECT id, bpm, grid FROM tracks WHERE grid IS NOT NULL").fetchall():
-        try:
-            g = json.loads(r["grid"])
-        except ValueError:
-            continue
-        gb = g.get("bpm") if isinstance(g, dict) else None
-        if not gb or lo <= float(gb) <= hi:
-            continue
-        back = float(gb) / 1.5 if float(gb) > hi else float(gb) * 1.5
-        with conn:
-            conn.execute("UPDATE tracks SET bpm = ?, grid = NULL, grid_checked_at = NULL WHERE id = ?",
-                         (round(back, 3), r["id"]))
-        db.log_event(conn, "grid_out_of_range_reset", track_id=r["id"], grid_bpm=gb, was=r["bpm"], bpm=round(back, 3))
-        n += 1
-    return n
-
-
-def true_bpms(conn) -> int:
+def true_bpms(conn) -> None:
     """At start-up: every song with a grid gets its tempo (the copies follow in the start-up's own pass)."""
-    reset_misread_grids(conn)
-    ids = [r[0] for r in conn.execute("SELECT id FROM tracks WHERE grid IS NOT NULL OR rb_grid IS NOT NULL")]
-    before = dict(conn.execute("SELECT id, bpm FROM tracks WHERE grid IS NOT NULL OR rb_grid IS NOT NULL").fetchall())
-    for i in ids:
+    for (i,) in conn.execute("SELECT id FROM tracks WHERE grid IS NOT NULL").fetchall():
         true_bpm(conn, i, resync=False)
-    after = dict(conn.execute("SELECT id, bpm FROM tracks WHERE grid IS NOT NULL OR rb_grid IS NOT NULL").fetchall())
-    return sum(before[i] != after[i] for i in ids)
 
 
 def song_grid(conn, track_id: int) -> dict:
-    """A song's beat grid on its own (its ⋯ → Beat grid…)."""
+    """A song's bars on their own (its ⋯ → 8 bars…), with the 8-bar lines the PC found beside mine (`auto`)."""
     t = _track(conn, track_id)
     if t is None:
         raise ValueError("No such song")
     g = grid_of(t)
     return {"id": t["id"], "artist": t["artist"], "title": t["title"], "duration_s": t["duration_s"],
-            "grid": g, "last_bar": last_bar(g, float(t["duration_s"] or 0)) if g else None}
+            "grid": g, "auto": grid_of(t, automatic=True)["eights"] if g else None,
+            "last_bar": last_bar(g, float(t["duration_s"] or 0)) if g else None}
 
 
 def editor(conn, a: int, b: int) -> dict:
@@ -380,41 +346,3 @@ def peaks(track_id: int) -> dict:
     tmp.write_text(json.dumps(out))
     tmp.replace(f)
     return out
-
-
-# --- our grids against Rekordbox's --------------------------------------------------------------------------------
-
-def compare(conn) -> dict:
-    """Our beat grid against Rekordbox's, on every song that has both (§20.15: tuning grid.py towards Rekordbox's).
-    Per song: the tempo difference, how far our beats sit from Rekordbox's (ms, within a beat), and whether our bar 1
-    is Rekordbox's (else how many beats out)."""
-    from . import rekordbox
-
-    rows = []
-    for t in conn.execute("SELECT id, artist, title, duration_s, file_path, grid, rb_grid FROM tracks"
-                          " WHERE grid IS NOT NULL AND rb_grid IS NOT NULL"):
-        rb, ours = json.loads(t["rb_grid"]), json.loads(t["grid"])
-        if rb.get("carried") or not rekordbox.valid(rb, t["file_path"]) or not ours.get("bpm") or ours.get("first_beat") is None:
-            continue
-        dur = float(t["duration_s"] or 0)
-        rbars = [b - rekordbox.shift_of(rb) for b in rekordbox.downbeats(rb, dur)]
-        rbpm = float(rb["markers"][0][1])
-        beat = 60.0 / rbpm
-        # Our beats and bars, against Rekordbox's, in the middle of the song (where both are settled).
-        mid = rbars[len(rbars) // 2]
-        p = 60.0 / float(ours["bpm"])
-        k = round((mid - float(ours["first_beat"])) / p)
-        our_beat = float(ours["first_beat"]) + k * p
-        off = (our_beat - mid + beat / 2) % beat - beat / 2
-        our_bar = float(ours["first_beat"]) + 4 * p * round((mid - float(ours["first_beat"])) / (4 * p))
-        beats_out = int(round(((our_bar - mid) / beat))) % 4
-        rows.append({"id": t["id"], "song": f"{t['artist']} – {t['title']}", "bpm_ours": round(float(ours["bpm"]), 2),
-                     "bpm_rekordbox": round(rbpm, 2), "bpm_diff": round(float(ours["bpm"]) - rbpm, 3),
-                     "beat_ms": round(1000 * off, 1), "bar1_beats_out": beats_out if beats_out < 3 else -1,
-                     "same_bar1": beats_out == 0})
-    n = len(rows)
-    return {"songs": n,
-            "tempo_within_0_05": sum(abs(r["bpm_diff"]) <= 0.05 for r in rows),
-            "beats_within_25ms": sum(abs(r["beat_ms"]) <= 25 for r in rows),
-            "same_bar1": sum(r["same_bar1"] for r in rows),
-            "rows": rows}

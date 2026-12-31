@@ -529,105 +529,61 @@ def test_sync_keeps_a_tagged_m4a_folder_and_a_rekordbox_file(tmp_path, monkeypat
     library.remove_from_playlist(conn, pid, b)
     sync.run_once(conn)
     assert sorted(f.name for f in folder.iterdir()) == ["Art & Co - One.m4a", "mine.txt"]
-    # Renaming moves the folder; switching off leaves the files.
+    # Renaming moves the folder; switching off takes our files away (2026-12-31), and nobody else's.
     library.rename_playlist(conn, pid, "pumped")
     sync.run_once(conn)
     assert (tmp_path / "share" / "pumped" / "Art & Co - One.m4a").exists() and not folder.exists()
     db.set_setting(conn, sync.setting(pid), False)
-    library.remove_from_playlist(conn, pid, a)
     sync.run_once(conn)
-    assert (tmp_path / "share" / "pumped" / "Art & Co - One.m4a").exists()
+    assert [f.name for f in (tmp_path / "share" / "pumped").iterdir()] == ["mine.txt"]
+    assert "<TRACK " not in (tmp_path / "share" / "rekordbox.xml").read_text()
 
 
-def test_rekordbox_export_brings_its_grid_back_for_phrase_marks(tmp_path, monkeypatch):
-    """2026-11-14 (#54): Rekordbox's collection export dropped in the Songs share is read for each synced song's grid
-    and my cues, then deleted; the PC finds the phrases on those bars, and rekordbox.xml writes the grid and my cues
-    back as they were, plus memory cues every 16 bars from my hot cue A (else from the PC's drop).
-    2026-12-20: the memory cues are every 8 bars, unnamed, on my cues' 8-bar spacing, and my hot cues aren't written."""
-    import os
-    import re
-    import time as tm
+def test_deleted_playlists_leave_the_laptop(tmp_path, monkeypatch):
+    """2026-12-31 (#202): the laptop had a folder, and another in Originals, for each of 17 playlists since deleted."""
+    import json as js
 
-    from music_hunter import analysis, rekordbox
-    from music_hunter.config import CONFIG
     sync, conn, pid, track, m4a = _sync_setup(tmp_path, monkeypatch)
-    monkeypatch.setattr(rekordbox, "lead_in", lambda f: 0.048)     # (the usual songs' lead-in; read: test_mix)
-    monkeypatch.setitem(CONFIG["sync"], "rekordbox_inbox", str(tmp_path / "Rekordbox export"))
-    monkeypatch.setitem(CONFIG["grid"], "enabled", True)       # (dropped 2026-11-27, #147; kept working if turned on)
-    monkeypatch.setitem(CONFIG["grid"], "write_xml", True)
-    m4a("a.m4a"); m4a("b.m4a")
-    a = track("Art", "One", stars=5, file="library/a.m4a")
-    b = track("Art", "Two", stars=4, file="library/b.m4a")
-    with conn:
-        conn.execute("UPDATE tracks SET duration_s = 200")
+    m4a("a.m4a")
+    a = track("Art", "One", file="library/a.m4a")
     db.set_setting(conn, sync.setting(pid), True)
     sync.run_once(conn)
-    assert "POSITION_MARK" not in (tmp_path / "share" / "rekordbox.xml").read_text()   # our own grid isn't written
-    loc = "file://localhost/C:/Users/lachl/Music/Songs/Playlists/pump_%20140/Art%20-%20{}.m4a"
-    export = f"""<?xml version="1.0" encoding="UTF-8"?>
-<DJ_PLAYLISTS Version="1.0.0"><COLLECTION Entries="3">
-  <TRACK TrackID="1" Name="One" TotalTime="200" Location="{loc.format('One')}">
-    <TEMPO Inizio="0.048" Bpm="120.00" Metro="4/4" Battito="2"/>
-    <POSITION_MARK Name="" Type="0" Start="97.548" Num="0" Red="255" Green="55" Blue="111"/>
-    <POSITION_MARK Name="+16" Type="0" Start="1.548" Num="-1"/>
-  </TRACK>
-  <TRACK TrackID="2" Name="Two" TotalTime="200" Location="{loc.format('Two')}">
-    <TEMPO Inizio="0.048" Bpm="120.00" Metro="4/4" Battito="1"/>
-    <TEMPO Inizio="100.548" Bpm="120.00" Metro="4/4" Battito="3"/>
-  </TRACK>
-  <TRACK TrackID="3" Name="Elsewhere" Location="file://localhost/C:/Music/x.mp3"><TEMPO Inizio="0" Bpm="128" Battito="1"/></TRACK>
-</COLLECTION></DJ_PLAYLISTS>"""
-    rekordbox.check()                                             # the folder is made where the share is
-    box = tmp_path / "Rekordbox export"
-    assert box.is_dir()
-    f = box / "rekordbox.xml"
-    f.write_text(export)
-    rekordbox.check()
-    assert f.exists()                                             # still being written (changed in the last 15 s)
-    os.utime(f, (tm.time() - 60, tm.time() - 60))
-    rekordbox.check()
-    assert not f.exists()                                         # read, then deleted
-    rb = js_load(conn, a)
-    assert rb["markers"] == [[0.048, 120.0, 2]] and [c["Num"] for c in rb["cues"]] == ["0"]   # our old cue dropped
-    # The PC is given Rekordbox's bars (without its 48 ms lead-in) and finds the drop's bar on them.
-    items = {}
-    while (item := analysis.grid_claim(conn)) is not None:
-        items[item["track_id"]] = item
-    assert items[a]["downbeats"][:2] == [1.5, 3.5]                 # beat 2 at 0.048: the bar starts 3 beats later
-    db2 = items[b]["downbeats"]
-    assert db2[:2] == [0.0, 2.0] and 100.0 in db2 and 101.5 in db2 and 102.0 not in db2   # the second marker shifts the bars
-    analysis.grid_receive(conn, a, {"rb": items[a]["rb"], "anchor_bar": 3, "phrase_bars": 8, "agreement": 0.5})
-    analysis.grid_receive(conn, b, {"rb": items[b]["rb"], "anchor_bar": 8, "phrase_bars": 8, "agreement": 0.5})
-    sync.wait()
-    sync.run_once(conn)
-    xml = (tmp_path / "share" / "rekordbox.xml").read_text()
-    assert 'Name="Marks from rekordbox: 2 of 2 songs"' in xml               # the export I dropped in, back
-    one = xml[xml.index('Name="One"'):xml.index('Name="Two"')]
-    assert '<TEMPO Inizio="0.048" Bpm="120.00" Metro="4/4" Battito="2"/>' in one
-    assert 'Num="0"' not in one                                             # my hot cues aren't written
-    mem = re.findall(r'Name="([^"]*)" Type="0" Start="([\d.]+)" Num="-1"', one)
-    # On my hot cue A's 8-bar spacing (bar 48 at 97.548: phrases on bars 0, 8 …), not the PC's bar 3: every 16 bars
-    # = 32 s at 120 BPM, unnamed; the song's 99 bars leave no room for any counted back from its end (bar 96).
-    assert mem == [("", f"{1.548 + 32 * k:.3f}") for k in range(1, 6)]
-    two = xml[xml.index('Name="Two"'):]
-    assert two.count("<TEMPO") == 2
-    mem = re.findall(r'Name="([^"]*)" Type="0" Start="([\d.]+)" Num="-1"', two)
-    # the PC's bar 8 (phrases on bars 0, 8 …); bars 16, 32, 48 before the shift at 100.548, 64 and 80 counted across it
-    assert [t for _, t in mem] == ["32.048", "64.048", "96.048", "127.548", "159.548"]
-    # A song swapped for another version: Rekordbox's grid no longer fits, so no marks until it's analysed again.
-    m4a("c.m4a")
-    with conn:
-        conn.execute("UPDATE tracks SET file_path = 'library/c.m4a' WHERE id = ?", (a,))
-    sync.run_once(conn)
-    xml = (tmp_path / "share" / "rekordbox.xml").read_text()
-    assert "<TEMPO" not in xml[xml.index('Name="One"'):xml.index('Name="Two"')]
-    import xml.dom.minidom as md
-    md.parseString(xml)
+    share = tmp_path / "share"
+    lists = tmp_path / "data" / "sync"
 
-
-def js_load(conn, tid):
-    import json as js
-    return js.loads(conn.execute("SELECT rb_grid FROM tracks WHERE id = ?", (tid,)).fetchone()[0])
+    def left(n, folder, *files, originals=True, **more):
+        for top in (share, share / "Originals") if originals else (share,):
+            (top / folder).mkdir(parents=True, exist_ok=True)
+            for f in files:
+                (top / folder / f).write_bytes(b"x")
+        d = {str(i): {"file": f} for i, f in enumerate(files)}
+        (lists / f"{n}.json").write_text(js.dumps({"v": 2, "folder": folder, "tracks": d,
+            **({"originals_folder": f"Originals/{folder}", "originals": d} if originals else {}), **more}))
+    left(90, "style set/La Musica", "1.m4a", "2.m4a")
+    left(91, "style set/No More", "1.m4a")
+    left(92, "blend", "1.m4a", "Mine.m4a")
+    (share / "blend" / "By hand.mp3").write_bytes(b"x")            # not ours: stays, and its folder with it
+    left(93, "../elsewhere", "1.m4a", originals=False)             # never outside the share's Playlists folder
+    left(94, "pump_ 140", "Art - One.m4a", "Old.m4a")              # a folder whose name a synced playlist has now
+    (share / "My own").mkdir()
+    (share / "My own" / "song.mp3").write_bytes(b"x")
+    st = js.loads((lists / f"{pid}.json").read_text())             # the synced one's own Originals
+    (share / "Originals" / "pump_ 140").mkdir(parents=True, exist_ok=True)
+    (share / "Originals" / "pump_ 140" / "Mine now.m4a").write_bytes(b"x")
+    (lists / f"{pid}.json").write_text(js.dumps({**st, "originals_folder": "Originals/pump_ 140",
+                                                 "originals": {"1": {"file": "Mine now.m4a"}}}))
+    before = (share / "pump_ 140" / "Art - One.m4a").stat().st_mtime_ns
+    sync.run_once(conn)
+    assert sorted(str(f.relative_to(share)) for f in share.rglob("*") if f.is_file()) == [
+        "My own/song.mp3", "blend/By hand.mp3", "pump_ 140/Art - One.m4a", "rekordbox.xml"]
+    assert not (share / "Originals").exists() and not (share / "style set").exists()
+    assert (tmp_path / "elsewhere" / "1.m4a").exists() and [f.name for f in lists.iterdir()] == [f"{pid}.json"]
+    assert (share / "pump_ 140" / "Art - One.m4a").stat().st_mtime_ns == before      # (left as it was)
+    assert sync.state(conn, pid)["ready"] == 1
+    # Deleted now: gone at the next pass, and its number, used again, isn't synced.
+    library.delete_playlist(conn, pid)
+    sync.run_once(conn)
+    assert not (share / "pump_ 140").exists() and list(lists.iterdir()) == [] and not sync.is_on(conn, pid)
 
 
 def test_sync_switch_through_the_api(tmp_path, monkeypatch):
@@ -887,10 +843,9 @@ def test_one_recording_twice_is_merged(lib):
     assert library.merge_duplicates(conn) == 0
 
 
-def test_sync_playlist_folder_plays_as_in_the_playlist_and_originals_at_the_top(tmp_path, monkeypatch):
+def test_sync_playlist_folder_plays_as_in_the_playlist(tmp_path, monkeypatch):
     """2026-12-10: a synced playlist's folder holds each song as it plays there (stretched to Set to BPM while ticked,
-    a song's own "Play at … BPM" included, and EQ'd), and Originals/<the same path>/ the originals; rekordbox.xml
-    lists the playlist versions only. The old "<target> BPM" subfolder goes."""
+    a song's own "Play at … BPM" included, and EQ'd). The old "<target> BPM" subfolder goes."""
     import json as js
     import subprocess
 
@@ -903,7 +858,7 @@ def test_sync_playlist_folder_plays_as_in_the_playlist_and_originals_at_the_top(
         conn.execute("UPDATE tracks SET duration_s = 1.0, bpm = 133.0 WHERE id = ?", (b,))
     # A list kept before 2026-12-10, with a Set to BPM subfolder: the subfolder goes, the plain copies stay.
     share = tmp_path / "share"
-    folder, orig = share / "pump_ 140", share / "Originals" / "pump_ 140"
+    folder, orig = share / "pump_ 140", tmp_path / "library"
     (folder / "140 BPM").mkdir(parents=True)
     (folder / "140 BPM" / "Art - One.m4a").write_bytes(b"x")
     (sync._list_file(pid)).parent.mkdir(parents=True, exist_ok=True)
@@ -912,10 +867,10 @@ def test_sync_playlist_folder_plays_as_in_the_playlist_and_originals_at_the_top(
     db.set_setting(conn, sync.setting(pid), True)
     sync.run_once(conn)
     assert not (folder / "140 BPM").exists()
-    assert sorted(f.name for f in folder.iterdir()) == sorted(f.name for f in orig.iterdir()) == ["Art - One.m4a", "Art - Two.m4a"]
+    assert sorted(f.name for f in folder.iterdir()) == ["Art - One.m4a", "Art - Two.m4a"] and not (share / "Originals").exists()
     length = lambda f: float(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of",
                                              "csv=p=0", str(f)], capture_output=True, text=True).stdout)
-    assert abs(length(folder / "Art - Two.m4a") - length(orig / "Art - Two.m4a")) < 0.05    # not ticked: as it is
+    assert abs(length(folder / "Art - Two.m4a") - length(orig / "b.m4a")) < 0.05    # not ticked: as it is
 
     tempo.save(conn, tempo.playlist_key(pid), True, 140.0, typed=True)
     writes, write = [], sync._write_xml
@@ -925,33 +880,32 @@ def test_sync_playlist_folder_plays_as_in_the_playlist_and_originals_at_the_top(
     # rekordbox.xml follows each copy as it's made, not only at the pass's end: the write after Two's render has it
     assert len(writes) == 3 and writes[1][0][str(b)]["rate"] == round(140 / 133, 5) != writes[0][0][str(b)].get("rate")
     monkeypatch.setattr(sync, "_write_xml", write)
-    assert abs(length(folder / "Art - One.m4a") - length(orig / "Art - One.m4a")) < 0.05    # already at 140
-    assert length(folder / "Art - Two.m4a") < length(orig / "Art - Two.m4a") * 0.97         # 133 → 140: shorter
+    assert abs(length(folder / "Art - One.m4a") - length(orig / "a.m4a")) < 0.05    # already at 140
+    assert length(folder / "Art - Two.m4a") < length(orig / "b.m4a") * 0.97         # 133 → 140: shorter
     xml = (share / "rekordbox.xml").read_text()
     assert "Originals" not in xml and "BPM)" not in xml
     assert xml.count('AverageBpm="140.00"') == 2                                           # both play at 140
     assert sync.state(conn, pid)["ready"] == 2
 
-    # A song's EQ: its playlist version is rendered again, the original stays as it was.
-    before = (orig / "Art - One.m4a").stat().st_mtime_ns
+    # A song's EQ: its version is rendered again, the app's own file stays as it was.
+    before = (orig / "a.m4a").stat().st_mtime_ns
     with conn:
         conn.execute("UPDATE tracks SET eq = ? WHERE id = ?", (eq.dump({"low": 6, "mid": 0, "high": -3}), a))
     assert sync.state(conn, pid)["ready"] == 1
     sync.run_once(conn)
     assert sync.state(conn, pid)["ready"] == 2
     kept = sync._load(pid)["tracks"][str(a)]
-    assert kept["eq"] == "6_0_-3" and (orig / "Art - One.m4a").stat().st_mtime_ns == before
+    assert kept["eq"] == "6_0_-3" and (orig / "a.m4a").stat().st_mtime_ns == before
 
-    # Unticked: back to plain copies; renamed / moved into a folder: both folders follow.
+    # Unticked: back to plain copies; renamed: the folder follows.
     tempo.save(conn, tempo.playlist_key(pid), False, None, typed=False)
     with conn:
         conn.execute("UPDATE tracks SET eq = NULL")
     sync.run_once(conn)
-    assert abs(length(folder / "Art - Two.m4a") - length(orig / "Art - Two.m4a")) < 0.05
+    assert abs(length(folder / "Art - Two.m4a") - length(orig / "b.m4a")) < 0.05
     library.rename_playlist(conn, pid, "pumped")
     sync.run_once(conn)
-    assert (share / "pumped" / "Art - One.m4a").exists() and (share / "Originals" / "pumped" / "Art - One.m4a").exists()
-    assert not folder.exists() and not orig.exists()
+    assert (share / "pumped" / "Art - One.m4a").exists() and not folder.exists()
     library.remove_from_playlist(conn, pid, b)
     sync.run_once(conn)
-    assert not (share / "Originals" / "pumped" / "Art - Two.m4a").exists()
+    assert not (share / "pumped" / "Art - Two.m4a").exists()

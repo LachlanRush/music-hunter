@@ -20,5 +20,8 @@ secrets/
 # The new app (web/): its packages; the built app is committed in src/music_hunter/static/app/
 web/node_modules/
 
+# Rekordbox's analysis on the PC (rbgrid/build.py): built there, its model files never leave it
+rbgrid/built/
+
 # test fixtures (saved YouTube set metadata for the tracklist parser, §20.12)
 !tests/data/

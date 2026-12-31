@@ -347,16 +347,12 @@ wanted_min_similarity = 0.90   # a version asked for by hand (below): under this
 # the laptop, which also backs up my other songs). laptop_folder is where they land there, for rekordbox.xml's paths.
 folder = "/share/syncthing/Songs/Playlists"
 laptop_folder = "C:/Users/lachl/Music/Songs/Playlists"
-# Rekordbox's collection exported here (File > Export Collection in xml format) is read for its grids and my cues,
-# then deleted (rekordbox.py); checked every rekordbox_check_s seconds.
-rekordbox_inbox = "/share/syncthing/Songs/Rekordbox export"
 # 2026-12-07: how far the laptop has got, from the Pi's Syncthing (its API key is sent with `music-hunter pi syncthing`,
 # read from the Syncthing add-on's config over SSH; kept in the library's settings, never in a file here).
 syncthing_url = "http://68413af6-syncthing:8384"
 syncthing_folder = "s4hzo-gsbzn"                                              # Songs
 syncthing_device = "LM55SJL-K4ESI66-AXXQUZV-5XAWSW2-AVQ5ZXZ-SV3DREO-U22VMDE-3WVORQD"   # LachlanLaptop
 syncthing_check_s = 10
-rekordbox_check_s = 30
 
 [bpm]
 # SPEC.md §15.6 — tempo measured from the audio, folded into [min, max) to undo half/double errors
@@ -510,27 +506,16 @@ cover_size = 600     # stored square, this many pixels a side
 similar_count = 10
 similar_bpm_tolerance = 0.06   # Find similar: only songs within this share of the song's tempo (2026-11-11)
 
-# Beat grid and phrase marks for Rekordbox (2026-11-13, feedback #54; grid.py, sync.py). The PC works each playlist song
-# out from the Pi's own copy (no YouTube download), synced playlists first; rekordbox.xml then carries the grid, a hot
-# cue A on the drop and memory cues every cue_bars bars counted from the drop.
 [grid]
-# Dropped 2026-11-27 (#147): no grid work on the PC, no grids, cues or phrase marks in rekordbox.xml, and the Rekordbox
-# export folder isn't read. rekordbox.xml keeps the playlists and stars.
-enabled = false
-# 2026-12-20 (my choice): back on: Rekordbox's grid and unnamed memory cues on my phrases (cue_bars below).
-write_xml = true
-# Phrase marks only on Rekordbox's own grid (2026-11-14, my choice: its bar 1 was right more often than ours). Off
-# 2026-12-20: ours now matches Rekordbox's tempo, beats and bar 1 on 41 of 44 songs and my cues' phrases on 19 of 21,
-# so songs without Rekordbox's grid get the same marks on ours (sync._marks); Rekordbox's grid wins when an export
-# brings it.
-only_on_rekordbox = false
-rekordbox_shift_s = 0.048          # Rekordbox's times include the M4A encoder's lead-in, ours don't (when a file's can't be read)
-rekordbox_lag_s = 0.012            # and sit this much later still (2026-12-20: lead-in from the file's edit list + 12 ms)
-# 2026-12-20 (my choice): a memory cue every 16 bars, 5 from the start and 5 back from the end (rekordbox.ends): Rekordbox
+# 2026-12-31 (thread #202, §20.21): every playlist song's beat grid is Rekordbox's own (with its "Use high precision
+# BeatGrid analysis" on), worked out on the PC by rbgrid/built (rbgrid/build.py makes it); false: only ours (grid.py), which
+# also stands in for a song that can't be read. rekordbox.xml carries it, with memory cues on the song's 8-bar lines.
+rekordbox_analysis = true
+rekordbox_lag_s = 0.012            # Rekordbox's beats sit this much after the sound (on top of an M4A's lead-in)
+# 2026-12-20 (my choice): a memory cue every 16 bars, 5 from the start and 5 back from the end (rekordbox.cues): Rekordbox
 # keeps 10 a song and drops memory cues' colours, so every 8 bars can't cover a whole song.
 cue_bars = 16
 cues_each_end = 5
-max_memory_cues = 10              # (our own grid's marks, rekordbox.xml without Rekordbox's grid)
 
 [priority]
 # 2026-11-18 (priority.py): background work waits while the player asks for something (next song, audio, tempo copy,
@@ -539,12 +524,9 @@ quiet_s = 1.5
 max_wait_s = 10.0
 
 [mix]
-# §20.15 (2026-12-18, thread #105): my own sets — songs in my order (the Sets tab's New set, a song's Add to set…), each
-# mixing into the next as it plays. A transition per pair of songs: saved in the set's editor, else automatic. Counted
-# in each song's bars, from its beat grid: Rekordbox's (from its exports) when there is one, else ours (grid.py, on the
-# PC), with my fix on top.
-grids = true             # the PC works out beat grids for songs in my sets (and, to compare, songs with Rekordbox's)
-rekordbox_grids = true   # read Rekordbox's exports from the Songs share for their grids ([sync] rekordbox_inbox)
+# §20.15 (2026-12-18, thread #105): my own sets — songs in my order, each mixing into the next as it plays. A transition
+# per pair of songs: saved in the set's editor, else automatic. Counted in each song's bars, from its beat grid ([grid]).
+grids = true             # the PC works out every playlist song's beat grid (songs in my sets first)
 auto_bars = 16           # the automatic transition's length: 8, 16, 24 or 32 bars
 preview_bars = 8         # a transition's Play (the set's page and the editor) starts this many bars before it
 

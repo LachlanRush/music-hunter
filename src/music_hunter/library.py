@@ -302,6 +302,7 @@ def delete_playlist(conn: sqlite3.Connection, playlist_id: int) -> None:
         conn.execute("DELETE FROM removed_spotify WHERE playlist_id = ?", (playlist_id,))
         conn.execute("DELETE FROM removed_tracks WHERE playlist_id = ?", (playlist_id,))
         conn.execute("DELETE FROM playlists WHERE id = ?", (playlist_id,))
+        conn.execute("DELETE FROM settings WHERE key = ?", (f"sync:{playlist_id}",))   # (its number can be used again)
     for tid in tracks:
         _drop_if_orphaned(conn, tid)
 

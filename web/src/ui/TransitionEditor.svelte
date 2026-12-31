@@ -4,13 +4,13 @@
   // (whatever's playing jumps there; while it's heard, each change jumps back there again), then Save it for this pair of songs (used wherever they follow each other), or Reset to the automatic one.
   // While either song plays, a line moves through both at the place being heard (thread #151).
   // A fade for now: the next song comes in over the first half, this one goes out over the second.
-  // Each song's grid is a setting of the song (its ⋯ → Beat grid…, also opened from here); the editor follows it.
+  // Where each song's 8 bars start is a setting of the song (its ⋯ → 8 bars…, also opened from here); the editor follows it.
   import { untrack } from "svelte";
   import { player } from "../app";
   import { api, type EditorData, type EditorSong } from "../core/api";
   import { playlistModel } from "../core/library";
   import { atBar, barAt, clampBars, decodePeaks, times } from "../core/mix";
-  import { gridEdit, toast, transitionEdit } from "./overlay";
+  import { eightsEdit, toast, transitionEdit } from "./overlay";
 
   const PRE = 16, POST = 16;                      // bars shown before and after the overlap
   let dlg: HTMLDialogElement | undefined = $state();
@@ -26,13 +26,13 @@
   const previewing = $derived(!!d && $s.source?.mix && $s.source.pid === $transitionEdit?.pid
     && ($s.track?.id === d.a.id || $s.track?.id === d.b.id) && $s.playing);
 
-  // A song's Beat grid… closed (opened from here): its bars again.
-  let gridOpen = false;
+  // A song's 8 bars… closed (opened from here): its lines again.
+  let eightsOpen = false;
   $effect(() => {
-    const g = $gridEdit;
+    const g = $eightsEdit;
     untrack(() => {
-      if (g) gridOpen = true;
-      else if (gridOpen) { gridOpen = false; if (d) void open(d.a.id, d.b.id, true).then(retime); }
+      if (g) eightsOpen = true;
+      else if (eightsOpen) { eightsOpen = false; if (d) void open(d.a.id, d.b.id, true).then(retime); }
     });
   });
 
@@ -86,7 +86,7 @@
     x.fillStyle = "rgba(255,255,255,0.06)";
     x.fillRect(PRE * slotW, 0, bars * slotW, h);
     if (!g) return;
-    const pk = peaks[song.id], last = song.last_bar ?? g.bars.length - 1;
+    const pk = peaks[song.id], last = song.last_bar ?? g.bars.length - 1, eights = new Set(g.eights);
     for (let k = 0; k < slots; k++) {
       const i = start - PRE + k;                          // the song's bar in this slot
       if (i < 0 || i > last) continue;
@@ -109,8 +109,8 @@
         }
         x.globalAlpha = 1;
       }
-      // bar lines; every 8 bars from the song's phrase anchor, a thick one
-      const phrase = (((i - g.anchor) % 8) + 8) % 8 === 0;
+      // bar lines; a thick one where a new 8 starts
+      const phrase = eights.has(i);
       x.fillStyle = phrase ? "rgba(255,255,255,0.7)" : "rgba(255,255,255,0.12)";
       x.fillRect(x0, 0, phrase ? 2 : 1, h);
     }
@@ -228,8 +228,7 @@
   }
 
   const gridNote = (g: EditorSong["grid"]) => !g ? "no beat grid yet"
-    : `${Math.round(g.bpm * 10) / 10} BPM · ${g.source === "rekordbox" ? "Rekordbox's grid" : "our grid"}`
-      + (g.fix.tap != null ? " · fixed by tap" : g.fix.beats || g.fix.ms ? ` · fixed ${g.fix.beats ? `${g.fix.beats > 0 ? "+" : ""}${g.fix.beats} beat` : ""}${g.fix.beats && g.fix.ms ? ", " : ""}${g.fix.ms ? `${g.fix.ms > 0 ? "+" : ""}${g.fix.ms} ms` : ""}` : "");
+    : `${Math.round(g.bpm * 10) / 10} BPM${g.marks.length ? " · 8 bars marked by you" : ""}`;
   const ticks = $derived(Array.from({length: Math.floor(slots / 8) + 1}, (_, k) => k * 8 - PRE).filter((b) => b >= -PRE && b <= bars + POST));
 </script>
 
@@ -262,7 +261,7 @@
         </div>
         <div class="grid-line">
           <span class="faint">{gridNote(l.song.grid)}</span>
-          {#if l.song.grid}<button class="link" onclick={() => gridEdit.set({pid: $transitionEdit?.pid ?? 0, trackId: l.song.id})}>Beat grid…</button>{/if}
+          {#if l.song.grid}<button class="link" onclick={() => eightsEdit.set({pid: $transitionEdit?.pid ?? 0, trackId: l.song.id})}>8 bars…</button>{/if}
         </div>
       </div>
     {/each}

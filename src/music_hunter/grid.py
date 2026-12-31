@@ -124,8 +124,8 @@ def _phrase(lowb: np.ndarray, fullb: np.ndarray, phrase_bars: int) -> tuple[int,
     return drop_bar, agree
 
 
-def rekordbox_downbeats(markers: list, duration: float) -> list[float]:
-    """Every bar's first beat from Rekordbox's grid: its TEMPO markers [(Inizio, Bpm, Battito)], each holding until
+def downbeats(markers: list, duration: float) -> list[float]:
+    """Every bar's first beat from a grid's markers, as Rekordbox's TEMPO: [(Inizio, Bpm, Battito)], each holding until
     the next (Rekordbox adds one where the bars shift mid-track); Battito is the beat's place in its bar (1–4).
     Times as Rekordbox gives them. A segment's bars stop half a beat before the next marker: its Inizio is rounded to
     the ms, so a marker on a bar line would otherwise give that bar twice, numbering every later bar one too high

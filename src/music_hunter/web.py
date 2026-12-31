@@ -143,15 +143,11 @@ async def lifespan(app):
     except Exception as e:  # noqa: BLE001 — never block start-up
         db.log_event(conn, "set_requeue_failed", error=str(e)[:200])
     threading.Thread(target=_maintenance, daemon=True, name="maintenance").start()
-    from . import rekordbox
-    try:                                            # (2026-12-20) each Rekordbox grid its own file's lead-in, and
-        rekordbox.fill_shifts(conn)                 # every song with a grid the grid's tempo, before the copies pass
+    try:                                            # (#202) every beat grid done again as Rekordbox's own (once); then
+        mix.clean_slate(conn)                       # every song with a grid gets the grid's tempo, before the copies pass
         mix.true_bpms(conn)
     except Exception as e:  # noqa: BLE001 — never block start-up
         db.log_event(conn, "true_bpm_failed", error=str(e)[:200])
-    if CONFIG.get("grid", {}).get("enabled", True) or CONFIG.get("mix", {}).get("rekordbox_grids", True):
-        rekordbox.start()                               # Rekordbox exports dropped in the Songs share (its grids: for
-                                                        # mixing my sets, and to compare ours with, §20.15)
     _extended_soon()
     job_runner.kick()
     from . import tempo
@@ -966,11 +962,8 @@ class TransitionBody(BaseModel):
     bars: int
 
 
-class GridFixBody(BaseModel):
-    beats: int = 0
-    ms: float = 0
-    tap: float | None = None          # where I tapped the first beat of a phrase (s, the song's own audio)
-    bpm: float | None = None          # the tempo my taps gave (two or more 8-bar lines), else the grid's own
+class EightsBody(BaseModel):
+    at: list[float] = []              # where I marked the start of a new 8 bars (s, the song's own audio)
 
 
 @app.post("/api/mixes")
@@ -1035,19 +1028,21 @@ def delete_transition(a: int, b: int) -> dict:
     return mix.transition(conn, a, b)
 
 
-@app.put("/api/tracks/{track_id}/grid-fix")
-def put_grid_fix(track_id: int, body: GridFixBody) -> dict:
-    """My fix to a song's beat grid (a tapped phrase start, or bar 1 moved by whole beats and a nudge in ms), used
-    wherever it's mixed."""
+@app.put("/api/tracks/{track_id}/eights")
+def put_eights(track_id: int, body: EightsBody) -> dict:
+    """My marks for where a song's 8 bars start (its ⋯ → 8 bars…), used wherever it's mixed and in rekordbox.xml; none:
+    back to those found."""
     try:
-        return mix.set_fix(db.connect(), track_id, body.beats, body.ms, body.tap, body.bpm)
+        got = mix.set_marks(db.connect(), track_id, body.at)
     except ValueError as e:
         raise HTTPException(404, str(e))
+    sync.request()
+    return got
 
 
 @app.get("/api/tracks/{track_id}/grid")
 def get_track_grid(track_id: int) -> dict:
-    """A song's beat grid with my fix (its ⋯ → Beat grid…)."""
+    """A song's bars and 8-bar lines (its ⋯ → 8 bars…)."""
     try:
         return mix.song_grid(db.connect(), track_id)
     except ValueError as e:
@@ -1056,7 +1051,7 @@ def get_track_grid(track_id: int) -> dict:
 
 @app.get("/api/tracks/{track_id}/peaks")
 def track_peaks(track_id: int) -> Response:
-    """A song's waveform for the transition editor (cached; kept by the browser too)."""
+    """A song's waveform for the transition editor and 8 bars… (cached; kept by the browser too)."""
     try:
         out = mix.peaks(track_id)
     except FileNotFoundError as e:
@@ -1516,6 +1511,7 @@ def _delete_playlist_now(conn, playlist_id: int) -> None:
     else:
         library.delete_playlist(conn, playlist_id)
     db.log_event(conn, "playlist_deleted", playlist_id=playlist_id, name=name)
+    sync.request()                                     # its folder leaves the laptop
     wait_follow_ups()                                  # its Find music may still be catching up with a change
     _delete_session(playlist_id)
 
@@ -2236,28 +2232,6 @@ async def admin_share_file(request: Request, name: str):
     return {"ok": True, "path": f"From the PC/{safe}", "bytes": len(body)}
 
 
-@app.post("/api/admin/rekordbox", dependencies=[Depends(worker_auth)])
-async def admin_rekordbox(request: Request):
-    """A Rekordbox collection export sent from the PC, read like one dropped in the Songs share's inbox (rekordbox.py):
-    each synced song's grid and cues. For when I hand Claude the export instead of saving it to the share."""
-    import tempfile
-
-    from . import rekordbox
-
-    body = await request.body()
-    lib = db.connect_library()
-    with tempfile.NamedTemporaryFile(suffix=".xml") as f:
-        f.write(body)
-        f.flush()
-        try:
-            res = rekordbox.import_file(lib, Path(f.name))
-        except Exception as e:  # noqa: BLE001 — a damaged file
-            raise HTTPException(400, f"couldn't read it: {e}") from e
-    db.log_event(lib, "rekordbox_import", file="(sent from the PC)", **res)
-    sync.request()
-    return res
-
-
 @app.get("/api/admin/feedback", dependencies=[Depends(worker_auth)])
 def admin_feedback() -> list[dict]:
     rows = db.connect_library().execute("SELECT * FROM feedback ORDER BY id").fetchall()
@@ -2329,12 +2303,6 @@ def admin_revert_code():
 def admin_restart():
     _restart_soon()
     return {"ok": True}
-
-
-@app.get("/api/admin/grid-check", dependencies=[Depends(read_auth)])
-def grid_check() -> dict:
-    """Our beat grids against Rekordbox's (§20.15), for tuning grid.py."""
-    return mix.compare(db.connect_library())
 
 
 @app.get("/api/admin/log", dependencies=[Depends(read_auth)])

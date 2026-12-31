@@ -220,11 +220,6 @@ def test_lining_up():
     assert align.align(body, resample_poly(new, 100, 101).astype(np.float32)) == []     # 1 % faster: no single offset
 
 
-def rb_grid(source, first=0.05, bpm=BPM, beat=1, phrase=None):
-    return {"source": source, "duration": 80, "markers": [[first, bpm, beat]], "cues": [
-        {"Type": "0", "Num": "0", "Start": "16.050"}], "shift": 0.05, "phrase": phrase}
-
-
 def swapped(root, conn, monkeypatch, **cols):
     """A in a locked set between two others, with saved transitions both sides, swapped for its longer version."""
     _, own, _, _ = places(conn)
@@ -233,7 +228,8 @@ def swapped(root, conn, monkeypatch, **cols):
         with conn:
             conn.execute("INSERT INTO playlist_tracks (playlist_id, track_id, status) VALUES (?, ?, 'member')", (own, tid))
             conn.execute("UPDATE tracks SET grid = ?, grid_checked_at = datetime('now') WHERE id = ?",
-                         (json.dumps({"v": analysis.GRID_VERSION, "bpm": BPM, "first_beat": 0.0, "drop": 16.0}), tid))
+                         (json.dumps({"v": analysis.GRID_VERSION, "by": "rekordbox", "bpm": BPM, "markers": [[0.0, BPM, 1]],
+                                     "line_s": 0.0}), tid))
     with conn:
         for k, v in cols.items():
             conn.execute(f"UPDATE tracks SET {k} = ? WHERE id = ?", (json.dumps(v), a))
@@ -251,57 +247,40 @@ def trans(conn, a, b):
     return tuple(r) if r else None
 
 
-NEW_GRID = {"v": analysis.GRID_VERSION, "bpm": BPM, "first_beat": 1.0, "drop": 33.0}     # (bar 1 two beats out)
+NEW_GRID = {"v": analysis.GRID_VERSION, "by": "rekordbox", "bpm": BPM, "markers": [[0.004, BPM, 1]], "line_s": 0.0}
 MOVED = [[0.0, 40.0, 32.0], [40.0, 80.0, 48.0]]                                          # 16 bars of intro, 8 in the middle
 
 
-def test_rekordbox_grid_and_transitions_carried(scratch, monkeypatch):
+def test_marks_and_transitions_carried(scratch, monkeypatch):
     root, conn = scratch
-    x, a, y, own, old = swapped(root, conn, monkeypatch, rb_grid=rb_grid("library/a.m4a", phrase=16.05))
+    x, a, y, own, old = swapped(root, conn, monkeypatch, grid_fix={"eights": [6.0]})     # my 8s from its bar 3
     assert old.exists() and extended.due(conn) == [x, y]                       # held; not looked for meanwhile
     assert mix.transition(conn, x, a)["reason"] == "grid"
     item = analysis.grid_claim(conn)
     assert item["track_id"] == a and item["old_audio"] == f"/api/worker/carry/{a}" and carry.old_file(conn, a) == old
     analysis.grid_receive(conn, a, NEW_GRID, MOVED)
     t = conn.execute("SELECT * FROM tracks WHERE id = ?", (a,)).fetchone()
-    rb = json.loads(t["rb_grid"])
-    assert rb["carried"] and rb["source"] == t["file_path"] and t["carry"] is None and not old.exists()
+    assert t["carry"] is None and not old.exists()
     g = mix.grid_of(t)
-    assert g["source"] == "rekordbox" and np.allclose(np.diff(g["bars"]), BAR) and abs(g["bars"][0]) < 0.001
-    assert g["anchor"] == 0 and g["phrase"] == "cues" and rb["cues"][0]["Start"] == f"{48 + rb['shift']:.3f}"
+    assert g["source"] == "rekordbox" and g["marks"] == [19] and g["eights"][:3] == [3, 11, 19]
     # A came in at its 8 s, now at 40 s; it went out at 44 s, now 92 s
     assert trans(conn, x, a) == (20, 20, 16) and trans(conn, a, y) == (46, 0, 16)
     assert mix.transition(conn, a, y)["saved"] and mix.transition(conn, a, y)["a_out_s"] == pytest.approx(92, abs=0.01)
     assert analysis.grid_claim(conn) is None                                  # (done)
-    # a later file of the same recording keeps it
-    from music_hunter import rekordbox
-    assert json.loads(rekordbox.for_new_file(conn, a, "library/other.m4a"))["source"] == "library/other.m4a"
 
 
-def test_without_rekordbox(scratch, monkeypatch):
-    """The bars I've heard the mix on, not the new file's own reading; a part it doesn't have goes back to automatic."""
+def test_a_part_the_new_version_lacks(scratch, monkeypatch):
+    """A transition in a part the new version doesn't have goes back to automatic."""
     root, conn = scratch
     x, a, y, *_ = swapped(root, conn, monkeypatch)
     analysis.grid_receive(conn, a, NEW_GRID, [[0.0, 50.0, 32.0]])             # (its last 30 s aren't in the new one)
-    g = mix.grid_of(conn.execute("SELECT * FROM tracks WHERE id = ?", (a,)).fetchone())
-    assert g["source"] == "ours" and g["bars"][0] == 0 and g["bars"][16] == 32
     assert trans(conn, x, a) == (20, 20, 16) and trans(conn, a, y) is None
     assert not mix.transition(conn, a, y)["saved"]
 
 
-def test_my_fix_carried_and_not_lined_up(scratch, monkeypatch):
-    root, conn = scratch
-    x, a, y, *_ = swapped(root, conn, monkeypatch, grid_fix={"beats": 1, "ms": 0})
-    before = json.loads(conn.execute("SELECT carry FROM tracks WHERE id = ?", (a,)).fetchone()[0])["grid"]
-    analysis.grid_receive(conn, a, NEW_GRID, MOVED)
-    t = conn.execute("SELECT * FROM tracks WHERE id = ?", (a,)).fetchone()
-    g = mix.grid_of(t)
-    assert json.loads(t["grid_fix"])["bpm"] == BPM and g["bars"][0] == pytest.approx(before["bars"][0] % BAR, abs=0.002)
-
-
 def test_not_lined_up(scratch, monkeypatch):
     root, conn = scratch
-    x, a, y, _, old = swapped(root, conn, monkeypatch, rb_grid=rb_grid("library/a.m4a"))
+    x, a, y, _, old = swapped(root, conn, monkeypatch, grid_fix={"eights": [6.0]})
     for _ in range(carry.TRIES):                                              # the PC never answers: asked again, then let go
         assert "old_audio" in analysis.grid_claim(conn)
         assert analysis.grid_claim(conn) is None
@@ -310,7 +289,8 @@ def test_not_lined_up(scratch, monkeypatch):
     item = analysis.grid_claim(conn)
     assert item["track_id"] == a and "old_audio" not in item and not old.exists()
     analysis.grid_receive(conn, a, NEW_GRID)
-    assert trans(conn, x, a) is None and mix.grid_of(mix._track(conn, a))["source"] == "ours"
+    g = mix.grid_of(mix._track(conn, a))
+    assert trans(conn, x, a) is None and g["marks"] == [] and g["source"] == "rekordbox"
 
 
 def test_out_of_step():

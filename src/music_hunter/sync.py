@@ -1,12 +1,12 @@
 """Playlists on the laptop (SPEC.md §19): a Sync switch per playlist keeps <folder>/<playlist name>/<Artist - Title>.m4a
-in my Songs share, which Syncthing keeps the same on the laptop, plus a rekordbox.xml with the playlists and stars.
-Since 2026-12-10 the playlist's folder holds each song as it plays there (Set to BPM's stretch, the song's EQ), and
-Originals/<the same path>/ the originals.
+in my Songs share, which Syncthing keeps the same on the laptop, plus one rekordbox.xml with the playlists, stars, beat
+grids and cues. Each song is as it plays in its playlist (Set to BPM's stretch, the song's EQ).
 A file deleted on the laptop comes back while it's still in the playlist; other songs in the share are never touched.
 
 Only M4A files go in (Rekordbox can't read the Opus the app downloads at first), so a track appears once the PC has
-fetched its M4A. To rate tracks aren't synced. A track that leaves the playlist leaves the folder, and only files this
-code put there are ever deleted (each playlist's list is kept in data/sync/); switching Sync off leaves the files.
+fetched its M4A. To rate tracks aren't synced. A track that leaves the playlist leaves the folder, and a playlist that's
+deleted or has its Sync switched off leaves the laptop (clean(), 2026-12-31). Only files this code put there are ever
+deleted: each playlist's list is kept in data/sync/.
 """
 
 import json
@@ -192,18 +192,62 @@ def _tag(src: Path, art: Path | None, dest: Path, title: str, artist: str) -> No
     tmp.replace(dest)
 
 
-ORIGINALS = "Originals"   # 2026-12-10: the plain originals, in the same folder/playlist layout, at the top
-
-
 def _move(root: Path, old: str | None, new: str) -> None:
     """A folder that was renamed or moved (its playlist or home page folder renamed, or moved to another folder)."""
     if old and old != new and (root / old).exists() and not (root / new).exists():
         (root / new).parent.mkdir(parents=True, exist_ok=True)
         (root / old).rename(root / new)
-        gone = (root / old).parent
-        while gone != root and gone.exists() and not any(gone.iterdir()):
-            gone.rmdir()                                         # (a folder it left empty)
-            gone = gone.parent
+        _prune(root, (root / old).parent)
+
+
+def _prune(root: Path, folder: Path) -> None:
+    """The folder and those above it, as long as they're empty."""
+    while folder != root and root in folder.parents and folder.is_dir() and not any(folder.iterdir()):
+        folder.rmdir()
+        folder = folder.parent
+
+
+def _remove(root: Path, rel: str | None, files, keep: set) -> int:
+    """Files we put in one of our folders, but for `keep` (another playlist's); then the folder, if that leaves it empty.
+    Never anything outside the share's Playlists folder."""
+    if not rel:
+        return 0
+    folder, n = root / rel, 0
+    if ".." in Path(rel).parts or folder == root or root not in folder.parents:
+        return 0
+    for name in files:
+        f = folder / Path(name).name
+        _temp(f).unlink(missing_ok=True)                         # (one being written when the app stopped)
+        if f not in keep and f.is_file():
+            f.unlink()
+            n += 1
+    _prune(root, folder)
+    return n
+
+
+def clean(lib) -> None:
+    """The laptop holds what's synced and no more (2026-12-31, thread #202): the files of playlists since deleted, or
+    whose Sync was switched off, go, with the folders that leaves empty; so do the Originals kept beside every
+    playlist from 2026-12-10 on. Before, a deleted playlist's folder stayed for good, twice."""
+    root, lists = Path(CFG["folder"]), path("data") / "sync"
+    if not lists.is_dir() or not root.is_dir():
+        return
+    exists = {r[0] for r in lib.execute("SELECT id FROM playlists")}
+    states = {int(f.stem): _upgrade(int(f.stem), json.loads(f.read_text())) for f in lists.glob("*.json") if f.stem.isdigit()}
+    on = {pid for pid in states if pid in exists and is_on(lib, pid)}
+    keep = {root / states[p]["folder"] / d["file"] for p in on if states[p].get("folder") for d in states[p]["tracks"].values()}
+    for pid, st in sorted(states.items()):
+        n = _remove(root, st.get("originals_folder"), [d["file"] for d in (st.get("originals") or {}).values()], set())
+        if pid not in on:
+            n += _remove(root, st.get("folder"), [d["file"] for d in st["tracks"].values()], keep)
+            _list_file(pid).unlink(missing_ok=True)
+        elif st.get("originals_folder"):
+            _save(pid, {"v": 2, "folder": st["folder"], "tracks": st["tracks"]})
+        if n or pid not in on:
+            left = [r for r in (st.get("folder") if pid not in on else None, st.get("originals_folder")) if r and (root / r).exists()]
+            db.log_event(lib, "sync_cleaned", playlist_id=pid, folder=st.get("folder"), files=n,
+                         why="deleted" if pid not in exists else "sync off" if pid not in on else "originals",
+                         not_empty=left or None)
 
 
 def _upgrade(pid: int, st: dict) -> dict:
@@ -222,7 +266,7 @@ def _upgrade(pid: int, st: dict) -> dict:
             sub.rmdir()
     tracks = {k: {**d, "rate": 1.0, "eq": "", "tags": PLAY_TAGS if d.get("tags") == TAGS else d.get("tags")}
               for k, d in st.get("tracks", {}).items()}
-    return {"v": 2, "folder": st.get("folder"), "tracks": tracks, "originals_folder": None, "originals": {}}
+    return {"v": 2, "folder": st.get("folder"), "tracks": tracks}
 
 
 def _plan(lib, pid: int, rows: list) -> dict:
@@ -251,30 +295,26 @@ def _plan(lib, pid: int, rows: list) -> dict:
 
 def sync_playlist(lib, pid: int, name: str, parent: str | None = None, stop=lambda: False,
                   made=lambda tracks: None) -> dict:
-    """Bring one playlist's folders up to date (inside its home page folder's, if it's in one: `parent`):
-    - <playlist>/: each song as it plays in the playlist: stretched to Set to BPM while that's ticked (pitch kept),
-      with its EQ; a song needing neither is a plain copy of the original;
-    - Originals/<same path>/: every song's original (2026-12-10).
+    """Bring one playlist's folder up to date (inside its home page folder's, if it's in one: `parent`): each song as it
+    plays in the playlist, stretched to Set to BPM while that's ticked (pitch kept), with its EQ; a song needing neither
+    is a plain copy.
     Plain copies go first (quick); stretched / EQ'd songs are rendered after (slow on the Pi), `stop()` asked between
     them, what's done kept for the next pass. Until a song's version is made, the version already there (if any)
-    stays. `made(list)`: called after each song rendered, with the list so far. Returns the playlist folder's list:
-    {track id: details}."""
+    stays. `made(list)`: called after each song rendered, with the list so far. Returns the folder's list: {track id:
+    details}."""
     from . import eq
 
     root = Path(CFG["folder"])
     rel = f"{_safe(parent)}/{_safe(name)}" if parent else _safe(name)
-    orel = f"{ORIGINALS}/{rel}"
     st = _upgrade(pid, _load(pid))
     _move(root, st["folder"], rel)
-    _move(root, st.get("originals_folder"), orel)
-    folder, ofolder = root / rel, root / orel
+    folder = root / rel
     folder.mkdir(parents=True, exist_ok=True)
-    ofolder.mkdir(parents=True, exist_ok=True)
-    kept, okept = st["tracks"], st["originals"]
+    kept = st["tracks"]
     rows = [t for t in _tracks(lib, pid) if t["file_path"] and Path(t["file_path"]).suffix.lower() == ".m4a"]
     plan = _plan(lib, pid, rows)                                 # (songs still waiting for their M4A aren't here)
     files, used = {}, set()
-    for t in rows:                                               # one name per song, the same in both folders
+    for t in rows:                                               # one name per song
         tid = str(t["id"])
         stem = _safe(f"{t['artist']} - {t['title']}")
         file, n = f"{stem}.m4a", 2
@@ -286,24 +326,16 @@ def sync_playlist(lib, pid: int, name: str, parent: str | None = None, stop=lamb
     for tid, d in kept.items():                                  # a song renamed or gone: its old files go
         if files.get(tid) != d["file"]:
             (folder / d["file"]).unlink(missing_ok=True)
-    for tid, d in okept.items():
-        if files.get(tid) != d["file"]:
-            (ofolder / d["file"]).unlink(missing_ok=True)
     kept = {k: d for k, d in kept.items() if files.get(k) == d["file"]}
-    okept = {k: d for k, d in okept.items() if files.get(k) == d["file"]}
     info = lambda t: {"stars": t["stars"], "artist": t["artist"], "title": t["title"], "duration_s": t["duration_s"]}
 
     def save():
-        _save(pid, {"v": 2, "folder": rel, "tracks": kept, "originals_folder": orel, "originals": okept})
+        _save(pid, {"v": 2, "folder": rel, "tracks": kept})
 
     renders = []
     for t in rows:
         tid, src, file = str(t["id"]), t["file_path"], files[str(t["id"])]
         art = t["art_path"] and resolve(t["art_path"])
-        o = okept.get(tid)
-        if not (o and o["source"] == src and o.get("tags") == TAGS and (ofolder / file).exists()):
-            _tag(resolve(src), art, ofolder / file, t["title"], t["artist"])
-        okept[tid] = {"file": file, "source": src, "tags": TAGS, "size": (ofolder / file).stat().st_size}
         p, have = plan[tid], kept.get(tid)
         up = (have and have["source"] == src and have.get("rate") == p["rate"] and have.get("eq", "") == p["eq"]
               and have.get("tags") == PLAY_TAGS and (folder / file).exists())
@@ -363,26 +395,6 @@ def _render(src: Path, art: Path | None, dest: Path, rate: float, title: str, ar
         tmp.unlink(missing_ok=True)
 
 
-def _marks(grid: dict | None, duration: float, rb: dict | None = None, source: str | None = None,
-           g_: dict | None = None, rate: float = 1.0, lead: float | None = None) -> str:
-    """A track's beat grid and phrase marks for Rekordbox (feedback #54; rekordbox.marks). On Rekordbox's own grid when
-    it has sent it (rekordbox.py); else, unless [grid] only_on_rekordbox, on ours (g_: mix.grid_of), as one tempo
-    marker on our first bar. 2026-12-20: ours matched Rekordbox's tempo, every beat (25 ms) and bar 1 on 41 of 44
-    songs, and its phrases started where my cues put them on 19 of 21."""
-    from . import rekordbox
-
-    g = CONFIG.get("grid", {})
-    if not g.get("write_xml", True):
-        return ""
-    if rekordbox.valid(rb, source):
-        return rekordbox.marks(rb, g_, duration, rate, lead)
-    if not grid or not grid.get("bpm") or not g_ or not g_.get("bars") or g.get("only_on_rekordbox", False):
-        return ""
-    # Our times, as Rekordbox's in the copy: plus its lead-in (rekordbox.lead_in; at its usual 48 ms when unread).
-    s = lead if lead is not None else rekordbox._shift()
-    return rekordbox.marks({"markers": [[g_["bars"][0] + s, g_["bpm"], 1]], "shift": s}, g_, duration, rate, lead)
-
-
 def _lead(f: Path) -> float | None:
     """A laptop file's lead-in (rekordbox.lead_in), read once per version of the file."""
     from . import rekordbox
@@ -399,14 +411,14 @@ def _lead(f: Path) -> float | None:
 _LEADS: dict = {}
 
 
-def _rekordbox(playlists: list[tuple], grids: dict | None = None, last: dict | None = None) -> str:
-    """rekordbox.xml: every synced track with its stars (0, 51 … 255) and the playlists, inside their home page
-    folders (as Rekordbox folders), for File > Import. `last`: the latest Rekordbox export read back (rekordbox.py),
-    named at the top of the list with how many of its songs have their marks yet, so I can tell it has come back."""
+def _rekordbox(playlists: list[tuple], grids: dict | None = None) -> str:
+    """rekordbox.xml: every synced track with its stars (0, 51 … 255), its beat grid and memory cues (`grids`:
+    {track id: mix.grid_of}; rekordbox.marks), and the playlists, inside their home page folders (as Rekordbox folders)."""
+    from . import rekordbox
+
     laptop = CFG["laptop_folder"].replace("\\", "/").rstrip("/")
     seen, entries, nodes = {}, [], []
     groups: dict = {}
-    marked = 0
     for name, folder, tracks, *parent in playlists:
         keys = []
         for tid, d in tracks.items():
@@ -421,11 +433,8 @@ def _rekordbox(playlists: list[tuple], grids: dict | None = None, last: dict | N
                     f' Kind="M4A File" Size="{d["size"]}" TotalTime="{round(d["duration_s"] or 0)}"'
                     f' AverageBpm="{d["bpm"] or 0:.2f}" Rating="{(d["stars"] or 0) * 51}"'
                     f' Location="file://localhost/{where}"'
-                    + (f'>{marks}</TRACK>' if (marks := _marks(
-                        (gr := (grids or {}).get(tid, (None, None, None)))[0], d0["duration_s"] or 0, gr[1],
-                        d["source"], gr[2], d.get("rate") or 1.0, _lead(Path(CFG["folder"]) / folder / d["file"])))
-                       else '/>'))
-                marked += 'Num="-1"' in marks
+                    + (f'>{rekordbox.marks(g, d0["duration_s"] or 0, d.get("rate") or 1.0, _lead(Path(CFG["folder"]) / folder / d["file"]))}</TRACK>'
+                       if (g := (grids or {}).get(tid)) else '/>'))
             keys.append(f'      <TRACK Key="{seen[tid]}"/>')
         node = (f'    <NODE Name={quoteattr(name)} Type="1" KeyType="0" Entries="{len(keys)}">\n'
                 + "\n".join(keys) + "\n    </NODE>")
@@ -436,9 +445,6 @@ def _rekordbox(playlists: list[tuple], grids: dict | None = None, last: dict | N
     for fname, inner in groups.items():
         nodes.insert(0, f'    <NODE Type="0" Name={quoteattr(fname)} Count="{len(inner)}">\n' + "\n".join(inner)
                      + "\n    </NODE>")
-    if last and CONFIG.get("grid", {}).get("write_xml", True):   # (an empty playlist, just its name)
-        nodes.insert(0, f'    <NODE Name={quoteattr(f"Marks from {last['file']}: {marked} of {last['songs']} songs")}'
-                        ' Type="1" KeyType="0" Entries="0">\n    </NODE>')
     return ('<?xml version="1.0" encoding="UTF-8"?>\n<DJ_PLAYLISTS Version="1.0.0">\n'
             '  <PRODUCT Name="Music Hunter" Version="1" Company=""/>\n'
             f'  <COLLECTION Entries="{len(entries)}">\n' + "\n".join(entries) + "\n  </COLLECTION>\n"
@@ -449,6 +455,7 @@ def _rekordbox(playlists: list[tuple], grids: dict | None = None, last: dict | N
 def run_once(lib) -> None:
     from . import library
 
+    clean(lib)
     done = []
     folders = {f["id"]: f["name"] for f in library.list_folders(lib)}
     on = [(p, folders.get(p["folder_id"])) for p in library.list_playlists(lib) if is_on(lib, p["id"])]
@@ -457,9 +464,9 @@ def run_once(lib) -> None:
     for p, parent in on:
         tracks = sync_playlist(lib, p["id"], p["name"], parent, stop=lambda: True)
         done.append((p["name"], _load(p["id"])["folder"], tracks, parent))
-    if not done:
+    if not done and not (Path(CFG["folder"]) / "rekordbox.xml").exists():
         return
-    _write_xml(lib, done)
+    _write_xml(lib, done)                                        # (nothing synced any more: an empty list)
     for i, (p, parent) in enumerate(on):
         def made(tracks, i=i, p=p, parent=parent):
             # rekordbox.xml follows each copy as it's made (2026-12-20: written only at the pass's end, it lagged the
@@ -470,18 +477,17 @@ def run_once(lib) -> None:
                                                                        stop=lambda: _again, made=made), parent)
         if _again:
             break
-    _write_xml(lib, done)
+    if on:
+        _write_xml(lib, done)
 
 
 def _write_xml(lib, done: list) -> None:
     xml = Path(CFG["folder"]) / "rekordbox.xml"
     tmp = _temp(xml)
     from . import mix
-    grids = {str(r["id"]): (json.loads(r["grid"]) if r["grid"] else None, json.loads(r["rb_grid"]) if r["rb_grid"] else None,
-                            mix.grid_of(r))
-             for r in lib.execute("SELECT id, duration_s, bpm, file_path, grid, rb_grid, grid_fix FROM tracks"
-                                  " WHERE grid IS NOT NULL OR rb_grid IS NOT NULL")}
-    tmp.write_text(_rekordbox(done, grids, db.get_setting(lib, "rekordbox_last_import")), encoding="utf-8")
+    grids = {str(r["id"]): mix.grid_of(r) for r in
+             lib.execute("SELECT id, duration_s, bpm, file_path, grid, grid_fix FROM tracks WHERE grid IS NOT NULL")}
+    tmp.write_text(_rekordbox(done, grids), encoding="utf-8")
     tmp.replace(xml)
 
 
