@@ -57,12 +57,21 @@ def _save(pid: int, state: dict) -> None:
     tmp.replace(f)
 
 
+def _is_set(lib, pid: int) -> bool:
+    from .library import SET_KINDS
+
+    kind = lib.execute("SELECT kind FROM playlists WHERE id = ?", (pid,)).fetchone()
+    return bool(kind) and kind[0] in SET_KINDS
+
+
 def _tracks(lib, pid: int) -> list:
-    """The playlist's tracks that belong on the laptop (reviewed, not To rate), best stars first."""
+    """The playlist's tracks that belong on the laptop (reviewed, not To rate): a set's in its own order (as on its
+    page), a playlist's best stars first."""
+    order = "pt.position IS NULL, pt.position, t.id" if _is_set(lib, pid) else "pt.stars IS NULL, pt.stars DESC, t.id"
     return lib.execute(
         "SELECT t.id, t.artist, t.title, t.file_path, t.art_path, t.duration_s, t.bpm, t.quality, t.eq, pt.stars"
         " FROM playlist_tracks pt JOIN tracks t ON t.id = pt.track_id"
-        " WHERE pt.playlist_id = ? AND pt.status != 'added' ORDER BY pt.stars IS NULL, pt.stars DESC, t.id",
+        " WHERE pt.playlist_id = ? AND pt.status != 'added' ORDER BY " + order,
         (pid,)).fetchall()
 
 
@@ -301,7 +310,7 @@ def sync_playlist(lib, pid: int, name: str, parent: str | None = None, stop=lamb
     Plain copies go first (quick); stretched / EQ'd songs are rendered after (slow on the Pi), `stop()` asked between
     them, what's done kept for the next pass. Until a song's version is made, the version already there (if any)
     stays. `made(list)`: called after each song rendered, with the list so far. Returns the folder's list: {track id:
-    details}."""
+    details}, a set's in its own order (the # in Rekordbox)."""
     from . import eq
 
     root = Path(CFG["folder"])
@@ -328,6 +337,11 @@ def sync_playlist(lib, pid: int, name: str, parent: str | None = None, stop=lamb
             (folder / d["file"]).unlink(missing_ok=True)
     kept = {k: d for k, d in kept.items() if files.get(k) == d["file"]}
     info = lambda t: {"stars": t["stars"], "artist": t["artist"], "title": t["title"], "duration_s": t["duration_s"]}
+    is_set = _is_set(lib, pid)
+
+    def listed() -> dict:
+        # (`kept` is in the order the songs were first copied, so a set's is put in its own.)
+        return {k: kept[k] for k in (plan if is_set else kept) if k in kept and k in plan}
 
     def save():
         _save(pid, {"v": 2, "folder": rel, "tracks": kept})
@@ -364,8 +378,8 @@ def sync_playlist(lib, pid: int, name: str, parent: str | None = None, stop=lamb
         kept[tid] = {"file": file, "source": src, "rate": p["rate"], "eq": p["eq"], "tags": PLAY_TAGS, **info(t),
                      "bpm": p["bpm"], "size": (folder / file).stat().st_size, "exact": True}   # (5-decimal speed)
         save()                                                   # (kept song by song: a restart carries on)
-        made({k: d for k, d in kept.items() if k in plan})
-    return {k: d for k, d in kept.items() if k in plan}
+        made(listed())
+    return listed()
 
 
 PLAY_TAGS = 1   # what's written into a playlist version (as TAGS)

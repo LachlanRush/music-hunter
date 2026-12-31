@@ -539,6 +539,40 @@ def test_sync_keeps_a_tagged_m4a_folder_and_a_rekordbox_file(tmp_path, monkeypat
     assert "<TRACK " not in (tmp_path / "share" / "rekordbox.xml").read_text()
 
 
+def test_a_sets_order_is_its_order_in_rekordbox(tmp_path, monkeypatch):
+    """2026-12-31: the # in Rekordbox is the song's place in my set, and follows when I drag songs (no new copies)."""
+    import re
+
+    sync, conn, pid, track, m4a = _sync_setup(tmp_path, monkeypatch)
+    ids = {}
+    for name, stars in (("One", 1), ("Two", 5), ("Three", 3)):
+        m4a(f"{name}.m4a")
+        ids[name] = track("Art", name, stars=stars, file=f"library/{name}.m4a")
+
+    def order():
+        sync.run_once(conn)
+        xml = (tmp_path / "share" / "rekordbox.xml").read_text()
+        names = dict(re.findall(r'<TRACK TrackID="(\d+)" Name="([^"]+)"', xml))
+        return [names[k] for k in re.findall(r'<TRACK Key="(\d+)"', xml)]
+
+    def place(*names):
+        for i, n in enumerate(names):
+            conn.execute("UPDATE playlist_tracks SET position = ? WHERE playlist_id = ? AND track_id = ?", (i, pid, ids[n]))
+        conn.commit()
+    conn.execute("UPDATE playlists SET kind = 'mix' WHERE id = ?", (pid,))
+    db.set_setting(conn, sync.setting(pid), True)
+    place("One", "Two", "Three")
+    assert order() == ["One", "Two", "Three"]                     # (not by stars)
+    files = {f: f.stat().st_mtime_ns for f in (tmp_path / "share").rglob("*.m4a")}
+    place("Three", "One", "Two")
+    assert order() == ["Three", "One", "Two"]
+    assert files == {f: f.stat().st_mtime_ns for f in (tmp_path / "share").rglob("*.m4a")}
+    m4a("Four.m4a")                                               # a song added in the middle goes there
+    ids["Four"] = track("Art", "Four", file="library/Four.m4a")
+    place("Three", "Four", "One", "Two")
+    assert order() == ["Three", "Four", "One", "Two"]
+
+
 def test_deleted_playlists_leave_the_laptop(tmp_path, monkeypatch):
     """2026-12-31 (#202): the laptop had a folder, and another in Originals, for each of 17 playlists since deleted."""
     import json as js
