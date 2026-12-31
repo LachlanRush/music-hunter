@@ -19,7 +19,7 @@ export interface AppBridge {
   /** The live EQ (app 0.5.2+): JSON {low, mid, high, pre (dB, ≤ 0), low_hz, mid_hz, mid_q, high_hz}. */
   setEq?(json: string): void;
   /** The mix into the next song (app 0.5.6+, §20.15): JSON {url, title, artist, art, volume, outMs, endMs, inMs,
-   *  speed, inLevel, bassHz, bassDb}, or "" for none. The player brings the next song in on A's beat by itself: a bass
+   *  speed, inLevel, bassHz, bassDb, outBassFrom}, or "" for none. The player brings the next song in on A's beat by itself: a bass
    *  swap from app 0.5.10 (thread #225), before that a plain fade. */
   setMix?(json: string): void;
 }
@@ -196,7 +196,7 @@ export class NativeEngine implements Engine {
       volume: Math.min(1, Math.pow(10, (plan.gainDb - this.headroom) / 20)) * this.vol,
       outMs: Math.round(plan.outAt * 1000), endMs: Math.round(plan.endAt * 1000), inMs: Math.round(plan.inAt * 1000),
       speed: plan.speed, inLevel: (plan.swap ?? SWAP).in_level, bassHz: (plan.swap ?? SWAP).bass_hz,
-      bassDb: (plan.swap ?? SWAP).bass_cut_db,
+      bassDb: (plan.swap ?? SWAP).bass_cut_db, outBassFrom: (plan.swap ?? SWAP).out_bass_from,
     }) : "");
   }
 

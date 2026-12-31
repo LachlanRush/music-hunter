@@ -166,9 +166,9 @@ export interface MixInfo {
 }
 
 /** How the next song comes in (thread #225, config [mix]): its level in the overlap's first half, and the low cut that
- *  holds its bass back until the end. */
-export interface BassSwap { in_level: number; bass_hz: number; bass_cut_db: number }
-export const SWAP: BassSwap = {in_level: 0.5, bass_hz: 110, bass_cut_db: -32};
+ *  holds its bass back until the end; and from where (0–1) this song's bass goes down to nothing by the end. */
+export interface BassSwap { in_level: number; bass_hz: number; bass_cut_db: number; out_bass_from: number }
+export const SWAP: BassSwap = {in_level: 0.5, bass_hz: 110, bass_cut_db: -32, out_bass_from: 0.75};
 
 export interface Grid {
   bpm: number;

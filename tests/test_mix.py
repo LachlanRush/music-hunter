@@ -116,7 +116,8 @@ def test_api(scratch, monkeypatch):
     p = client.get(f"/api/playlists/{pid}").json()
     assert p["kind"] == "mix" and [t["id"] for t in p["tracks"]] == [a, b]
     assert [(x["a"], x["b"], x["ok"]) for x in p["mix"]["transitions"]] == [(a, b, True)]
-    assert p["mix"]["preview_bars"] == 4 and p["mix"]["swap"] == {"in_level": 0.5, "bass_hz": 110, "bass_cut_db": -32}
+    assert p["mix"]["preview_bars"] == 4 and p["mix"]["swap"] == {"in_level": 0.5, "bass_hz": 110, "bass_cut_db": -32,
+                                                                       "out_bass_from": 0.75}
     assert client.post(f"/api/playlists/{pid}/find").status_code == 400          # no Find music for sets
     e = client.get(f"/api/mix/transition?a={a}&b={b}").json()
     assert e["a"]["grid"]["source"] == "rekordbox" and e["transition"]["bars"] == 16

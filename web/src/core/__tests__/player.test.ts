@@ -564,6 +564,14 @@ describe("the bass swap (thread #225)", () => {
     expect(levels(1)).toEqual({a: 0, b: 1, bass: 1});
   });
 
+  it("takes A's bass down to nothing in a straight line over the last quarter", async () => {
+    const { outBass } = await import("../engine");
+    expect([0, 0.5, 0.75].map((f) => outBass(f))).toEqual([1, 1, 1]);
+    expect(outBass(0.8125)).toBeCloseTo(0.75);
+    expect(outBass(0.875)).toBeCloseTo(0.5);
+    expect(outBass(1)).toBe(0);
+  });
+
   it("fades instead where a bass can't be held back (Chrome on a phone)", async () => {
     const { fades } = await import("../engine");
     expect(fades(0)).toEqual({a: 1, b: 0});
@@ -581,8 +589,8 @@ describe("the bass swap (thread #225)", () => {
     const e = new NativeEngine({load: nothing, setNext: nothing, play: nothing, pause: nothing, seek: nothing, setVolume: nothing,
       setVotes: nothing, setMix: (j: string) => { got = JSON.parse(j); }} as unknown as import("../native").AppBridge);
     e.setMix({url: "/audio/2", gainDb: 0, outAt: 150, endAt: 180, inAt: 2, speed: 1,
-              swap: {in_level: 0.4, bass_hz: 180, bass_cut_db: -30}});
-    expect(got).toMatchObject({outMs: 150000, endMs: 180000, inMs: 2000, inLevel: 0.4, bassHz: 180, bassDb: -30});
+              swap: {in_level: 0.4, bass_hz: 180, bass_cut_db: -30, out_bass_from: 0.7}});
+    expect(got).toMatchObject({outMs: 150000, endMs: 180000, inMs: 2000, inLevel: 0.4, bassHz: 180, bassDb: -30, outBassFrom: 0.7});
     vi.unstubAllGlobals();
   });
 });

@@ -28,13 +28,17 @@ import kotlin.math.sqrt
  *  full from `midUs`, its bass held back until `endUs`. */
 class Incoming(val inUs: Long, val midUs: Long, val endUs: Long, val inLevel: Double, val bassHz: Double, val bassDb: Double)
 
+/** How the song playing goes out: its bass down to nothing, in a straight line, from `fromUs` to `endUs`, where it's
+ *  cut (µs, places in that song). */
+class Outgoing(val fromUs: Long, val endUs: Long, val bassHz: Double, val bassDb: Double)
+
 /**
  * A player's part in a mix (§20.15, thread #225), done on the samples themselves. A volume or an EQ set from outside is
  * heard up to 0.75 s late (the audio already on its way to the speaker), so the steps of a transition wouldn't land on
  * the beat; here each sample's place in its song is known, so they do.
  *
  * - The song coming in (`incoming`): its two levels, and its bass held back until the overlap's end.
- * - The song going out (`cutUs`): silent from the overlap's end.
+ * - The song going out (`outgoing`): its bass taken down over the overlap's last quarter, silent from its end.
  * - Silence put in front of a song (`arm`): the next song's player starts seconds early, on silence, so where it really
  *   is can be measured, and the silence made longer or shorter (`shift`) until the song falls on the beat. No jump, which
  *   would start the player afresh, a different 150–550 ms late each time.
@@ -42,7 +46,7 @@ class Incoming(val inUs: Long, val midUs: Long, val endUs: Long, val inLevel: Do
 @UnstableApi
 class MixProcessor : BaseAudioProcessor() {
     @Volatile var incoming: Incoming? = null
-    @Volatile var cutUs = NEVER
+    @Volatile var outgoing: Outgoing? = null
     /** The renderer's time less this is the place in the song (µs). */
     @Volatile var streamOffsetUs = 0L
 
@@ -58,7 +62,8 @@ class MixProcessor : BaseAudioProcessor() {
 
     private var channels = 2
     private var rate = 44100
-    private var filterFor: Incoming? = null
+    private var filterFor: Any? = null
+    private var outBass = 1.0                                // how much of the outgoing song's bass is left
     private val coef = DoubleArray(5)
     private var state = Array(0) { DoubleArray(4) }          // two shelves × channel: x1, x2, y1, y2
     private var silence = ByteArray(0)
@@ -120,6 +125,7 @@ class MixProcessor : BaseAudioProcessor() {
             fresh = false
             padUs = armedUs; armedUs = 0; emittedUs = 0
             startUs = timeUs; frames = 0; sinceStart = 0
+            outBass = 1.0
             state.forEach { it.fill(0.0) }
         } else if (abs(timeUs - (startUs + frames * 1_000_000 / rate)) > 200_000) {    // (as the sink does)
             startUs = timeUs; frames = 0
@@ -127,7 +133,7 @@ class MixProcessor : BaseAudioProcessor() {
     }
 
     /** No mix any more. */
-    fun clear() { incoming = null; cutUs = NEVER }
+    fun clear() { incoming = null; outgoing = null }
 
     // --- the samples ---------------------------------------------------------------------------------------------------
 
@@ -174,15 +180,22 @@ class MixProcessor : BaseAudioProcessor() {
         val from = startUs + frames * 1_000_000 / rate - streamOffsetUs
         val to = from + n * 1_000_000L / rate
         val b = incoming
-        val cut = cutUs
+        val o = outgoing
         frames += n
-        if ((b == null || from >= b.endUs) && to < cut - CUT_US) {     // nothing to do: as it is
+        if ((b == null || from >= b.endUs) && (o == null || to < minOf(o.fromUs, o.endUs - CUT_US))) {   // as it is
             sinceStart += n
+            outBass = 1.0
             out.put(inputBuffer)
             out.flip()
             return
         }
-        if (b != null && filterFor !== b) { shelf(coef, b.bassHz, b.bassDb / 2); filterFor = b }
+        val key: Any? = b ?: o
+        if (key != null && filterFor !== key) {
+            shelf(coef, b?.bassHz ?: o!!.bassHz, (b?.bassDb ?: o!!.bassDb) / 2)
+            state.forEach { it.fill(0.0) }
+            filterFor = key
+        }
+        val quick = 50.0 / rate                              // (set part way down, it gets there over 20 ms: no click)
         val inp = inputBuffer.order(ByteOrder.nativeOrder())
         out.order(ByteOrder.nativeOrder())
         for (i in 0 until n) {
@@ -197,12 +210,16 @@ class MixProcessor : BaseAudioProcessor() {
                 bass = ramp(at, b.endUs, START_US)
                 if (sinceStart < rate / 100) gain *= sinceStart * 100.0 / rate      // (started inside the overlap)
             }
-            if (cut != NEVER) gain *= 1 - ramp(at, cut, CUT_US)
+            if (o != null) {
+                gain *= 1 - ramp(at, o.endUs, CUT_US)
+                outBass = maxOf(1 - ramp(at, o.endUs, o.endUs - o.fromUs), outBass - quick)
+                bass = minOf(bass, outBass)
+            }
             sinceStart++
             for (ch in 0 until channels) {
                 val v = inp.short.toDouble()
                 var y = v
-                if (b != null && bass < 1) {
+                if (bass < 1) {
                     for (s in 0 until 2) y = filter(state[s * channels + ch], y)
                     y += bass * (v - y)
                 }
@@ -237,7 +254,6 @@ class MixProcessor : BaseAudioProcessor() {
     }
 
     companion object {
-        const val NEVER = Long.MAX_VALUE
         private const val START_US = 8_000L          // coming in, and its bass: just ahead of the beat, so the kick is whole
         private const val STEP_US = 30_000L          // up to full
         private const val CUT_US = 15_000L           // the old song's end

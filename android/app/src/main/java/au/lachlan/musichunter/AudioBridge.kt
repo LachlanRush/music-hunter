@@ -46,7 +46,7 @@ import kotlin.math.roundToInt
  * player brings the next song in on this one's beat at the out point, at the speed that keeps it there, and at the
  * overlap's end it becomes the one playing (the notification follows it). Done here, so it carries on with the screen
  * off. A bass swap (thread #225, app 0.5.10): in at half volume without its bass, at full halfway, its bass in and the
- * old song out at the end; on the samples themselves (MixProcessor), so each step falls on the beat.
+ * old song out at the end, its bass taken down over the last quarter (app 0.5.11); on the samples themselves (MixProcessor), so each step falls on the beat.
  */
 @UnstableApi
 class AudioBridge(private val app: App) {
@@ -332,7 +332,10 @@ class AudioBridge(private val app: App) {
     // --- mixing into the next song (§20.15) ------------------------------------------------------------------------
 
     private class Mix(val url: String, val meta: MediaMetadata, val volume: Float, val outMs: Long, val endMs: Long,
-                      val inMs: Long, val speed: Float, val inLevel: Double, val bassHz: Double, val bassDb: Double) {
+                      val inMs: Long, val speed: Float, val inLevel: Double, val bassHz: Double, val bassDb: Double,
+                      outBassFrom: Double) {
+        /** This song's way out: its bass down over the overlap's last part (its last quarter), then cut. */
+        val outgoing = Outgoing(((outMs + (endMs - outMs) * outBassFrom) * 1000).toLong(), endMs * 1000, bassHz, bassDb)
         /** Where the next song should be when this one is at `a`. */
         fun target(a: Double) = inMs + (a - outMs) * speed
         fun incoming(): Incoming {
@@ -372,8 +375,8 @@ class AudioBridge(private val app: App) {
         val m = Mix(o.getString("url"), meta(o.optString("title"), o.optString("artist"), o.optString("art")),
             o.optDouble("volume", 1.0).toFloat().coerceIn(0f, 1f), o.getLong("outMs"), o.getLong("endMs"),
             o.getLong("inMs").coerceAtLeast(0), if (abs(speed - 1) < 0.0002f) 1f else speed,
-            o.optDouble("inLevel", 0.5).coerceIn(0.0, 1.0), o.optDouble("bassHz", 200.0).coerceIn(40.0, 1000.0),
-            o.optDouble("bassDb", -40.0).coerceIn(-80.0, 0.0))
+            o.optDouble("inLevel", 0.5).coerceIn(0.0, 1.0), o.optDouble("bassHz", 110.0).coerceIn(40.0, 1000.0),
+            o.optDouble("bassDb", -32.0).coerceIn(-80.0, 0.0), o.optDouble("outBassFrom", 0.75).coerceIn(0.0, 0.99))
         val was = mix
         mix = m
         if (was?.url != m.url || spare.mediaItemCount == 0) { restarts = 0; preload(m.url) }
@@ -459,7 +462,7 @@ class AudioBridge(private val app: App) {
             return
         }
         if (a >= m.endMs) { finishMix(); return }
-        if (spare.isPlaying) mixers[exo]!!.cutUs = m.endMs * 1000
+        if (spare.isPlaying) mixers[exo]!!.outgoing = m.outgoing
         if (!exo.isPlaying || !spare.isPlaying || now() < measureFrom) return
         // Where the two really are, read the same way.
         val aUs = mixers[exo]!!.heardUs(1f)?.takeIf { abs(it / 1000 - a) < 400 } ?: return

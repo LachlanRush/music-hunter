@@ -27,6 +27,11 @@ export interface MixPlan {
   swap?: BassSwap;
 }
 
+/** How much of A's bass is left: all of it, then down to nothing in a straight line from `from` to the end. */
+export function outBass(f: number, from = SWAP.out_bass_from): number {
+  return Math.max(0, Math.min(1, (1 - f) / Math.max(0.01, 1 - from)));
+}
+
 /** The bass swap (thread #225), `f` of the way through the overlap (0–1): B in at `inLevel` without its bass, at full
  *  from halfway, and at the end its bass in and A gone. */
 export function levels(f: number, inLevel = SWAP.in_level): {a: number; b: number; bass: number} {
@@ -100,6 +105,7 @@ export class BrowserEngine implements Engine {
   private mixTimer: ReturnType<typeof setInterval> | undefined;
   private fade = {a: 1, b: 0};
   private bass = 0;                               // how much of B's bass is let through (0 until the overlap's end)
+  private bassA = 1;                              // how much of A's is left (down over the last quarter)
   private startLag = 0.03;                        // how long an element takes to start (s; learnt as it goes)
   private startAt = 0;
   private starting: ReturnType<typeof setTimeout> | undefined;
@@ -213,6 +219,7 @@ export class BrowserEngine implements Engine {
     this.mixing = false;
     this.fade = {a: 1, b: 0};
     this.bass = 0;
+    this.bassA = 1;
     this.applyLevel();
   }
 
@@ -250,6 +257,7 @@ export class BrowserEngine implements Engine {
       const later = soon.a !== now.a || soon.b !== now.b;
       this.fade = {a: soon.a, b: soon.b};
       this.bass = soon.bass;
+      this.bassA = outBass(f, p.swap?.out_bass_from);
       this.applyLevel(later ? step - t : 0);
     } else {
       this.fade = t < p.outAt ? {a: 1, b: 0} : fades(f);
@@ -283,6 +291,7 @@ export class BrowserEngine implements Engine {
     this.gainDb = p.gainDb;
     this.fade = {a: 1, b: 0};
     this.bass = 0;
+    this.bassA = 1;
     clearTimeout(this.starting);
     this.applyLevel();
     if (this.el.paused) void this.el.play().catch(() => {});
@@ -381,14 +390,24 @@ export class BrowserEngine implements Engine {
         if (i === this.active) this.set(g.gain, Math.pow(10, (this.gainDb - room) / 20) * this.fade.a, inS);
         else if (incoming) this.set(g.gain, Math.pow(10, (bDb - room) / 20) * this.fade.b, inS);
         for (const f of this.cuts[i]) {
-          if (incoming) f.frequency.value = swap.bass_hz;
-          this.set(f.gain, incoming ? swap.bass_cut_db / 2 * (1 - this.bass) : 0, inS);
+          const going = i === this.active && this.mixing && this.bassA < 1;
+          if (incoming || going) f.frequency.value = swap.bass_hz;
+          if (going) this.glide(f.gain, Math.max(swap.bass_cut_db, 20 * Math.log10(Math.max(1e-4, this.bassA))) / 2);
+          else this.set(f.gain, incoming ? swap.bass_cut_db / 2 * (1 - this.bass) : 0, inS);
         }
       });
     } else {
       this.el.volume = Math.min(1, Math.pow(10, (this.gainDb - this.headroom) / 20)) * this.fade.a;
       if (this.mixing) this.spare.volume = Math.min(1, Math.pow(10, (bDb - this.headroom) / 20)) * this.fade.b;
     }
+  }
+
+  /** A level that keeps moving: smoothly there by the next tick or so. */
+  private glide(p: AudioParam, v: number): void {
+    const now = this.ctx!.currentTime;
+    this.wanted.set(p, {v, at: now});
+    p.cancelScheduledValues(0);
+    p.setTargetAtTime(v, now, 0.02);
   }
 
   /** A level now, or reached `inS` seconds from now over its last 10 ms. Asked for again, it's left alone. */

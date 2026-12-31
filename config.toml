@@ -536,6 +536,7 @@ in_level = 0.5           # 0.5 = 50% (-6 dB)
 # -1 at 300. (First 200 Hz / -40 dB: it took the low mids too and sounded like a master filter.)
 bass_hz = 110
 bass_cut_db = -32
+out_bass_from = 0.75     # the old song's bass goes down to nothing, in a straight line, from here to the overlap's end
 
 [uniqueness]
 # Thread #112 (2026-12-22): how unique my sets are within their set folder. A song in more than max_sets of the
