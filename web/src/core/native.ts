@@ -2,7 +2,7 @@
 // says what plays now and what's next; the player goes on to the next song by itself when one ends (with the screen
 // off the page can be slow to hear about it, #72), and the page then confirms it. Events come back through
 // window.__mhNative(type, data).
-import type { Eq, EqConfig } from "./api";
+import { SWAP, type Eq, type EqConfig } from "./api";
 import type { Engine, EngineEvent, Meta, MixPlan } from "./engine";
 
 export interface AppBridge {
@@ -19,7 +19,8 @@ export interface AppBridge {
   /** The live EQ (app 0.5.2+): JSON {low, mid, high, pre (dB, ≤ 0), low_hz, mid_hz, mid_q, high_hz}. */
   setEq?(json: string): void;
   /** The mix into the next song (app 0.5.6+, §20.15): JSON {url, title, artist, art, volume, outMs, endMs, inMs,
-   *  speed}, or "" for none. The player starts the next song on A's beat by itself and fades them. */
+   *  speed, inLevel, bassHz, bassDb}, or "" for none. The player brings the next song in on A's beat by itself: a bass
+   *  swap from app 0.5.9 (thread #225), before that a plain fade. */
   setMix?(json: string): void;
 }
 
@@ -194,7 +195,8 @@ export class NativeEngine implements Engine {
       url: absolute(plan.url), title: plan.meta?.title ?? "", artist: plan.meta?.artist ?? "", art: absArt(plan.meta),
       volume: Math.min(1, Math.pow(10, (plan.gainDb - this.headroom) / 20)) * this.vol,
       outMs: Math.round(plan.outAt * 1000), endMs: Math.round(plan.endAt * 1000), inMs: Math.round(plan.inAt * 1000),
-      speed: plan.speed,
+      speed: plan.speed, inLevel: (plan.swap ?? SWAP).in_level, bassHz: (plan.swap ?? SWAP).bass_hz,
+      bassDb: (plan.swap ?? SWAP).bass_cut_db,
     }) : "");
   }
 

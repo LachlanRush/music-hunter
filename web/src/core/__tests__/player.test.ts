@@ -553,14 +553,37 @@ describe("my own sets (§20.15)", () => {
   });
 });
 
-describe("fades", () => {
-  it("brings B in over the first half and takes A out over the second", async () => {
+describe("the bass swap (thread #225)", () => {
+  it("brings B in at half without its bass, at full from halfway, then its bass in and A cut", async () => {
+    const { levels } = await import("../engine");
+    expect(levels(-0.01)).toEqual({a: 1, b: 0, bass: 0});
+    expect(levels(0)).toEqual({a: 1, b: 0.5, bass: 0});
+    expect(levels(0.49)).toEqual({a: 1, b: 0.5, bass: 0});
+    expect(levels(0.5)).toEqual({a: 1, b: 1, bass: 0});
+    expect(levels(0.99)).toEqual({a: 1, b: 1, bass: 0});
+    expect(levels(1)).toEqual({a: 0, b: 1, bass: 1});
+  });
+
+  it("fades instead where a bass can't be held back (Chrome on a phone)", async () => {
     const { fades } = await import("../engine");
     expect(fades(0)).toEqual({a: 1, b: 0});
     expect(fades(0.5).b).toBeCloseTo(1);
     expect(fades(0.5).a).toBeCloseTo(1);
     expect(fades(1).a).toBeCloseTo(0);
-    expect(fades(0.25).b).toBeCloseTo(Math.SQRT1_2);
+  });
+
+  it("tells the phone app the levels in config", async () => {
+    vi.stubGlobal("window", {});
+    vi.stubGlobal("location", {href: "http://x/"});
+    const { NativeEngine } = await import("../native");
+    let got: Record<string, number> = {};
+    const nothing = () => {};
+    const e = new NativeEngine({load: nothing, setNext: nothing, play: nothing, pause: nothing, seek: nothing, setVolume: nothing,
+      setVotes: nothing, setMix: (j: string) => { got = JSON.parse(j); }} as unknown as import("../native").AppBridge);
+    e.setMix({url: "/audio/2", gainDb: 0, outAt: 150, endAt: 180, inAt: 2, speed: 1,
+              swap: {in_level: 0.4, bass_hz: 180, bass_cut_db: -30}});
+    expect(got).toMatchObject({outMs: 150000, endMs: 180000, inMs: 2000, inLevel: 0.4, bassHz: 180, bassDb: -30});
+    vi.unstubAllGlobals();
   });
 });
 

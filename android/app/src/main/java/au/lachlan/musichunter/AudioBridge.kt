@@ -24,18 +24,13 @@ import androidx.media3.datasource.cache.CacheDataSource
 import androidx.media3.datasource.cache.CacheWriter
 import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
 import androidx.media3.datasource.cache.SimpleCache
-import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
-import androidx.media3.exoplayer.audio.AudioSink
-import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
 import org.json.JSONObject
-import kotlin.math.PI
 import kotlin.math.abs
-import kotlin.math.cos
-import kotlin.math.sin
+import kotlin.math.roundToInt
 
 /**
  * The native player behind the one-page app (SPEC.md §20.3; web/src/core/native.ts). The page says what plays now
@@ -48,9 +43,10 @@ import kotlin.math.sin
  * foreground, and Android doesn't let an app in the background get it back.
  *
  * My own sets (§20.15, app 0.5.6): the page also says how the song playing mixes into the next (`setMix`). A second
- * player starts the next song on this one's beat at the out point, at the speed that keeps it there, the two fade, and
- * at the overlap's end the second player becomes the one playing (the notification follows it). Done here, so it
- * carries on with the screen off.
+ * player brings the next song in on this one's beat at the out point, at the speed that keeps it there, and at the
+ * overlap's end it becomes the one playing (the notification follows it). Done here, so it carries on with the screen
+ * off. A bass swap (thread #225, app 0.5.9): in at half volume without its bass, at full halfway, its bass in and the
+ * old song out at the end; on the samples themselves (MixProcessor), so each step falls on the beat.
  */
 @UnstableApi
 class AudioBridge(private val app: App) {
@@ -72,16 +68,12 @@ class AudioBridge(private val app: App) {
 
     /** Two players, each with its own live EQ (the page sets it: 0.5.2): the one playing, and the one a mix brings the
      *  next song in on (§20.15). They swap at the end of each mix. Only the one playing holds the audio focus. */
-    private val eqs = mapOf<ExoPlayer, EqProcessor>().toMutableMap()
+    private val eqs = HashMap<ExoPlayer, EqProcessor>()
+    private val mixers = HashMap<ExoPlayer, MixProcessor>()
     private fun build(focus: Boolean): ExoPlayer {
         val processor = EqProcessor()
-        val renderers = object : DefaultRenderersFactory(app) {
-            override fun buildAudioSink(context: android.content.Context, enableFloatOutput: Boolean,
-                                        enableAudioTrackPlaybackParams: Boolean): AudioSink =
-                DefaultAudioSink.Builder(context).setAudioProcessors(arrayOf(processor))
-                    .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams).build()
-        }
-        val p = ExoPlayer.Builder(app, renderers)
+        val mixer = MixProcessor()
+        val p = ExoPlayer.Builder(app, MixRenderers(app, mixer, processor))
             .setAudioAttributes(attributes, focus)
             .setHandleAudioBecomingNoisy(true)
             .setWakeMode(C.WAKE_MODE_NETWORK)
@@ -89,6 +81,7 @@ class AudioBridge(private val app: App) {
                 .setLoadErrorHandlingPolicy(NetworkRetries()))
             .build()
         eqs[p] = processor
+        mixers[p] = mixer
         return p
     }
 
@@ -289,7 +282,7 @@ class AudioBridge(private val app: App) {
     // --- what the page calls (through PageBridge, on the main thread) ----------------------------------------------
 
     fun load(url: String, atMs: Long, title: String, artist: String, art: String) {
-        setMix("")
+        cancelMix()
         metadata = meta(title, artist, art)
         nextUrl = null
         announced = false; endedSent = false; failedAt = null
@@ -317,7 +310,7 @@ class AudioBridge(private val app: App) {
         app.connectService()
         if (onSilence()) { endedSent = false; exo.seekTo(0, failedAt ?: 0); failedAt = null }   // played again after it ended (or failed)
         exo.play()
-        if (mixing) spare.play()
+        if (mixing) { spare.play(); measured.clear(); measureFrom = now() + SETTLE_MS; resumed = true }
     }
 
     fun pause() { exo.pause(); if (mixing) spare.pause() }
@@ -333,122 +326,171 @@ class AudioBridge(private val app: App) {
     }
 
     fun setVolume(v: Float) {
-        val vol = v.coerceIn(0f, 1f)
-        if (mixing) baseVolume = vol else exo.volume = vol
+        exo.volume = v.coerceIn(0f, 1f)
     }
 
     // --- mixing into the next song (§20.15) ------------------------------------------------------------------------
 
     private class Mix(val url: String, val meta: MediaMetadata, val volume: Float, val outMs: Long, val endMs: Long,
-                      val inMs: Long, val speed: Float)
+                      val inMs: Long, val speed: Float, val inLevel: Double, val bassHz: Double, val bassDb: Double) {
+        /** Where the next song should be when this one is at `a`. */
+        fun target(a: Double) = inMs + (a - outMs) * speed
+        fun incoming(): Incoming {
+            val span = (endMs - outMs) * speed.toDouble()
+            return Incoming(inMs * 1000, ((inMs + span / 2) * 1000).toLong(), ((inMs + span) * 1000).toLong(),
+                inLevel, bassHz, bassDb)
+        }
+    }
     private var mix: Mix? = null
-    private var mixing = false                 // both playing: the overlap
-    private var baseVolume = 1f                // the song playing's own level while it fades out
+    private var mixing = false                 // the next song's player is running (on silence at first)
     private var looping = false
-    private var ticks = 0
-    // Lining the next song up: a few early jumps while it's still quiet, each learning how long a jump takes to be
-    // heard. (Not by nudging its speed: changing the speed often crashed Media3's time-stretcher, Sonic.)
-    private var lag = START_MS
-    private var jumps = 0
-    private var settleAt = 0L
+    // Lining the next song up (thread #225): its player starts seconds early, on silence. A player's place isn't known
+    // well until it has run for over a second (it was up to 150 ms out when it was read sooner); then the silence is made
+    // longer or shorter by what it's out, so the song itself starts on the beat.
+    private var lag = START_MS                 // how long the player takes to start (learnt as it goes)
+    private var measureFrom = 0L
+    private val measured = ArrayDeque<Double>()
+    private var corrected = 0                  // how often this mix was lined up
+    private var restarts = 0
+    private var resumed = false                // paused and played again: the two may have come apart a little
     // What each mix did, sent to the page at its end (and on to the Pi's log): how far apart the two were, sampled
-    // every 100 ms, and each jump. For finding out why a mix sounds off (2026-12-18).
+    // every 100 ms, and what was done about it. For finding out why a mix sounds off (2026-12-18).
     private var report: JSONObject? = null
     private var samples = org.json.JSONArray()
-    private var jumpLog = org.json.JSONArray()
+    private var shifts = org.json.JSONArray()
+    private var ticks = 0
+
+    private fun now() = android.os.SystemClock.uptimeMillis()
 
     /** The mix into the next song, or "" for none (the next song then simply follows: setNext). */
     fun setMix(json: String) {
-        if (json.isEmpty()) {
-            if (mixing) return                 // (a mix under way carries on as it was)
-            mix = null
-            spare.stop(); spare.clearMediaItems()
-            return
-        }
+        // (a mix under way carries on as it was; while the next song is still on its silence it can change)
+        if (mixing && exo.currentPosition >= (mix?.outMs ?: 0) - 800) return
+        if (json.isEmpty()) { cancelMix(); return }
         val o = JSONObject(json)
+        val speed = o.optDouble("speed", 1.0).toFloat().coerceIn(0.5f, 2f)
         val m = Mix(o.getString("url"), meta(o.optString("title"), o.optString("artist"), o.optString("art")),
             o.optDouble("volume", 1.0).toFloat().coerceIn(0f, 1f), o.getLong("outMs"), o.getLong("endMs"),
-            o.getLong("inMs").coerceAtLeast(0), o.optDouble("speed", 1.0).toFloat().coerceIn(0.5f, 2f))
-        if (mixing) { if (m.url == mix?.url) mix = m; return }
-        val same = m.url == mix?.url && spare.mediaItemCount > 0
+            o.getLong("inMs").coerceAtLeast(0), if (abs(speed - 1) < 0.0002f) 1f else speed,
+            o.optDouble("inLevel", 0.5).coerceIn(0.0, 1.0), o.optDouble("bassHz", 200.0).coerceIn(40.0, 1000.0),
+            o.optDouble("bassDb", -40.0).coerceIn(-80.0, 0.0))
+        val was = mix
         mix = m
-        if (!same) {
-            val b = MediaItem.Builder().setMediaId("track").setUri(uriFor(m.url)).setMediaMetadata(m.meta).build()
-            val silence = MediaItem.Builder().setMediaId(SILENCE).setUri("asset:///silence.ogg").setMediaMetadata(m.meta).build()
-            spare.volume = 0f
-            spare.playWhenReady = false
-            spare.setMediaItems(listOf(b, silence), 0, m.inMs)
-            spare.prepare()
-            preload(m.url)
+        if (was?.url != m.url || spare.mediaItemCount == 0) { restarts = 0; preload(m.url) }
+        else if (was.inMs == m.inMs && was.speed == m.speed && (!mixing || was.outMs == m.outMs)) {
+            mixers[spare]!!.incoming = m.incoming()
+            spare.volume = m.volume
+            return
         }
+        stopB()
         if (!looping) { looping = true; main.post { mixTick() } }
     }
+
+    /** The next song waiting in its player, paused: from `fromMs`, `silenceMs` of silence in front. */
+    private fun ready(m: Mix, fromMs: Long = (m.inMs - EARLY_MS).coerceAtLeast(0), silenceMs: Long = LEAD_MS) {
+        val b = MediaItem.Builder().setMediaId("track").setUri(uriFor(m.url)).setMediaMetadata(m.meta).build()
+        val silence = MediaItem.Builder().setMediaId(SILENCE).setUri("asset:///silence.ogg").setMediaMetadata(m.meta).build()
+        spare.playWhenReady = false
+        spare.stop()
+        mixers[spare]!!.apply { clear(); arm(silenceMs * 1000); incoming = m.incoming() }
+        spare.volume = m.volume
+        spare.setPlaybackParameters(PlaybackParameters(m.speed))   // (once: steady through the overlap)
+        spare.setMediaItems(listOf(b, silence), 0, fromMs)
+        spare.prepare()
+        startMs = fromMs
+        late = false
+    }
+    private var startMs = 0L                   // where the next song's player starts
+    private var late = false                   // … set later than usual: the overlap was entered part way through
 
     private fun sendReport(how: String) {
         val r = report ?: return
         report = null
-        js("mixreport", r.put("how", how).put("samples", samples).put("jumps", jumpLog).put("lagEnd", lag))
+        js("mixreport", r.put("how", how).put("samples", samples).put("shifts", shifts).put("lagEnd", lag))
     }
 
     private fun cancelMix() {
-        if (mixing) { sendReport("cancelled"); stopB() }
-        mix = null
-        spare.stop(); spare.clearMediaItems()
-    }
-
-    private fun stopB() {
-        spare.pause()
-        spare.volume = 0f
+        if (mixing) sendReport("cancelled")
         mixing = false
-        exo.volume = baseVolume
+        mix = null
+        restarts = 0
+        spare.stop(); spare.clearMediaItems()
+        mixers.values.forEach { it.clear() }
     }
 
-    /** Every 20 ms while a mix is planned: starts the next song on the beat, fades the two, keeps them together. */
+    /** The song playing moved: the next one goes back to waiting (it comes in again when it's due). */
+    private fun stopB() {
+        mixing = false
+        report = null
+        mixers[exo]!!.clear()
+        mix?.let { ready(it) }
+    }
+
+    /** Every 20 ms while a mix is planned: starts the next song's player, lines it up, hands over at the end. */
     private fun mixTick() {
         val m = mix
         if (m == null) { looping = false; return }
         main.postDelayed({ mixTick() }, 20)
         if (onSilence()) return
         val a = exo.currentPosition
-        val target = m.inMs + ((a - m.outMs) * m.speed).toLong()
+        val next = mixers[spare]!!
         if (!mixing) {
-            if (!exo.isPlaying || a < m.outMs - LEAD_MS || a >= m.endMs - 50 || target < 0) return
+            if (!exo.isPlaying || a < m.outMs - LEAD_MS + 300 || a >= m.endMs - 50) return
+            if (spare.playbackState != Player.STATE_READY) return            // (still fetching: it comes in once it's there)
+            val at = m.target(a.toDouble()) + lag * m.speed
+            val silence = startMs - at                                        // … until the song's first sample is due
+            if (silence < if (late) 0.0 else LATE_MS - 200.0) {               // too late for that: further on in the song
+                val wait = LATE_MS.coerceAtMost(m.endMs - a - 300).coerceAtLeast(300)
+                ready(m, (at + wait).toLong() + REREAD_MS, wait + REREAD_MS)
+                late = true
+                return
+            }
             mixing = true
-            baseVolume = exo.volume
-            jumps = 0
-            spare.setPlaybackParameters(PlaybackParameters(m.speed))   // (once: steady through the overlap)
-            spare.volume = 0f
-            spare.seekTo(0, target + (lag * m.speed).toLong())
+            next.shift((silence * 1000).toLong() - next.silenceUs)
             spare.play()
-            settleAt = android.os.SystemClock.uptimeMillis() + SETTLE_MS
-            samples = org.json.JSONArray(); jumpLog = org.json.JSONArray(); ticks = 0
+            measureFrom = now() + SETTLE_MS
+            measured.clear(); corrected = 0; resumed = false
+            samples = org.json.JSONArray(); shifts = org.json.JSONArray(); ticks = 0
             report = JSONObject().put("url", m.url.takeLast(60)).put("outMs", m.outMs).put("endMs", m.endMs)
-                .put("inMs", m.inMs).put("speed", m.speed.toDouble()).put("startA", a).put("startTarget", target)
-                .put("lag0", lag).put("aSpeed", exo.playbackParameters.speed.toDouble())
+                .put("inMs", m.inMs).put("speed", m.speed.toDouble()).put("startA", a).put("from", startMs)
+                .put("silence", next.silenceUs / 1000).put("late", late).put("lag0", lag)
+                .put("aSpeed", exo.playbackParameters.speed.toDouble())
                 .put("aUrl", exo.currentMediaItem?.localConfiguration?.uri?.toString()?.takeLast(60) ?: "")
             return
         }
         if (a >= m.endMs) { finishMix(); return }
-        val f = ((a - m.outMs).toDouble() / (m.endMs - m.outMs).coerceAtLeast(1)).coerceIn(0.0, 1.0)
-        val fa = if (a < m.outMs || f < 0.5) 1.0 else cos((f - 0.5) / 0.5 * PI / 2)
-        val fb = if (a < m.outMs) 0.0 else if (f < 0.5) sin(f / 0.5 * PI / 2) else 1.0
-        exo.volume = (baseVolume * fa).toFloat()
-        spare.volume = (m.volume * fb).toFloat()
-        val now = android.os.SystemClock.uptimeMillis()
-        if (spare.isPlaying && now >= settleAt) {     // kept on this song's beat
-            val err = spare.currentPosition - target
-            if (++ticks % 50 == 0) Log.d("MHMix", "f=${"%.2f".format(f)} err=${err}ms jumps=$jumps lag=${lag}ms")
-            if (ticks % 5 == 0 && samples.length() < 600) {
-                samples.put(org.json.JSONArray().put(a - m.outMs).put(err).put(spare.isPlaying)
-                    .put(spare.playbackParameters.speed.toDouble()))
+        if (spare.isPlaying) mixers[exo]!!.cutUs = m.endMs * 1000
+        if (!exo.isPlaying || !spare.isPlaying || now() < measureFrom) return
+        // Where the two really are, read the same way.
+        val aUs = mixers[exo]!!.heardUs(1f)?.takeIf { abs(it / 1000 - a) < 400 } ?: return
+        val bUs = next.heardUs(m.speed) ?: return
+        val err = bUs / 1000.0 - m.target(aUs / 1000.0)                       // the next song ahead (+) or behind (−), ms
+        if (++ticks % 5 == 0 && samples.length() < 600)
+            samples.put(org.json.JSONArray().put(aUs / 1000 - m.outMs).put(err.roundToInt()))
+        measured.addLast(err)
+        if (measured.size > 40) measured.removeFirst()                       // the last 0.8 s
+        val off = measured.average()
+        val silent = startMs - bUs / 1000.0                                  // silence still to come
+        if (silent > 850) {
+            if ((corrected == 0 && measured.size >= 40) || (corrected == 1 && silent < 1000 && measured.size >= 20 && abs(off) > 3)
+                || (corrected == 0 && silent < 1000 && measured.size >= 10)) {
+                val done = next.shift((off * 1000).toLong()) / 1000.0
+                shifts.put(org.json.JSONArray().put(aUs / 1000 - m.outMs).put(off.roundToInt()).put(done.roundToInt()))
+                if (corrected == 0) lag = (lag - off / 2).toLong().coerceIn(0, 600)
+                corrected++
+                measured.clear()
             }
-            if (abs(err) > 15 && jumps < 4 && (f < 0.25 || abs(err) > 80)) {
-                jumpLog.put(org.json.JSONArray().put(a - m.outMs).put(err).put(lag))
-                lag = (lag - err / m.speed).toLong().coerceIn(0, 400)
-                jumps++
-                spare.seekTo(0, target + (lag * m.speed).toLong())
-                settleAt = now + SETTLE_MS
+        } else if (resumed && measured.size >= 40 && abs(off) < 120) {
+            resumed = false
+            if (abs(off) > 5) {
+                next.slip((off * 1000).toLong())
+                shifts.put(org.json.JSONArray().put(aUs / 1000 - m.outMs).put(off.roundToInt()).put("slip"))
+                measured.clear(); measureFrom = now() + 1000                 // (once it's reached the speaker)
             }
+        } else if (measured.size >= 40 && abs(off) > 30 && restarts < 1 && m.endMs - a > 2 * LATE_MS) {
+            restarts++                                                        // (it slipped, e.g. a pause: once more, on the beat)
+            shifts.put(org.json.JSONArray().put(aUs / 1000 - m.outMs).put(off.roundToInt()).put("again"))
+            stopB()
         }
     }
 
@@ -460,14 +502,16 @@ class AudioBridge(private val app: App) {
         val b = spare
         mix = null
         mixing = false
+        restarts = 0
         exo = b                                 // (first, so the old one's pause isn't reported to the page)
         spare = old
         old.volume = 0f
         old.setAudioAttributes(attributes, false)
         old.pause()
         old.clearMediaItems()
+        mixers.values.forEach { it.clear() }    // (what's on its way to the speaker is past the overlap already)
         b.setAudioAttributes(attributes, true)
-        b.setPlaybackParameters(PlaybackParameters.DEFAULT)
+        if (m.speed != 1f) b.setPlaybackParameters(PlaybackParameters.DEFAULT)
         b.volume = m.volume
         if (!b.isPlaying) b.play()
         eq.settings = EqProcessor.Settings()    // (the page sets this song's)
@@ -501,9 +545,12 @@ class AudioBridge(private val app: App) {
     companion object {
         private const val SILENCE = "silence"
         private const val NEXT = "next"
-        private const val LEAD_MS = 600L       // the next song starts this early, silent, to be on the beat when heard
-        private const val START_MS = 80L       // … and a player takes about this long to start (learnt as it goes)
-        private const val SETTLE_MS = 400L     // after a start or a jump, how long before its place is measured
+        private const val LEAD_MS = 6000L      // the next song's player starts this early, on silence
+        private const val LATE_MS = 3200L      // … or this early at least: what lining it up takes
+        private const val REREAD_MS = 250L     // … and what starting again further on takes
+        private const val EARLY_MS = 30L       // the song from just before its bar, so the first beat is whole
+        private const val START_MS = 150L      // how long a player takes to start, to begin with
+        private const val SETTLE_MS = 1700L    // after a start, how long before its place is known well
     }
 }
 

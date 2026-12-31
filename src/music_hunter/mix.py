@@ -5,8 +5,8 @@ a transition: saved (the `transitions` table, per pair of songs, so it's reused 
 other) or automatic. It's counted in each song's own bars, from its beat grid, so it holds at any tempo:
 
 - B comes in at its bar `b_in_bar` when A reaches its bar `a_out_bar`;
-- they overlap for `bars` bars (8, 16, 24 or 32): B fades in over the first half, A fades out over the second;
-- A stops at the end of the overlap (its bar a_out_bar + bars); B carries on.
+- they overlap for `bars` bars (8, 16, 24 or 32), a bass swap (thread #225): B comes in at half volume without its bass,
+  is at full from halfway, and at the overlap's end its bass comes in and A is cut (at its bar a_out_bar + bars).
 
 The player mixes live (no saved copy of the set): it's told one step ahead where A's out point is, where B comes in,
 how long the overlap lasts and how fast B must run to stay on A's beat (web/src/core/player.ts, engine.ts; the app's
@@ -309,7 +309,8 @@ def view(conn, playlist_id: int, track_ids: list[int]) -> dict:
             out.append(transition(conn, a, b, rows[a], rows[b], grids))
     return {"transitions": out,
             "grids": {str(i): (None if g is None else {"source": g["source"], "bpm": g["bpm"]}) for i, g in grids.items()},
-            "preview_bars": int(CFG.get("preview_bars", 8))}
+            "preview_bars": int(CFG.get("preview_bars", 4)),
+            "swap": {k: float(CFG.get(k, d)) for k, d in (("in_level", 0.5), ("bass_hz", 200), ("bass_cut_db", -40))}}
 
 
 # --- waveforms --------------------------------------------------------------------------------------------------------

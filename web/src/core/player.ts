@@ -1,6 +1,6 @@
 // The one player (SPEC.md §20.3): alive for as long as the app is open, whatever screen is showing. Screens read its
 // state and call its methods; nothing else plays sound: a playlist's songs, or its Find music's picks (find.ts).
-import { eqFromTag, eqTag, FLAT, type Eq, type EqConfig, type MixInfo, type Playlist, type Track, type Transition } from "./api";
+import { eqFromTag, eqTag, FLAT, SWAP, type Eq, type EqConfig, type MixInfo, type Playlist, type Track, type Transition } from "./api";
 import type { Engine, EngineEvent, Meta, MixPlan } from "./engine";
 import { asTrack, DOWN, FindDriver, findCopies, UP } from "./find";
 import { buildQueue, playable, ShuffleRound } from "./queue";
@@ -697,7 +697,7 @@ export class Player {
     const baked = eqFromTag(ah.gotEq);
     const plan: MixPlan = {
       url: this.aheadUrl, meta: meta(b), outAt, endAt, inAt, speed,
-      gainDb: (b.gain_db || 0) + Math.max(0, baked.low, baked.mid, baked.high),
+      gainDb: (b.gain_db || 0) + Math.max(0, baked.low, baked.mid, baked.high), swap: this.mixInfo?.swap ?? SWAP,
     };
     this.armed = {id: b.id, rate: rB, eq: ah.gotEq, url: this.aheadUrl, outAt, endAt};
     this.engine.setMix?.(plan);

@@ -1,15 +1,17 @@
 <script lang="ts">
   // A transition in one of my sets (§20.15): both songs' waveforms on one bar ruler, lined up where the next song
-  // comes in. Drag either song (it snaps to bars), choose 8, 16, 24 or 32 bars, Play to hear it from 8 bars before
+  // comes in. Drag either song (it snaps to bars), choose 8, 16, 24 or 32 bars, Play to hear it from 4 bars before
   // (whatever's playing jumps there; while it's heard, each change jumps back there again), then Save it for this pair of songs (used wherever they follow each other), or Reset to the automatic one.
   // While either song plays, a line moves through both at the place being heard (thread #151).
-  // A fade for now: the next song comes in over the first half, this one goes out over the second.
+  // A bass swap (thread #225): the next song comes in at half volume without its bass, at full halfway, and at the end
+  // its bass comes in and this song is cut (engine.ts's levels; the waveforms are drawn as bright as they're heard).
   // Where each song's 8 bars start is a setting of the song (its ⋯ → 8 bars…, also opened from here); the editor follows it.
   import { untrack } from "svelte";
   import { player } from "../app";
   import { api, type EditorData, type EditorSong } from "../core/api";
   import { playlistModel } from "../core/library";
   import { atBar, barAt, clampBars, decodePeaks, times } from "../core/mix";
+  import { levels } from "../core/engine";
   import { eightsEdit, toast, transitionEdit } from "./overlay";
 
   const PRE = 16, POST = 16;                      // bars shown before and after the overlap
@@ -81,6 +83,7 @@
     const x = c.getContext("2d")!;
     x.setTransform(dpr, 0, 0, dpr, 0, 0);
     x.clearRect(0, 0, width, h);
+    const e = transitionEdit.get(), inLevel = e ? playlistModel(e.pid).data.get()?.mix?.swap?.in_level : undefined;
     const accent = colour("--accent", "#9ad"), fg = "rgba(255,255,255,0.75)";
     // the overlap, shaded
     x.fillStyle = "rgba(255,255,255,0.06)";
@@ -91,15 +94,13 @@
       const i = start - PRE + k;                          // the song's bar in this slot
       if (i < 0 || i > last) continue;
       const t0 = atBar(g, i), t1 = atBar(g, i + 1), x0 = k * slotW;
-      // its fade at this point of the overlap (the waveform drawn at the level heard)
+      // its level at this point of the overlap (the waveform drawn at the level heard)
       if (pk) {
         x.fillStyle = lane === "a" ? fg : accent;
         const cols = Math.max(1, Math.floor(slotW));
         for (let col = 0; col < cols; col++) {
           const f = (k - PRE + (col + 0.5) / cols) / bars;
-          const lvl = f < 0 || f > 1 ? (lane === "a" ? (f < 0 ? 1 : 0) : (f < 0 ? 0 : 1))
-            : lane === "a" ? (f < 0.5 ? 1 : Math.cos((f - 0.5) / 0.5 * Math.PI / 2))
-            : (f < 0.5 ? Math.sin(f / 0.5 * Math.PI / 2) : 1);
+          const lvl = levels(f, inLevel)[lane];
           const a = Math.floor((t0 + (t1 - t0) * col / cols) * pk.per_s), b = Math.ceil((t0 + (t1 - t0) * (col + 1) / cols) * pk.per_s);
           let m = 0;
           for (let j = a; j < b && j < pk.data.length; j++) if (pk.data[j] > m) m = pk.data[j];
@@ -174,13 +175,13 @@
   function retime() {
     if (d) player.previewTransition(times(d, aOut, bIn, bars));
   }
-  // Play: from 8 bars before the overlap, whatever was playing (the song on now jumps there too).
+  // Play: from 4 bars before the overlap, whatever was playing (the song on now jumps there too).
   function play() {
     clearTimeout(soon);
     const e = transitionEdit.get(), p = e && playlistModel(e.pid).data.get();
     if (!d || !p || !d.a.grid) return;
     player.previewTransition(times(d, aOut, bIn, bars));
-    const pre = p.mix?.preview_bars ?? 8;
+    const pre = p.mix?.preview_bars ?? 4;
     player.playMix(p, {first: d.a.id, at: Math.max(0, atBar(d.a.grid, aOut - pre))});
   }
   // While it's being heard, a change is heard at once: back to before the overlap (once the taps stop).

@@ -528,7 +528,12 @@ max_wait_s = 10.0
 # per pair of songs: saved in the set's editor, else automatic. Counted in each song's bars, from its beat grid ([grid]).
 grids = true             # the PC works out every playlist song's beat grid (songs in my sets first)
 auto_bars = 16           # the automatic transition's length: 8, 16, 24 or 32 bars
-preview_bars = 8         # a transition's Play (the set's page and the editor) starts this many bars before it
+preview_bars = 4         # a transition's Play (the set's page and the editor) starts this many bars before it
+# The bass swap (2026-12-31, thread #225): the next song comes in at in_level without its bass, is at full volume from
+# halfway, and at the overlap's end its bass comes in and the old song is cut.
+in_level = 0.5           # 0.5 = 50% (-6 dB)
+bass_hz = 200            # the low cut's shelf: -36 dB at 100 Hz, -20 at 200, -4 at 400
+bass_cut_db = -40
 
 [uniqueness]
 # Thread #112 (2026-12-22): how unique my sets are within their set folder. A song in more than max_sets of the
