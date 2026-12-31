@@ -310,7 +310,7 @@ def view(conn, playlist_id: int, track_ids: list[int]) -> dict:
     return {"transitions": out,
             "grids": {str(i): (None if g is None else {"source": g["source"], "bpm": g["bpm"]}) for i, g in grids.items()},
             "preview_bars": int(CFG.get("preview_bars", 4)),
-            "swap": {k: float(CFG.get(k, d)) for k, d in (("in_level", 0.5), ("bass_hz", 200), ("bass_cut_db", -40))}}
+            "swap": {k: float(CFG.get(k, d)) for k, d in (("in_level", 0.5), ("bass_hz", 110), ("bass_cut_db", -32))}}
 
 
 # --- waveforms --------------------------------------------------------------------------------------------------------

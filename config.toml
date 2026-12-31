@@ -532,8 +532,10 @@ preview_bars = 4         # a transition's Play (the set's page and the editor) s
 # The bass swap (2026-12-31, thread #225): the next song comes in at in_level without its bass, is at full volume from
 # halfway, and at the overlap's end its bass comes in and the old song is cut.
 in_level = 0.5           # 0.5 = 50% (-6 dB)
-bass_hz = 200            # the low cut's shelf: -36 dB at 100 Hz, -20 at 200, -4 at 400
-bass_cut_db = -40
+# Only the bass goes, as with a deck's low EQ (a club mixer's goes to -26 dB): -26 dB at 70 Hz, -18 at 100, -4 at 200,
+# -1 at 300. (First 200 Hz / -40 dB: it took the low mids too and sounded like a master filter.)
+bass_hz = 110
+bass_cut_db = -32
 
 [uniqueness]
 # Thread #112 (2026-12-22): how unique my sets are within their set folder. A song in more than max_sets of the
