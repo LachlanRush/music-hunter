@@ -527,7 +527,7 @@ max_wait_s = 10.0
 # §20.15 (2026-12-18, thread #105): my own sets — songs in my order, each mixing into the next as it plays. A transition
 # per pair of songs: saved in the set's editor, else automatic. Counted in each song's bars, from its beat grid ([grid]).
 grids = true             # the PC works out every playlist song's beat grid (songs in my sets first)
-auto_bars = 16           # the automatic transition's length: 8, 16, 24 or 32 bars
+auto_bars = 16           # the automatic transition's length: 16, 32 or 64 bars
 preview_bars = 4         # a transition's Play (the set's page and the editor) starts this many bars before it
 # The bass swap (2026-12-31, thread #225): the next song comes in at in_level without its bass, is at full volume from
 # halfway, and at the overlap's end its bass comes in and the old song is cut.

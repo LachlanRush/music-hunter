@@ -5,7 +5,7 @@ a transition: saved (the `transitions` table, per pair of songs, so it's reused 
 other) or automatic. It's counted in each song's own bars, from its beat grid, so it holds at any tempo:
 
 - B comes in at its bar `b_in_bar` when A reaches its bar `a_out_bar`;
-- they overlap for `bars` bars (8, 16, 24 or 32), a bass swap (thread #225): B comes in at half volume without its bass,
+- they overlap for `bars` bars (16, 32 or 64), a bass swap (thread #225): B comes in at half volume without its bass,
   is at full from halfway; a high-pass filter sweeps up on A over the last quarter; at the overlap's end B's bass comes
   in and A is cut (at its bar a_out_bar + bars).
 
@@ -31,7 +31,8 @@ from . import grid as grid_mod
 from .config import CONFIG, path, resolve
 
 CFG = CONFIG.get("mix", {})
-LENGTHS = (8, 16, 24, 32)
+LENGTHS = (16, 32, 64)                                # the editor's choices (thread #226)
+OLD_LENGTHS = (8, 24)                                 # not offered any more; a transition saved with one plays as saved
 
 
 def _bars_default() -> int:
@@ -143,7 +144,7 @@ def auto(ga: dict, dur_a: float, gb: dict, bars: int | None = None) -> dict:
 
 
 def clamp(ga: dict, dur_a: float, gb: dict, dur_b: float, a_out: int, b_in: int, bars: int) -> tuple[int, int, int]:
-    bars = bars if bars in LENGTHS else _bars_default()
+    bars = bars if bars in LENGTHS + OLD_LENGTHS else _bars_default()
     end_a = last_bar(ga, dur_a) + 1
     end_b = last_bar(gb, dur_b) + 1
     bars = min(bars, max(1, end_a), max(1, end_b)) if end_a < bars or end_b < bars else bars
@@ -189,8 +190,8 @@ def save(conn, a: int, b: int, a_out_bar: int, b_in_bar: int, bars: int) -> dict
     ga, gb = grid_of(ta), grid_of(tb)
     if ga is None or gb is None:
         raise ValueError("The beat grid isn't ready yet")
-    if bars not in LENGTHS:
-        raise ValueError("8, 16, 24 or 32 bars")
+    if bars not in LENGTHS + OLD_LENGTHS:
+        raise ValueError("16, 32 or 64 bars")
     a_out, b_in, bars = clamp(ga, float(ta["duration_s"] or 0), gb, float(tb["duration_s"] or 0), a_out_bar, b_in_bar, bars)
     with conn:
         conn.execute("INSERT INTO transitions (a_track, b_track, a_out_bar, b_in_bar, bars) VALUES (?, ?, ?, ?, ?)"

@@ -1,6 +1,6 @@
 <script lang="ts">
   // A transition in one of my sets (§20.15): both songs' waveforms on one bar ruler, lined up where the next song
-  // comes in. Drag either song (it snaps to bars), choose 8, 16, 24 or 32 bars, Play to hear it from 4 bars before
+  // comes in. Drag either song (it snaps to bars), choose 16, 32 or 64 bars, Play to hear it from 4 bars before
   // (whatever's playing jumps there; while it's heard, each change jumps back there again), then Save it for this pair of songs (used wherever they follow each other), or Reset to the automatic one.
   // While either song plays, a line moves through both at the place being heard (thread #151).
   // A bass swap (thread #225): the next song comes in at half volume without its bass, at full halfway, and at the end
@@ -164,6 +164,8 @@
     [aOut, bIn] = clampBars(d, lane === "a" ? aOut + by : aOut, lane === "b" ? bIn + by : bIn, bars);
     retime(); again();
   }
+  // A length longer than either song can't be chosen.
+  const fits = (n: number) => !!d && n <= Math.min(d.a.last_bar ?? 0, d.b.last_bar ?? 0) + 1;
   function length(n: number) {
     if (!d) return;
     // (the overlap keeps its end in this song, so the outro still lines up)
@@ -231,7 +233,8 @@
 
   const gridNote = (g: EditorSong["grid"]) => !g ? "no beat grid yet"
     : `${Math.round(g.bpm * 10) / 10} BPM${g.marks.length ? " · 8 bars marked by you" : ""}`;
-  const ticks = $derived(Array.from({length: Math.floor(slots / 8) + 1}, (_, k) => k * 8 - PRE).filter((b) => b >= -PRE && b <= bars + POST));
+  const tick = $derived(slotW * 8 < 34 ? 16 : 8);           // (64 bars on a phone: a label every 16)
+  const ticks = $derived(Array.from({length: Math.floor(slots / tick) + 1}, (_, k) => k * tick - PRE).filter((b) => b >= -PRE && b <= bars + POST));
 </script>
 
 <dialog class="trans" bind:this={dlg} onclose={closed}>
@@ -272,7 +275,7 @@
     </div>
     <div class="lengths" role="group" aria-label="Length">
       {#each d.lengths as n (n)}
-        <button class:on={bars === n} disabled={!d.transition.ok} onclick={() => length(n)}>{n} bars</button>
+        <button class:on={bars === n} disabled={!d.transition.ok || !fits(n)} onclick={() => length(n)}>{n} bars</button>
       {/each}
     </div>
     <p class="faint small">{d.transition.saved && !changed ? "Saved for these two songs." : changed ? "Not saved yet." : "Automatic: the overlap ends on the last 8-bar line before this song ends."}</p>

@@ -92,11 +92,14 @@ def test_auto_and_saved_transition(scratch):
     assert t["ok"] and not t["saved"] and t["bars"] == 16 and t["a_out_bar"] == 80 and t["b_in_bar"] == 0
     assert t["a_out_s"] == 160.0 and t["a_end_s"] == 192.0 and t["b_in_s"] == 0.3
     assert abs(t["b_end_s"] - (0.3 + 16 * 240 / 125)) < 1e-3
-    saved = mix.save(conn, a, b, 70, 8, 24)
-    assert saved["saved"] and (saved["a_out_bar"], saved["b_in_bar"], saved["bars"]) == (70, 8, 24)
+    saved = mix.save(conn, a, b, 20, 8, 64)
+    assert saved["saved"] and (saved["a_out_bar"], saved["b_in_bar"], saved["bars"]) == (20, 8, 64)
+    assert saved["a_end_s"] - saved["a_out_s"] == 128.0
+    old = mix.save(conn, a, b, 70, 8, 24)                          # no longer offered, but one saved before plays as saved
+    assert (old["a_out_bar"], old["bars"]) == (70, 24) and mix.editor(conn, a, b)["lengths"] == [16, 32, 64]
     assert mix.save(conn, a, b, 95, 8, 16)["a_out_bar"] == 84       # can't run past A's end
     with pytest.raises(ValueError):
-        mix.save(conn, a, b, 10, 0, 12)                            # 8, 16, 24 or 32
+        mix.save(conn, a, b, 10, 0, 12)                            # 16, 32 or 64
     mix.forget(conn, a, b)
     assert not mix.transition(conn, a, b)["saved"]
     nogrid = song(conn, "c", grid=False)
