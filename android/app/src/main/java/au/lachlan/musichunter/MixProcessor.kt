@@ -19,6 +19,7 @@ import java.nio.ByteOrder
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
+import kotlin.math.exp
 import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sin
@@ -28,9 +29,9 @@ import kotlin.math.sqrt
  *  full from `midUs`, its bass held back until `endUs`. */
 class Incoming(val inUs: Long, val midUs: Long, val endUs: Long, val inLevel: Double, val bassHz: Double, val bassDb: Double)
 
-/** How the song playing goes out: its bass down to nothing, in a straight line, from `fromUs` to `endUs`, where it's
- *  cut (µs, places in that song). */
-class Outgoing(val fromUs: Long, val endUs: Long, val bassHz: Double, val bassDb: Double)
+/** How the song playing goes out: a high-pass filter sweeping up from `fromHz` to `toHz` (evenly in pitch, resonance `q`)
+ *  between `fromUs` and `endUs`, where it's cut (µs, places in that song). */
+class Outgoing(val fromUs: Long, val endUs: Long, val fromHz: Double, val toHz: Double, val q: Double)
 
 /**
  * A player's part in a mix (§20.15, thread #225), done on the samples themselves. A volume or an EQ set from outside is
@@ -38,7 +39,7 @@ class Outgoing(val fromUs: Long, val endUs: Long, val bassHz: Double, val bassDb
  * the beat; here each sample's place in its song is known, so they do.
  *
  * - The song coming in (`incoming`): its two levels, and its bass held back until the overlap's end.
- * - The song going out (`outgoing`): its bass taken down over the overlap's last quarter, silent from its end.
+ * - The song going out (`outgoing`): a high-pass filter sweeping up over the overlap's last quarter, silent from its end.
  * - Silence put in front of a song (`arm`): the next song's player starts seconds early, on silence, so where it really
  *   is can be measured, and the silence made longer or shorter (`shift`) until the song falls on the beat. No jump, which
  *   would start the player afresh, a different 150–550 ms late each time.
@@ -62,10 +63,16 @@ class MixProcessor : BaseAudioProcessor() {
 
     private var channels = 2
     private var rate = 44100
-    private var filterFor: Any? = null
-    private var outBass = 1.0                                // how much of the outgoing song's bass is left
+    private var filterFor: Incoming? = null
     private val coef = DoubleArray(5)
     private var state = Array(0) { DoubleArray(4) }          // two shelves × channel: x1, x2, y1, y2
+    // The outgoing song's sweep: two high-passes (24 dB/octave), worked out again every SWEEP_STEP frames.
+    private val sweep = Array(2) { DoubleArray(5) }
+    private var sweepState = Array(0) { DoubleArray(4) }
+    private var sweepIn = 0
+    private var wet = 0.0                                    // how far the sweep has been brought in
+    private var peak = 0.0                                   // (the resonance goes over full scale: held just under it)
+    private var pair = DoubleArray(0)                        // one frame, a value per channel
     private var silence = ByteArray(0)
 
     // --- where the player is (its audio thread writes, the bridge reads) ----------------------------------------------
@@ -125,7 +132,7 @@ class MixProcessor : BaseAudioProcessor() {
             fresh = false
             padUs = armedUs; armedUs = 0; emittedUs = 0
             startUs = timeUs; frames = 0; sinceStart = 0
-            outBass = 1.0
+            restSweep()
             state.forEach { it.fill(0.0) }
         } else if (abs(timeUs - (startUs + frames * 1_000_000 / rate)) > 200_000) {    // (as the sink does)
             startUs = timeUs; frames = 0
@@ -150,8 +157,11 @@ class MixProcessor : BaseAudioProcessor() {
         if (channels != inputAudioFormat.channelCount || state.isEmpty()) {
             channels = inputAudioFormat.channelCount
             state = Array(2 * channels) { DoubleArray(4) }
+            sweepState = Array(2 * channels) { DoubleArray(4) }
+            pair = DoubleArray(channels)
         }
         filterFor = null
+        sweepIn = 0
     }
 
     @Synchronized override fun queueInput(inputBuffer: ByteBuffer) {
@@ -184,18 +194,18 @@ class MixProcessor : BaseAudioProcessor() {
         frames += n
         if ((b == null || from >= b.endUs) && (o == null || to < minOf(o.fromUs, o.endUs - CUT_US))) {   // as it is
             sinceStart += n
-            outBass = 1.0
+            restSweep()
             out.put(inputBuffer)
             out.flip()
             return
         }
-        val key: Any? = b ?: o
-        if (key != null && filterFor !== key) {
-            shelf(coef, b?.bassHz ?: o!!.bassHz, (b?.bassDb ?: o!!.bassDb) / 2)
+        if (b != null && filterFor !== b) {
+            shelf(coef, b.bassHz, b.bassDb / 2)
             state.forEach { it.fill(0.0) }
-            filterFor = key
+            filterFor = b
         }
-        val quick = 50.0 / rate                              // (set part way down, it gets there over 20 ms: no click)
+        val quick = 50.0 / rate                              // (the sweep comes in over 20 ms, part way up too: no click)
+        val release = exp(-1.0 / (PEAK_S * rate))
         val inp = inputBuffer.order(ByteOrder.nativeOrder())
         out.order(ByteOrder.nativeOrder())
         for (i in 0 until n) {
@@ -212,19 +222,36 @@ class MixProcessor : BaseAudioProcessor() {
             }
             if (o != null) {
                 gain *= 1 - ramp(at, o.endUs, CUT_US)
-                outBass = maxOf(1 - ramp(at, o.endUs, o.endUs - o.fromUs), outBass - quick)
-                bass = minOf(bass, outBass)
+            }
+            val sweeping = o != null && at >= o.fromUs
+            if (sweeping) {
+                if (sweepIn == 0) {
+                    val f = o!!.fromHz * (o.toHz / o.fromHz).pow(ramp(at, o.endUs, o.endUs - o.fromUs))
+                    highPass(sweep[0], f, 0.5412)
+                    highPass(sweep[1], f, o.q)
+                }
+                sweepIn = (sweepIn + 1) % SWEEP_STEP
+                wet = minOf(1.0, wet + quick)
+                peak *= release
             }
             sinceStart++
             for (ch in 0 until channels) {
                 val v = inp.short.toDouble()
                 var y = v
                 if (bass < 1) {
-                    for (s in 0 until 2) y = filter(state[s * channels + ch], y)
+                    for (s in 0 until 2) y = filter(coef, state[s * channels + ch], y)
                     y += bass * (v - y)
                 }
-                out.putShort((y * gain).roundToInt().coerceIn(-32768, 32767).toShort())
+                if (sweeping) {
+                    val dry = y
+                    for (s in 0 until 2) y = filter(sweep[s], sweepState[s * channels + ch], y)
+                    y = dry + wet * (y - dry)
+                    peak = maxOf(peak, abs(y))
+                }
+                pair[ch] = y
             }
+            if (sweeping && peak > FULL) gain *= FULL / peak
+            for (y in pair) out.putShort((y * gain).roundToInt().coerceIn(-32768, 32767).toShort())
         }
         out.flip()
     }
@@ -233,8 +260,14 @@ class MixProcessor : BaseAudioProcessor() {
     private fun ramp(at: Long, end: Long, len: Long): Double =
         ((at - (end - len)).toDouble() / len).coerceIn(0.0, 1.0)
 
-    private fun filter(z: DoubleArray, v: Double): Double {
-        val y = coef[0] * v + coef[1] * z[0] + coef[2] * z[1] - coef[3] * z[2] - coef[4] * z[3]
+    private fun restSweep() {
+        if (wet == 0.0) return
+        wet = 0.0; peak = 0.0; sweepIn = 0
+        sweepState.forEach { it.fill(0.0) }
+    }
+
+    private fun filter(c: DoubleArray, z: DoubleArray, v: Double): Double {
+        val y = c[0] * v + c[1] * z[0] + c[2] * z[1] - c[3] * z[2] - c[4] * z[3]
         z[1] = z[0]; z[0] = v; z[3] = z[2]; z[2] = y
         return y
     }
@@ -253,7 +286,21 @@ class MixProcessor : BaseAudioProcessor() {
         c[4] = ((a + 1) + (a - 1) * cs - sq) / a0
     }
 
+    private fun highPass(c: DoubleArray, f: Double, q: Double) {
+        val w = 2 * PI * f.coerceAtMost(rate * 0.45) / rate
+        val cs = cos(w)
+        val al = sin(w) / (2 * q)
+        c[0] = (1 + cs) / 2 / (1 + al)
+        c[1] = -2 * c[0]
+        c[2] = c[0]
+        c[3] = -2 * cs / (1 + al)
+        c[4] = (1 - al) / (1 + al)
+    }
+
     companion object {
+        private const val SWEEP_STEP = 32
+        private const val PEAK_S = 0.08              // how soon a held-down peak lets go
+        private const val FULL = 32767.0
         private const val START_US = 8_000L          // coming in, and its bass: just ahead of the beat, so the kick is whole
         private const val STEP_US = 30_000L          // up to full
         private const val CUT_US = 15_000L           // the old song's end

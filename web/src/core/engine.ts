@@ -27,9 +27,11 @@ export interface MixPlan {
   swap?: BassSwap;
 }
 
-/** How much of A's bass is left: all of it, then down to nothing in a straight line from `from` to the end. */
-export function outBass(f: number, from = SWAP.out_bass_from): number {
-  return Math.max(0, Math.min(1, (1 - f) / Math.max(0.01, 1 - from)));
+/** The high-pass filter on A, `f` of the way through the overlap: its cutoff (Hz), none (0) until `out_from`, then
+ *  sweeping up evenly in pitch until the end. */
+export function sweepHz(f: number, s: BassSwap = SWAP): number {
+  if (f < s.out_from) return 0;
+  return s.sweep_from_hz * Math.pow(s.sweep_to_hz / s.sweep_from_hz, Math.min(1, (f - s.out_from) / Math.max(0.01, 1 - s.out_from)));
 }
 
 /** The bass swap (thread #225), `f` of the way through the overlap (0–1): B in at `inLevel` without its bass, at full
@@ -105,7 +107,8 @@ export class BrowserEngine implements Engine {
   private mixTimer: ReturnType<typeof setInterval> | undefined;
   private fade = {a: 1, b: 0};
   private bass = 0;                               // how much of B's bass is let through (0 until the overlap's end)
-  private bassA = 1;                              // how much of A's is left (down over the last quarter)
+  private sweeps: BiquadFilterNode[][] = [];      // each element's high-pass, for the song going out (0 Hz: lets all through)
+  private sweep = 0;                              // its cutoff now (Hz), up over the last quarter
   private startLag = 0.03;                        // how long an element takes to start (s; learnt as it goes)
   private startAt = 0;
   private starting: ReturnType<typeof setTimeout> | undefined;
@@ -219,7 +222,7 @@ export class BrowserEngine implements Engine {
     this.mixing = false;
     this.fade = {a: 1, b: 0};
     this.bass = 0;
-    this.bassA = 1;
+    this.sweep = 0;
     this.applyLevel();
   }
 
@@ -257,7 +260,7 @@ export class BrowserEngine implements Engine {
       const later = soon.a !== now.a || soon.b !== now.b;
       this.fade = {a: soon.a, b: soon.b};
       this.bass = soon.bass;
-      this.bassA = outBass(f, p.swap?.out_bass_from);
+      this.sweep = sweepHz(f, p.swap);
       this.applyLevel(later ? step - t : 0);
     } else {
       this.fade = t < p.outAt ? {a: 1, b: 0} : fades(f);
@@ -291,7 +294,7 @@ export class BrowserEngine implements Engine {
     this.gainDb = p.gainDb;
     this.fade = {a: 1, b: 0};
     this.bass = 0;
-    this.bassA = 1;
+    this.sweep = 0;
     clearTimeout(this.starting);
     this.applyLevel();
     if (this.el.paused) void this.el.play().catch(() => {});
@@ -359,6 +362,7 @@ export class BrowserEngine implements Engine {
     this.volume.connect(this.ctx.destination);
     this.eqNodes = [];
     this.cuts = [];
+    this.sweeps = [];
     this.gains = this.els.map((el) => {
       const ctx = this.ctx!;
       const g = ctx.createGain();
@@ -369,9 +373,12 @@ export class BrowserEngine implements Engine {
       const cut = [ctx.createBiquadFilter(), ctx.createBiquadFilter()];
       cut.forEach((f) => { f.type = "lowshelf"; f.gain.value = 0; });
       this.cuts.push(cut);
+      const sweep = [ctx.createBiquadFilter(), ctx.createBiquadFilter()];
+      sweep.forEach((f) => { f.type = "highpass"; f.frequency.value = 0; });
+      this.sweeps.push(sweep);
       el.volume = 1;
-      ctx.createMediaElementSource(el).connect(low).connect(mid).connect(high).connect(cut[0]).connect(cut[1]).connect(g)
-        .connect(this.volume!);
+      ctx.createMediaElementSource(el).connect(low).connect(mid).connect(high).connect(cut[0]).connect(cut[1])
+        .connect(sweep[0]).connect(sweep[1]).connect(g).connect(this.volume!);
       return g;
     });
     this.applyEq();
@@ -390,11 +397,15 @@ export class BrowserEngine implements Engine {
         if (i === this.active) this.set(g.gain, Math.pow(10, (this.gainDb - room) / 20) * this.fade.a, inS);
         else if (incoming) this.set(g.gain, Math.pow(10, (bDb - room) / 20) * this.fade.b, inS);
         for (const f of this.cuts[i]) {
-          const going = i === this.active && this.mixing && this.bassA < 1;
-          if (incoming || going) f.frequency.value = swap.bass_hz;
-          if (going) this.glide(f.gain, Math.max(swap.bass_cut_db, 20 * Math.log10(Math.max(1e-4, this.bassA))) / 2);
-          else this.set(f.gain, incoming ? swap.bass_cut_db / 2 * (1 - this.bass) : 0, inS);
+          if (incoming) f.frequency.value = swap.bass_hz;
+          this.set(f.gain, incoming ? swap.bass_cut_db / 2 * (1 - this.bass) : 0, inS);
         }
+        this.sweeps[i].forEach((f, n) => {
+          if (i === this.active && this.mixing && this.sweep) {
+            f.Q.value = 20 * Math.log10(n ? swap.sweep_q : 0.5412);      // (a high-pass's Q is in dB here)
+            this.glide(f.frequency, this.sweep);
+          } else this.set(f.frequency, 0, 0);
+        });
       });
     } else {
       this.el.volume = Math.min(1, Math.pow(10, (this.gainDb - this.headroom) / 20)) * this.fade.a;

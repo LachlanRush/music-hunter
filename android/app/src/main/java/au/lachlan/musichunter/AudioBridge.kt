@@ -46,7 +46,7 @@ import kotlin.math.roundToInt
  * player brings the next song in on this one's beat at the out point, at the speed that keeps it there, and at the
  * overlap's end it becomes the one playing (the notification follows it). Done here, so it carries on with the screen
  * off. A bass swap (thread #225, app 0.5.10): in at half volume without its bass, at full halfway, its bass in and the
- * old song out at the end, its bass taken down over the last quarter (app 0.5.11); on the samples themselves (MixProcessor), so each step falls on the beat.
+ * old song out at the end, a high-pass filter sweeping up on it over the last quarter (app 0.5.12); on the samples themselves (MixProcessor), so each step falls on the beat.
  */
 @UnstableApi
 class AudioBridge(private val app: App) {
@@ -333,9 +333,9 @@ class AudioBridge(private val app: App) {
 
     private class Mix(val url: String, val meta: MediaMetadata, val volume: Float, val outMs: Long, val endMs: Long,
                       val inMs: Long, val speed: Float, val inLevel: Double, val bassHz: Double, val bassDb: Double,
-                      outBassFrom: Double) {
-        /** This song's way out: its bass down over the overlap's last part (its last quarter), then cut. */
-        val outgoing = Outgoing(((outMs + (endMs - outMs) * outBassFrom) * 1000).toLong(), endMs * 1000, bassHz, bassDb)
+                      outFrom: Double, sweepFrom: Double, sweepTo: Double, sweepQ: Double) {
+        /** This song's way out: a high-pass sweeping up over the overlap's last part (its last quarter), then cut. */
+        val outgoing = Outgoing(((outMs + (endMs - outMs) * outFrom) * 1000).toLong(), endMs * 1000, sweepFrom, sweepTo, sweepQ)
         /** Where the next song should be when this one is at `a`. */
         fun target(a: Double) = inMs + (a - outMs) * speed
         fun incoming(): Incoming {
@@ -376,7 +376,9 @@ class AudioBridge(private val app: App) {
             o.optDouble("volume", 1.0).toFloat().coerceIn(0f, 1f), o.getLong("outMs"), o.getLong("endMs"),
             o.getLong("inMs").coerceAtLeast(0), if (abs(speed - 1) < 0.0002f) 1f else speed,
             o.optDouble("inLevel", 0.5).coerceIn(0.0, 1.0), o.optDouble("bassHz", 110.0).coerceIn(40.0, 1000.0),
-            o.optDouble("bassDb", -32.0).coerceIn(-80.0, 0.0), o.optDouble("outBassFrom", 0.75).coerceIn(0.0, 0.99))
+            o.optDouble("bassDb", -32.0).coerceIn(-80.0, 0.0), o.optDouble("outFrom", 0.75).coerceIn(0.0, 0.99),
+            o.optDouble("sweepFrom", 30.0).coerceIn(10.0, 1000.0), o.optDouble("sweepTo", 1500.0).coerceIn(10.0, 10000.0),
+            o.optDouble("sweepQ", 2.5).coerceIn(0.3, 8.0))
         val was = mix
         mix = m
         if (was?.url != m.url || spare.mediaItemCount == 0) { restarts = 0; preload(m.url) }

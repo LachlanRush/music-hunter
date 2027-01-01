@@ -19,8 +19,9 @@ export interface AppBridge {
   /** The live EQ (app 0.5.2+): JSON {low, mid, high, pre (dB, ≤ 0), low_hz, mid_hz, mid_q, high_hz}. */
   setEq?(json: string): void;
   /** The mix into the next song (app 0.5.6+, §20.15): JSON {url, title, artist, art, volume, outMs, endMs, inMs,
-   *  speed, inLevel, bassHz, bassDb, outBassFrom}, or "" for none. The player brings the next song in on A's beat by itself: a bass
-   *  swap from app 0.5.10 (thread #225), before that a plain fade. */
+   *  speed, inLevel, bassHz, bassDb, outFrom, sweepFrom, sweepTo, sweepQ}, or "" for none. The player brings the next
+   *  song in on A's beat by itself: a bass swap from app 0.5.10 (thread #225; the sweep from 0.5.12), before that a
+   *  plain fade. */
   setMix?(json: string): void;
 }
 
@@ -191,12 +192,13 @@ export class NativeEngine implements Engine {
     if (typeof this.bridge.setMix !== "function") return;
     if (plan) this.mixGiven = true;              // (taking it back doesn't stop one under way)
     this.trace("mix", plan ? plan.url.slice(-40) : "", plan?.outAt ?? "");
+    const swap = plan?.swap ?? SWAP;
     this.bridge.setMix(plan ? JSON.stringify({
       url: absolute(plan.url), title: plan.meta?.title ?? "", artist: plan.meta?.artist ?? "", art: absArt(plan.meta),
       volume: Math.min(1, Math.pow(10, (plan.gainDb - this.headroom) / 20)) * this.vol,
       outMs: Math.round(plan.outAt * 1000), endMs: Math.round(plan.endAt * 1000), inMs: Math.round(plan.inAt * 1000),
-      speed: plan.speed, inLevel: (plan.swap ?? SWAP).in_level, bassHz: (plan.swap ?? SWAP).bass_hz,
-      bassDb: (plan.swap ?? SWAP).bass_cut_db, outBassFrom: (plan.swap ?? SWAP).out_bass_from,
+      speed: plan.speed, inLevel: swap.in_level, bassHz: swap.bass_hz, bassDb: swap.bass_cut_db,
+      outFrom: swap.out_from, sweepFrom: swap.sweep_from_hz, sweepTo: swap.sweep_to_hz, sweepQ: swap.sweep_q,
     }) : "");
   }
 

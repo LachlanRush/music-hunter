@@ -4,7 +4,8 @@
   // (whatever's playing jumps there; while it's heard, each change jumps back there again), then Save it for this pair of songs (used wherever they follow each other), or Reset to the automatic one.
   // While either song plays, a line moves through both at the place being heard (thread #151).
   // A bass swap (thread #225): the next song comes in at half volume without its bass, at full halfway, and at the end
-  // its bass comes in and this song, its bass down to nothing over the last quarter, is cut (engine.ts's levels; the waveforms are drawn as bright as they're heard).
+  // its bass comes in and this song, a high-pass filter sweeping up on it over the last quarter, is cut (engine.ts's
+  // levels; the waveforms are drawn as bright as they're heard).
   // Where each song's 8 bars start is a setting of the song (its ⋯ → 8 bars…, also opened from here); the editor follows it.
   import { untrack } from "svelte";
   import { player } from "../app";

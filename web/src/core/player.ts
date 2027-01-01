@@ -697,7 +697,7 @@ export class Player {
     const baked = eqFromTag(ah.gotEq);
     const plan: MixPlan = {
       url: this.aheadUrl, meta: meta(b), outAt, endAt, inAt, speed,
-      gainDb: (b.gain_db || 0) + Math.max(0, baked.low, baked.mid, baked.high), swap: this.mixInfo?.swap ?? SWAP,
+      gainDb: (b.gain_db || 0) + Math.max(0, baked.low, baked.mid, baked.high), swap: {...SWAP, ...this.mixInfo?.swap},
     };
     this.armed = {id: b.id, rate: rB, eq: ah.gotEq, url: this.aheadUrl, outAt, endAt};
     this.engine.setMix?.(plan);
