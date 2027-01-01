@@ -22,7 +22,9 @@ export interface Track {
   quality?: number | null;  // 2: ~256 kbps M4A (signed in); 1 or none: ~128
   eq?: Eq | null;           // the song's EQ (every playlist), dB; null = flat
   copy?: {url: string; rate: number; eq: string} | null;   // its stretched copy, if the Pi had already made it
-  in_sets?: {count: number; names: string[]} | null;   // #112: in more than 2 of the set folder's sets (or would be)
+  // #112: in more than 2 of the set folder's sets (or would be). In liked_pool (#222): how many other sets have it, any
+  // number from 1; `over`: adding it here would make more than 2.
+  in_sets?: {count: number; names: string[]; over?: boolean} | null;
 }
 
 /** #112: how unique one of my sets is within its set folder. */
@@ -115,7 +117,7 @@ export interface Playlist {
   locked?: boolean;          // my set is complete: no adding, removing or reordering
   set_folder?: {id: number; name: string; liked: number | null; likedsets: number | null};
   up?: number;               // a saved DJ set: its Liked sets (back goes there)
-  liked_pool?: Track[];      // my unlocked set: the folder's Liked songs not in it
+  liked_pool?: Track[];      // my unlocked set: the folder's Liked songs not in it, those in the fewest other sets first
   uniqueness?: Uniqueness;   // my set in a set folder with other sets (#112)
   djsets?: DjSetSummary[];   // Liked sets: the folder's saved DJ sets
   find_sets?: boolean;       // Liked sets: Find sets started for the folder

@@ -540,7 +540,7 @@ out_bass_from = 0.75     # the old song's bass goes down to nothing, in a straig
 
 [uniqueness]
 # Thread #112 (2026-12-22): how unique my sets are within their set folder. A song in more than max_sets of the
-# folder's sets is marked on its row (a song that could be added — From Liked songs, Liked songs' To rate — once it's
+# folder's sets is marked on its row (a song that could be added — From Liked songs' dot, Liked songs' To rate — once it's
 # in max_sets already); a set sharing overlap_pct or more of its songs with another set is flagged on its page, once
 # it has more than overlap_min_songs songs. Same song = the same track or the same song in another version.
 max_sets = 2

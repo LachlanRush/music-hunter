@@ -4,6 +4,8 @@ A "set" here is one of my own sets (kind 'mix') in a set folder (§21). Two flag
 - a song used in more than `max_sets` of the folder's sets is marked on its row (on a set's page and in Liked songs);
   a song that could be added (a set's "From Liked songs" list, Liked songs' To rate) is marked when it's already in
   `max_sets` of them, since adding it would cross the line;
+- a set's "From Liked songs" list says for every song how many of the folder's other sets have it (nothing for none),
+  and is ordered by that, fewest first, then as in Liked songs (thread #222);
 - a set sharing `overlap_pct` or more of its songs with another set in the folder is flagged on its page, once it has
   more than `overlap_min_songs` songs.
 Same song = the same library track, or the same song by name in any version (names.Song.same_song). The set's page
@@ -64,16 +66,19 @@ def apply(conn: sqlite3.Connection, p, view: dict) -> None:
 
     def mark(t: dict, candidate: bool) -> None:
         held = holders.get(songs.key(t["id"], t["artist"], t["title"]), set())
-        if p["kind"] == "mix" and candidate:
-            held = held - {p["id"]}
         n = len(held)
         if (n >= lim["max_sets"]) if candidate else (n > lim["max_sets"]):
             t["in_sets"] = {"count": n, "names": [sets[s] for s in sorted(held) if s != p["id"]]}
 
     for t in view.get("tracks", []):
         mark(t, candidate=p["kind"] == "liked" and t.get("status") == "added")
-    for t in view.get("liked_pool") or []:
-        mark(t, candidate=True)
+    if view.get("liked_pool"):
+        for t in view["liked_pool"]:
+            held = holders.get(songs.key(t["id"], t["artist"], t["title"]), set()) - {p["id"]}
+            if held:
+                t["in_sets"] = {"count": len(held), "names": [sets[s] for s in sorted(held)],
+                                "over": len(held) >= lim["max_sets"]}
+        view["liked_pool"].sort(key=lambda t: t["in_sets"]["count"] if "in_sets" in t else 0)   # stable
 
     if p["kind"] != "mix":
         return

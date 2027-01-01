@@ -544,8 +544,9 @@
                 <li class="pool-row" data-pool={t.id} class:playing={poolOn === t.id} class:found={found === t.id} class:unavailable={!t.audio}>
                   {#if t.art}<img class="art" src={t.art} alt="" loading="lazy">{:else}<span class="art">♪</span>{/if}
                   <div class="t"><b>{t.title}</b><span>{t.artist}</span>
-                    <span class="sub">{t.stars ? "★".repeat(t.stars) + " • " : ""}{t.bpm_shown ? `${t.bpm_shown} BPM` : ""}{#if t.in_sets}<span
-                      class="in-sets" title={`Already in ${t.in_sets.names.join(", ")}`}>{" • "}<i></i>already in {t.in_sets.count} sets</span>{/if}</span></div>
+                    <span class="sub">{t.stars ? "★".repeat(t.stars) + " • " : ""}{t.bpm_shown ? `${t.bpm_shown} BPM` : ""}{#if t.in_sets}{t.bpm_shown ? " • " : ""}<!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions --><span
+                      class="in-sets" title={`In ${t.in_sets.names.join(", ")}`}
+                      onclick={(e) => { e.stopPropagation(); toast(`In ${t.in_sets!.names.join(", ")}`); }}>{#if t.in_sets.over}<i></i>{/if}in {plural(t.in_sets.count, "other set")}</span>{/if}</span></div>
                   <button class="add-one" aria-label={`Add ${t.title} to this set`} disabled={adding === t.id}
                           onclick={() => addFromLiked(t)}>+</button>
                 </li>

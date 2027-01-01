@@ -50,9 +50,13 @@ def test_songs_in_three_sets_are_marked(client):
     library.add_to_playlist(conn, p["liked"], a)
     d = track(conn, "D", "New")
     library.add_to_playlist(conn, p["liked"], d)
-    pool = {t["id"]: t.get("in_sets") for t in client.get(f"/api/playlists/{s3}").json()["liked_pool"]}
-    assert pool[b]["count"] == 2 and pool[b]["names"][1:] == ["Second"]
-    assert pool[d] is None
+    library.add_to_playlist(conn, p["liked"], c)
+    rows = client.get(f"/api/playlists/{s3}").json()["liked_pool"]
+    pool = {t["id"]: t.get("in_sets") for t in rows}
+    assert pool[b]["count"] == 2 and pool[b]["names"][1:] == ["Second"] and pool[b]["over"]
+    # thread #222: how many other sets have each song, nothing for none; fewest first
+    assert pool[c]["count"] == 1 and not pool[c]["over"] and pool[d] is None
+    assert [t["id"] for t in rows] == [d, c, b]
     liked = {t["id"]: t.get("in_sets") for t in client.get(f"/api/playlists/{p['liked']}").json()["tracks"]}
     assert liked[b]["count"] == 2                                 # To rate: would make 3
     assert liked[a]["count"] == 3 and liked[d] is None            # in the list: more than 2
